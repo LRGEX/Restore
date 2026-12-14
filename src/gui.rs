@@ -2292,6 +2292,23 @@ fn run_save_migration(w: &slint::Weak<App>) {
     }
 }
 
+
+/// Base64-encode UTF-16LE bytes (for PowerShell -EncodedCommand).
+/// Avoids all quoting issues when paths contain spaces/unicode/apostrophes.
+fn base64_utf16le(data: &[u8]) -> String {
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 { out.push(B64[(n >> 6) as usize & 63] as char); } else { out.push('='); }
+        if chunk.len() > 2 { out.push(B64[n as usize & 63] as char); } else { out.push('='); }
+    }
+    out
+}
+
 fn setup_home() {
     rfd::MessageDialog::new()
         .set_title("First Run Setup")
@@ -2365,6 +2382,35 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             // Flag: tell the new exe (launching from home) to enable right-click by default.
             let _ = std::fs::write(home.join(".lrgex").join("enable-rc"), "");
 
+            // Start Menu shortcut pointing at the CLOUD HOME exe — users get a
+            // persistent launcher regardless of how they found the app (winget,
+            // choco, website download). Without this, winget/choco users must
+            // navigate to the hidden cloud folder every time.
+            {
+                let shortcut_dir = std::env::var("APPDATA")
+                    .map(|a| std::path::PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs"))
+                    .unwrap_or_default();
+                let shortcut_path = shortcut_dir.join("LRGEX Restore.lnk");
+                let target_exe = home.join(&exe_name);
+                let target_str = target_exe.to_string_lossy().to_string();
+                let home_str = home.to_string_lossy().to_string();
+                // PowerShell + WScript.Shell COM — same shell-out pattern used for schtasks/reg
+                // PowerShell -EncodedCommand: base64(UTF-16LE) of the script —
+                // immune to quoting issues (spaces, apostrophes, unicode in paths)
+                let script = format!(
+                    "$ws = New-Object -ComObject WScript.Shell; $lnk = $ws.CreateShortcut('{}'); $lnk.TargetPath = '{}'; $lnk.WorkingDirectory = '{}'; $lnk.Save()",
+                    shortcut_path.to_string_lossy(),
+                    target_str,
+                    home_str,
+                );
+                let utf16: Vec<u8> = script.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+                let encoded = base64_utf16le(&utf16);
+                let _ = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-EncodedCommand", &encoded])
+                    .creation_flags(0x08000000u32)
+                    .output();
+            }
+
             // Tell the user where to find the app.
             // v1.7.4: winget-aware message — if running from a winget-managed
             // path, tell the user how to remove it the winget way instead of
@@ -2379,7 +2425,7 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             rfd::MessageDialog::new()
                 .set_title("Setup Complete")
                 .set_description(&format!(
-                    "LRGEX Restore is now installed at:\n{}\n\nOpen it from there.{}",
+                    "LRGEX Restore is now installed at:\n{}\n\nLaunch it from the Start Menu (LRGEX Restore) or open it from there.{}",
                     home.display(),
                     cleanup_msg
                 ))
