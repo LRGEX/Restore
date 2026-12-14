@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>lrgex-restore</id>
+    <version>1.7.4</version>
+    <title>LRGEX Restore</title>
+    <authors>LRGEX</authors>
+    <projectUrl>https://github.com/LRGEX/Restore</projectUrl>
+    <projectSourceUrl>https://github.com/LRGEX/Restore</projectSourceUrl>
+    <packageSourceUrl>https://github.com/LRGEX/Restore</packageSourceUrl>
+    <iconUrl>https://raw.githubusercontent.com/LRGEX/Restore/main/assets/logo.png</iconUrl>
+    <licenseUrl>https://github.com/LRGEX/Restore/blob/master/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <summary>Automatic folder backup, versioning, and restore after a Windows reinstall.</summary>
+    <description>Protects selected folders (game saves, app settings, projects) by backing them up to your cloud storage. After a Windows reinstall, restores every folder to its exact original path - even if your username or drive letters changed. Portable, open source, works with any cloud service.</description>
+    <tags>backup restore game-saves folder-sync portable cloud</tags>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

@@ -1,12 +1,12 @@
-# LRGEX Restore — Winget + Chocolatey submission script
+﻿# LRGEX Restore - Winget + Chocolatey submission script
 # SEPARATE from deploy.ps1. Run AFTER deploy.ps1 completes successfully.
 #
 # Usage:
-#   .\deploy.ps1          ← step 1: build + sign + upload + GitHub release
-#   .\winget-choco.ps1    ← step 2: generate winget manifests + choco package
+#   .\deploy.ps1          <- step 1: build + sign + upload + GitHub release
+#   .\winget-choco.ps1    <- step 2: generate winget manifests + choco package
 #
 # This script READS the deployed manifest (latest.json) to get the version
-# and SHA-256 hash — always matches what's actually on the server.
+# and SHA-256 hash - always matches what's actually on the server.
 
 $ErrorActionPreference = "Stop"
 
@@ -22,7 +22,7 @@ function Check($label, $condition, $detail) {
     if ($condition) {
         Write-Host "  [OK] $label" -ForegroundColor Green
     } else {
-        Write-Host "  [FAIL] $label — $detail" -ForegroundColor Red
+        Write-Host "  [FAIL] $label - $detail" -ForegroundColor Red
         return $false
     }
     return $true
@@ -35,7 +35,7 @@ Set-Location $PROJECT_ROOT
 
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  LRGEX Restore — Package Submission" -ForegroundColor Cyan
+Write-Host "  LRGEX Restore - Package Submission" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -45,7 +45,7 @@ Write-Host "[1/5] Reading deployed manifest from $DOWNLOAD_BASE..." -ForegroundC
 try {
     $manifest = (Invoke-WebRequest "$DOWNLOAD_BASE/latest.json" -UseBasicParsing -TimeoutSec 15).Content | ConvertFrom-Json
 } catch {
-    Fail "Read manifest" "Cannot fetch $DOWNLOAD_BASE/latest.json — did deploy.ps1 run? ($_)"
+    Fail "Read manifest" "Cannot fetch $DOWNLOAD_BASE/latest.json - did deploy.ps1 run? ($_)"
 }
 
 $version = $manifest.version
@@ -58,16 +58,16 @@ $gate1 = $true
 if (-not (Check "Version extracted (semver)" ($version -match '^\d+\.\d+\.\d+$') "got '$version'")) { $gate1 = $false }
 if (-not (Check "Hash extracted (64 chars)" ($exeHash.Length -eq 64) "got $($exeHash.Length) chars")) { $gate1 = $false }
 
-# VERSION GUARD: Cargo.toml must match deployed latest.json — proves deploy.ps1
+# VERSION GUARD: Cargo.toml must match deployed latest.json - proves deploy.ps1
 # was run AFTER the version bump. Refuses if either direction is stale.
 $cargoRaw = Get-Content (Join-Path $PROJECT_ROOT "Cargo.toml") -Raw
 if ($cargoRaw -notmatch '(?m)^version = "([^"]*)"') { Fail "Version" "Cannot read version from Cargo.toml" }
 $cargoVersion = $matches[1]
-if (-not (Check "Cargo.toml ($cargoVersion) == deployed ($version)" ($cargoVersion -eq $version) "version mismatch — run deploy.ps1 first")) {
+if (-not (Check "Cargo.toml ($cargoVersion) == deployed ($version)" ($cargoVersion -eq $version) "version mismatch - run deploy.ps1 first")) {
     if ($cargoVersion -gt $version) {
-        Fail "Version guard" "Local code is v$cargoVersion but deploy is v$version — deploy.ps1 not run after version bump. Run deploy.ps1 first."
+        Fail "Version guard" "Local code is v$cargoVersion but deploy is v$version - deploy.ps1 not run after version bump. Run deploy.ps1 first."
     } else {
-        Fail "Version guard" "Deploy is v$version but local code is v$cargoVersion — Cargo.toml was reverted or not committed. Fix the version first."
+        Fail "Version guard" "Deploy is v$version but local code is v$cargoVersion - Cargo.toml was reverted or not committed. Fix the version first."
     }
 }
 
@@ -81,7 +81,7 @@ $exeTmp = Join-Path $env:TEMP "lrgex-pkg-verify.exe"
 try {
     Invoke-WebRequest "$DOWNLOAD_BASE/$EXE_NAME`?v=$version" -OutFile $exeTmp -UseBasicParsing -TimeoutSec 120
 } catch {
-    Fail "Download" "Cannot download $DOWNLOAD_BASE/$EXE_NAME — server issue? ($_)"
+    Fail "Download" "Cannot download $DOWNLOAD_BASE/$EXE_NAME - server issue? ($_)"
 }
 
 $downloadedHash = (Get-FileHash $exeTmp -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -89,7 +89,7 @@ Remove-Item $exeTmp -Force -ErrorAction SilentlyContinue
 
 # ========== VERIFICATION GATE 2: deployed exe matches manifest ==========
 if (-not (Check "Deployed exe hash == manifest hash" ($downloadedHash -eq $exeHash) "manifest=$exeHash downloaded=$downloadedHash")) {
-    Fail "Hash mismatch" "The exe on the server doesn't match latest.json — CDN cache issue or stale deploy"
+    Fail "Hash mismatch" "The exe on the server doesn't match latest.json - CDN cache issue or stale deploy"
 }
 Write-Host ""
 Write-Host "  Version:  $version" -ForegroundColor Green
@@ -99,14 +99,21 @@ Write-Host ""
 # ========== STEP 3: Generate winget manifests (3 YAML files) ==========
 Write-Host "[3/5] Generating winget manifests..." -ForegroundColor Yellow
 
-$wingetVersion = "$version.0"
+# Winget manifest pattern: MIRRORS the merged Compress manifests exactly
+# - 3-part version (matches Cargo.toml + GitHub tag)
+# - InstallerUrl = GitHub release asset (deploy.ps1 uploads the same exe there;
+#   hash identical to the CDN copy - verified)
+# - LicenseUrl branch = master (this repo's default branch - /main/ 404s and
+#   fails winget URL validation, see PR #506547 first attempt)
+
+$wingetVersion = "$version"
 $wingetDir = Join-Path $PROJECT_ROOT "winget-manifest\$wingetVersion"
 New-Item -ItemType Directory -Path $wingetDir -Force | Out-Null
 
 # UPPERCASE hash for winget (opposite of chocolatey)
 $upperHash = $exeHash.ToUpperInvariant()
 
-# ManifestVersion: 1.6.0 EXACTLY — the proven value (not 1.4.x, not 1.9.0)
+# ManifestVersion: 1.6.0 EXACTLY - the proven value (not 1.4.x, not 1.9.0)
 
 $yamlVersion = @"
 PackageIdentifier: LRGEX.Restore
@@ -123,7 +130,7 @@ InstallerLocale: en-US
 InstallerType: portable
 Installers:
   - Architecture: x64
-    InstallerUrl: $DOWNLOAD_BASE/$EXE_NAME
+    InstallerUrl: https://github.com/LRGEX/Restore/releases/download/v$version/$EXE_NAME
     InstallerSha256: $upperHash
 ManifestType: installer
 ManifestVersion: 1.6.0
@@ -134,14 +141,13 @@ PackageIdentifier: LRGEX.Restore
 PackageVersion: $wingetVersion
 PackageLocale: en-US
 Publisher: LRGEX
-PublisherUrl: https://github.com/LRGEX
-PublisherSupportUrl: https://github.com/LRGEX/Restore/issues
+PublisherUrl: https://github.com/LRGEX/Restore
 PackageName: LRGEX Restore
 ShortDescription: Automatic folder backup, versioning, and restore after a Windows reinstall.
 Description: Protects selected folders (game saves, app settings, projects) by backing them up to your cloud storage. After a Windows reinstall, restores every folder to its exact original path - even if your username or drive letters changed.
 PackageUrl: https://github.com/LRGEX/Restore
 License: GPL-3.0-or-later
-LicenseUrl: https://github.com/LRGEX/Restore/blob/main/LICENSE
+LicenseUrl: https://github.com/LRGEX/Restore/blob/master/LICENSE
 Tags:
   - backup
   - restore
@@ -156,7 +162,7 @@ ManifestType: defaultLocale
 ManifestVersion: 1.6.0
 "@
 
-# LF endings, no BOM — winget validation rejects CRLF and BOM
+# LF endings, no BOM - winget validation rejects CRLF and BOM
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 $yamlVersion = $yamlVersion -replace "`r`n", "`n"
 $yamlInstaller = $yamlInstaller -replace "`r`n", "`n"
@@ -192,7 +198,7 @@ foreach ($f in $yamlFiles) {
     if (-not (Check "$fname has LF endings" (-not $hasCRLF) "CRLF detected")) { $gate3 = $false }
 }
 if (-not (Check "Installer type is portable" ($yamlInstaller -match "InstallerType:\s*portable") "wrong installer type")) { $gate3 = $false }
-if (-not (Check "ManifestVersion is 1.6.0" ($yamlInstaller -match "ManifestVersion:\s*1\.6\.0") "wrong version — must be exactly 1.6.0")) { $gate3 = $false }
+if (-not (Check "ManifestVersion is 1.6.0" ($yamlInstaller -match "ManifestVersion:\s*1\.6\.0") "wrong version - must be exactly 1.6.0")) { $gate3 = $false }
 if (-not (Check "Hash is UPPERCASE 64 chars" ($upperHash.Length -eq 64 -and $upperHash -ceq $upperHash.ToUpper()) "hash format wrong")) { $gate3 = $false }
 if (-not $gate3) { Fail "Winget manifest" "One or more YAML files failed validation" }
 Write-Host ""
@@ -221,7 +227,7 @@ $nuspecContent = @"
     <projectSourceUrl>https://github.com/LRGEX/Restore</projectSourceUrl>
     <packageSourceUrl>https://github.com/LRGEX/Restore</packageSourceUrl>
     <iconUrl>https://raw.githubusercontent.com/LRGEX/Restore/main/assets/logo.png</iconUrl>
-    <licenseUrl>https://github.com/LRGEX/Restore/blob/main/LICENSE</licenseUrl>
+    <licenseUrl>https://github.com/LRGEX/Restore/blob/master/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <summary>Automatic folder backup, versioning, and restore after a Windows reinstall.</summary>
     <description>Protects selected folders (game saves, app settings, projects) by backing them up to your cloud storage. After a Windows reinstall, restores every folder to its exact original path - even if your username or drive letters changed. Portable, open source, works with any cloud service.</description>
@@ -294,11 +300,11 @@ $onWinget = winget search LRGEX.Restore 2>$null | Select-String "LRGEX.Restore"
 
 Write-Host "  WINGET SUBMISSION:" -ForegroundColor Cyan
 if ($onWinget) {
-    Write-Host "    Package already on winget — UPDATE (no PAT needed):" -ForegroundColor White
-    Write-Host "    wingetcreate update LRGEX.Restore -u $DOWNLOAD_BASE/$EXE_NAME -v $version -s -n" -ForegroundColor Cyan
+    Write-Host "    Package already on winget - UPDATE (no PAT needed):" -ForegroundColor White
+    Write-Host "    wingetcreate update LRGEX.Restore -u https://github.com/LRGEX/Restore/releases/download/v$version/$EXE_NAME -v $version -s -n" -ForegroundColor Cyan
     Write-Host "    (browser opens, sign in as LRGEX, PR created)" -ForegroundColor Gray
 } else {
-    Write-Host "    NEW package — first submission (needs PAT):" -ForegroundColor White
+    Write-Host "    NEW package - first submission (needs PAT):" -ForegroundColor White
     Write-Host "    wingetcreate submit `"$wingetDir`" --token <PAT>" -ForegroundColor Cyan
     Write-Host "    PAT: https://github.com/settings/tokens (repo scope)" -ForegroundColor Gray
     Write-Host "    After: sign CLA on PR, delete PAT file" -ForegroundColor Gray
@@ -317,7 +323,7 @@ Write-Host ""
 
 # ========== FINAL REPORT ==========
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  ALL CHECKS PASSED — READY TO SUBMIT" -ForegroundColor Green
+Write-Host "  ALL CHECKS PASSED - READY TO SUBMIT" -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Version:       $version (winget: $wingetVersion)" -ForegroundColor White
