@@ -2394,14 +2394,14 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
                 let target_exe = home.join(&exe_name);
                 let target_str = target_exe.to_string_lossy().to_string();
                 let home_str = home.to_string_lossy().to_string();
-                // PowerShell + WScript.Shell COM — same shell-out pattern used for schtasks/reg
                 // PowerShell -EncodedCommand: base64(UTF-16LE) of the script —
-                // immune to quoting issues (spaces, apostrophes, unicode in paths)
+                // handles spaces/unicode in the transport layer. Apostrophes in
+                // paths (O'Brien) still need PS single-quote escaping ('' doubling).
                 let script = format!(
                     "$ws = New-Object -ComObject WScript.Shell; $lnk = $ws.CreateShortcut('{}'); $lnk.TargetPath = '{}'; $lnk.WorkingDirectory = '{}'; $lnk.Save()",
-                    shortcut_path.to_string_lossy(),
-                    target_str,
-                    home_str,
+                    shortcut_path.to_string_lossy().replace("'", "''"),
+                    target_str.replace("'", "''"),
+                    home_str.replace("'", "''"),
                 );
                 let utf16: Vec<u8> = script.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
                 let encoded = base64_utf16le(&utf16);
