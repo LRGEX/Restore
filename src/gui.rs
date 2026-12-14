@@ -2366,12 +2366,22 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             let _ = std::fs::write(home.join(".lrgex").join("enable-rc"), "");
 
             // Tell the user where to find the app.
+            // v1.7.4: winget-aware message — if running from a winget-managed
+            // path, tell the user how to remove it the winget way instead of
+            // "delete this copy" (which is confusing for a package-managed exe).
+            let is_winget = exe.display().to_string().to_lowercase().contains("microsoft\\winget\\packages");
+            let cleanup_msg = if is_winget {
+                "\n\nThis copy was installed by winget — you can remove it with:\nwinget uninstall LRGEX.Restore".to_string()
+            } else {
+                format!("\n\nYou can delete this copy ({}).", exe.display())
+            };
+
             rfd::MessageDialog::new()
                 .set_title("Setup Complete")
                 .set_description(&format!(
-                    "LRGEX Restore is now installed at:\n{}\n\nOpen it from there.\n\nYou can delete this copy ({}).",
+                    "LRGEX Restore is now installed at:\n{}\n\nOpen it from there.{}",
                     home.display(),
-                    exe.display()
+                    cleanup_msg
                 ))
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
