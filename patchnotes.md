@@ -1,5 +1,14 @@
 # Patch Notes — LRGEX Restore
 
+## v1.7.4 — Start Menu shortcut + winget-ready
+
+### Start Menu shortcut created on first-run setup
+- When the app sets up your cloud home folder, a Start Menu shortcut is created automatically — launch LRGEX Restore from the Start Menu instead of navigating to the cloud folder
+- Works for all users: winget, Chocolatey, and website downloads
+
+### Winget-aware setup messages
+- When installed via winget, the "Setup Complete" message tells you how to remove the winget bootstrap copy (`winget uninstall LRGEX.Restore`)
+
 ## v1.7.3 — Find Game Saves: full control + reliability fixes
 
 ### Find Game Saves: checkbox selection

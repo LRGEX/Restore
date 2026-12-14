@@ -2382,21 +2382,29 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             // Flag: tell the new exe (launching from home) to enable right-click by default.
             let _ = std::fs::write(home.join(".lrgex").join("enable-rc"), "");
 
-            // Start Menu shortcut pointing at the CLOUD HOME exe — users get a
-            // persistent launcher regardless of how they found the app (winget,
-            // choco, website download). Without this, winget/choco users must
-            // navigate to the hidden cloud folder every time.
+            // DESKTOP shortcut pointing at the CLOUD HOME exe — visible,
+            // obvious, right in front of the user. Works for winget, choco,
+            // and website downloads. Without this, users must navigate to
+            // the hidden cloud folder every time.
             {
-                let shortcut_dir = std::env::var("APPDATA")
-                    .map(|a| std::path::PathBuf::from(a).join("Microsoft\\Windows\\Start Menu\\Programs"))
-                    .unwrap_or_default();
-                let shortcut_path = shortcut_dir.join("LRGEX Restore.lnk");
+                // Resolve the REAL Desktop via PowerShell (handles OneDrive
+                // redirect — %USERPROFILE%\Desktop is wrong for redirected users)
+                let desktop_result = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"])
+                    .creation_flags(0x08000000u32)
+                    .output();
+                let desktop_dir = desktop_result
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let shortcut_path = desktop_dir.join("LRGEX Restore.lnk");
                 let target_exe = home.join(&exe_name);
                 let target_str = target_exe.to_string_lossy().to_string();
                 let home_str = home.to_string_lossy().to_string();
-                // PowerShell -EncodedCommand: base64(UTF-16LE) of the script —
-                // handles spaces/unicode in the transport layer. Apostrophes in
-                // paths (O'Brien) still need PS single-quote escaping ('' doubling).
+                // PowerShell -EncodedCommand: base64(UTF-16LE) — handles
+                // spaces/unicode in transport. Apostrophes need '' doubling.
                 let script = format!(
                     "$ws = New-Object -ComObject WScript.Shell; $lnk = $ws.CreateShortcut('{}'); $lnk.TargetPath = '{}'; $lnk.WorkingDirectory = '{}'; $lnk.Save()",
                     shortcut_path.to_string_lossy().replace("'", "''"),
@@ -2425,7 +2433,7 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             rfd::MessageDialog::new()
                 .set_title("Setup Complete")
                 .set_description(&format!(
-                    "LRGEX Restore is now installed at:\n{}\n\nLaunch it from the Start Menu (LRGEX Restore) or open it from there.{}",
+                    "LRGEX Restore is now installed at:\n{}\n\nA desktop shortcut has been created — double-click it to launch.{}",
                     home.display(),
                     cleanup_msg
                 ))
