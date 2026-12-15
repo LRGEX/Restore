@@ -226,7 +226,7 @@ $nuspecContent = @"
     <projectUrl>https://github.com/LRGEX/Restore</projectUrl>
     <projectSourceUrl>https://github.com/LRGEX/Restore</projectSourceUrl>
     <packageSourceUrl>https://github.com/LRGEX/Restore</packageSourceUrl>
-    <iconUrl>https://raw.githubusercontent.com/LRGEX/Restore/main/assets/logo.png</iconUrl>
+    <iconUrl>https://raw.githubusercontent.com/LRGEX/Restore/master/assets/logo.png</iconUrl>
     <licenseUrl>https://github.com/LRGEX/Restore/blob/master/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <summary>Automatic folder backup, versioning, and restore after a Windows reinstall.</summary>

@@ -27,3 +27,4 @@ signing.key
 KWDMLog/
 FRESH-AGENT-HANDOFF.md
 .pat
+chocolatey/*.nupkg
