@@ -8,8 +8,9 @@
     <projectUrl>https://github.com/LRGEX/Restore</projectUrl>
     <projectSourceUrl>https://github.com/LRGEX/Restore</projectSourceUrl>
     <packageSourceUrl>https://github.com/LRGEX/Restore</packageSourceUrl>
-    <iconUrl>https://raw.githubusercontent.com/LRGEX/Restore/master/assets/logo.png</iconUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/LRGEX/Restore@v1.7.4/assets/logo.png</iconUrl>
     <licenseUrl>https://github.com/LRGEX/Restore/blob/master/LICENSE</licenseUrl>
+    <releaseNotes>https://github.com/LRGEX/Restore/releases/tag/v1.7.4</releaseNotes>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <summary>Automatic folder backup, versioning, and restore after a Windows reinstall.</summary>
     <description>Protects selected folders (game saves, app settings, projects) by backing them up to your cloud storage. After a Windows reinstall, restores every folder to its exact original path - even if your username or drive letters changed. Portable, open source, works with any cloud service.</description>

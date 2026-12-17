@@ -226,8 +226,9 @@ $nuspecContent = @"
     <projectUrl>https://github.com/LRGEX/Restore</projectUrl>
     <projectSourceUrl>https://github.com/LRGEX/Restore</projectSourceUrl>
     <packageSourceUrl>https://github.com/LRGEX/Restore</packageSourceUrl>
-    <iconUrl>https://raw.githubusercontent.com/LRGEX/Restore/master/assets/logo.png</iconUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/LRGEX/Restore@v$version/assets/logo.png</iconUrl>
     <licenseUrl>https://github.com/LRGEX/Restore/blob/master/LICENSE</licenseUrl>
+    <releaseNotes>https://github.com/LRGEX/Restore/releases/tag/v$version</releaseNotes>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <summary>Automatic folder backup, versioning, and restore after a Windows reinstall.</summary>
     <description>Protects selected folders (game saves, app settings, projects) by backing them up to your cloud storage. After a Windows reinstall, restores every folder to its exact original path - even if your username or drive letters changed. Portable, open source, works with any cloud service.</description>
@@ -247,7 +248,7 @@ $chocoInstallContent = @"
 New-Item -ItemType Directory -Path `$installDir -Force | Out-Null
 
 `$exePath = Join-Path `$installDir '$EXE_NAME'
-Get-ChocolateyWebFile -PackageName `$packageName -FileFullPath `$exePath -Url64bit '$DOWNLOAD_BASE/$EXE_NAME' -Checksum64 '$lowerHash' -ChecksumType64 'sha256'
+Get-ChocolateyWebFile -PackageName `$packageName -FileFullPath `$exePath -Url64bit 'https://github.com/LRGEX/Restore/releases/download/v$version/$EXE_NAME' -Checksum64 '$lowerHash' -ChecksumType64 'sha256'
 
 Write-Host "LRGEX Restore downloaded to: `$exePath"
 Write-Host "Run it to set up your backup folder (first-run wizard)."
