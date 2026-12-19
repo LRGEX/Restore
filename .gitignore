@@ -10,6 +10,8 @@
 AGENT.md
 deploy.bat
 deploy.ps1
+winget-choco.bat
+winget-choco.ps1
 latest.json
 junction-config.json
 sync.log
