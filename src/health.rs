@@ -115,6 +115,15 @@ pub fn get_health() -> HealthResult {
         };
     }
 
+    // 2.5. No folders added yet = truthful ready state (never fake "preparing first backup")
+    if crate::config::load_config().junctions.is_empty() {
+        return HealthResult {
+            status: "GREEN".into(),
+            label: "Ready — add a folder to start backing up".into(),
+            reason: String::new(),
+        };
+    }
+
     // 3. Read last sync status
     match std::fs::read_to_string(status_path()) {
         Ok(data) => {

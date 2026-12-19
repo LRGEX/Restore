@@ -118,6 +118,75 @@ pub fn config_path() -> PathBuf {
     data_dir().join("junction-config.json")
 }
 
+/// Write `data` atomically via PID+sequence-suffixed temp file + rename.
+/// When `keep_bak` is true and `path` already exists, snapshots the previous
+/// file to `<filename>.bak` before replacing.
+pub fn write_atomic(path: &Path, data: &str, keep_bak: bool) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let fname = path.file_name().unwrap_or_default().to_string_lossy();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
+    let bak = parent.join(format!("{}.bak", fname));
+
+    // Write + flush to temp file first
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        if let Err(e) = f.write_all(data.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+
+    // Snapshot previous valid file as `.bak` before replacing
+    if keep_bak && path.exists() {
+        let _ = std::fs::copy(path, &bak);
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn parse_config_file(path: &Path) -> Option<(Config, String)> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+    let cfg: Config = serde_json::from_str(&clean).ok()?;
+    Some((cfg, clean))
+}
+
 /// Save config with path contraction (absolute → portable).
 pub fn save_config(cfg: &Config) -> bool {
     // L5/M-T2: returns success AND logs on failure — a silently-dropped
@@ -139,7 +208,7 @@ pub fn save_config(cfg: &Config) -> bool {
     }
     match serde_json::to_string_pretty(&cfg) {
         Ok(data) => {
-            if std::fs::write(&path, data).is_ok() {
+            if write_atomic(&path, &data, true).is_ok() {
                 true
             } else {
                 crate::synclog::write("[CONFIG-FAIL] could not write junction-config.json — change NOT saved");
@@ -155,13 +224,30 @@ pub fn save_config(cfg: &Config) -> bool {
 
 /// Load config with path expansion and healing.
 pub fn load_config() -> Config {
-    let path = config_path();
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(data) => data.strip_prefix('\u{feff}').unwrap_or(&data).to_string(),
-        Err(_) => return Config::default(),
-    };
+    load_config_from(&config_path())
+}
 
-    let mut cfg: Config = serde_json::from_str(&raw).unwrap_or_default();
+fn load_config_from(path: &Path) -> Config {
+    let (mut cfg, raw) = match parse_config_file(path) {
+        Some(ok) => ok,
+        None => {
+            let bak = path.with_file_name("junction-config.json.bak");
+            match parse_config_file(&bak) {
+                Some((recovered, clean)) => {
+                    crate::synclog::write("[CONFIG-RECOVER] junction-config.json unreadable/corrupt — recovered from .bak");
+                    // Restore primary atomically WITHOUT clobbering the good .bak
+                    let _ = write_atomic(path, &clean, false);
+                    (recovered, clean)
+                }
+                None => {
+                    if path.exists() {
+                        crate::synclog::write("[CONFIG-ERROR] junction-config.json AND .bak both corrupt — using empty default");
+                    }
+                    return Config::default();
+                }
+            }
+        }
+    };
     let mut needs_save = false;
     let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
     let current_user = user_profile.rsplit(std::path::MAIN_SEPARATOR).next().unwrap_or("").to_lowercase();
@@ -214,7 +300,7 @@ pub fn load_config() -> Config {
         if let Ok(new_raw) = serde_json::to_string_pretty(&contracted) {
             if new_raw != raw {
                 crate::synclog::write("  [MIGRATE] Saving portable config");
-                let _ = std::fs::write(&path, new_raw);
+                let _ = write_atomic(path, &new_raw, true);
             }
         }
     }
@@ -225,6 +311,11 @@ pub fn load_config() -> Config {
 pub fn is_home() -> bool {
     // Check WITHOUT creating .lrgex (prevents stray folder on Desktop/Downloads).
     script_dir().join(".lrgex").join("home").exists()
+}
+
+/// True when running from an Inno Setup install directory (unins000.exe sits alongside the exe).
+pub fn is_inno_install() -> bool {
+    script_dir().join("unins000.exe").exists()
 }
 
 const REG_PATH: &str = r"SOFTWARE\LRGEX\Restore";
@@ -815,5 +906,66 @@ mod tests {
         else { let _ = std::fs::write(&cfg_path, &backup); }
         let _ = std::fs::remove_dir_all(&new_dir);
         let _ = std::fs::remove_dir_all(&live_dir);
+    }
+
+    #[test]
+    fn test_atomic_write_and_bak_recovery() {
+        let dir = std::env::temp_dir().join(format!("lrgex_cfg_bak_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("junction-config.json");
+        let bak_path = dir.join("junction-config.json.bak");
+
+        let v1 = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": "%USERPROFILE%\\Saved Games\\TestGame",
+                "AutoRestore": true,
+                "Created": "2026-12-19",
+                "IsGame": true
+            }],
+            "SyncIntervalMinutes": 60,
+            "MaxVersions": 3,
+            "ExcludedNames": []
+        });
+        let v2 = serde_json::json!({
+            "Junctions": [
+                {
+                    "SourcePath": "%USERPROFILE%\\Saved Games\\TestGame",
+                    "AutoRestore": true,
+                    "Created": "2026-12-19",
+                    "IsGame": true
+                },
+                {
+                    "SourcePath": "%USERPROFILE%\\Documents\\Notes",
+                    "AutoRestore": false,
+                    "Created": "2026-12-19",
+                    "IsGame": false
+                }
+            ],
+            "SyncIntervalMinutes": 30,
+            "MaxVersions": 4,
+            "ExcludedNames": []
+        });
+
+        // First write creates primary; second write snapshots v1 into .bak and writes v2
+        write_atomic(&cfg_path, &v1.to_string(), true).unwrap();
+        assert!(cfg_path.exists());
+        write_atomic(&cfg_path, &v2.to_string(), true).unwrap();
+        assert!(bak_path.exists());
+
+        // Now write v2 again so .bak also holds v2, then simulate mid-write corruption on primary
+        write_atomic(&cfg_path, &v2.to_string(), true).unwrap();
+        std::fs::write(&cfg_path, "{truncated corrupt json").unwrap();
+
+        let recovered = load_config_from(&cfg_path);
+        assert_eq!(recovered.junctions.len(), 2, "must recover all junctions from .bak");
+        assert_eq!(recovered.sync_interval_minutes, 30);
+        assert_eq!(recovered.max_versions, 4);
+
+        // Primary file must be repaired and .bak must STILL be valid JSON (not clobbered by corrupt primary)
+        assert!(parse_config_file(&cfg_path).is_some(), "primary must be repaired after recovery");
+        assert!(parse_config_file(&bak_path).is_some(), ".bak must not be overwritten with corrupt primary");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

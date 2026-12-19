@@ -103,6 +103,19 @@ fn main() {
         }
         return;
     }
+    // Inno launcher forwarding: when launched via Desktop/Start Menu shortcut from
+    // an Inno install dir and the user's cloud home already exists, forward directly
+    // BEFORE acquiring the single-instance mutex (zero race, no "Already Installed" error).
+    if !config::is_home() && config::is_inno_install() {
+        if let Some(home) = config::canonical_home() {
+            let home_exe = home.join("LRGEXRestore.exe");
+            if home_exe.exists() {
+                let _ = std::process::Command::new(&home_exe).spawn();
+                return;
+            }
+        }
+    }
+
     // Single instance — only for GUI mode (not -sync, -link, -autorestore)
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::Foundation::GetLastError;

@@ -29,7 +29,7 @@ function Check($label, $condition, $detail) {
 }
 
 $DOWNLOAD_BASE = "https://download.lrgex.com/app/rst/lrgex-restore"
-$EXE_NAME = "LRGEXRestore.exe"
+$SETUP_NAME = "LRGEXRestore-Setup.exe"
 $PROJECT_ROOT = $PSScriptRoot
 Set-Location $PROJECT_ROOT
 
@@ -49,14 +49,14 @@ try {
 }
 
 $version = $manifest.version
-$exeHash = $manifest.platforms.'windows-x86_64'.exe_sha256
+$setupHash = $manifest.platforms.'windows-x86_64'.setup_sha256
 
 # ========== VERIFICATION GATE 1: manifest is valid ==========
 Write-Host ""
 Write-Host "  Verification:" -ForegroundColor White
 $gate1 = $true
 if (-not (Check "Version extracted (semver)" ($version -match '^\d+\.\d+\.\d+$') "got '$version'")) { $gate1 = $false }
-if (-not (Check "Hash extracted (64 chars)" ($exeHash.Length -eq 64) "got $($exeHash.Length) chars")) { $gate1 = $false }
+if (-not (Check "Setup hash extracted (64 chars)" ($setupHash -and $setupHash.Length -eq 64) "got '$setupHash'")) { $gate1 = $false }
 
 # VERSION GUARD: Cargo.toml must match deployed latest.json - proves deploy.ps1
 # was run AFTER the version bump. Refuses if either direction is stale.
@@ -71,47 +71,47 @@ if (-not (Check "Cargo.toml ($cargoVersion) == deployed ($version)" ($cargoVersi
     }
 }
 
-if (-not $gate1) { Fail "Manifest" "latest.json is missing version or exe_sha256" }
+if (-not $gate1) { Fail "Manifest" "latest.json is missing version or setup_sha256" }
 Write-Host ""
 
-# ========== STEP 2: Verify the deployed exe hash matches ==========
-Write-Host "[2/5] Verifying deployed exe hash matches manifest..." -ForegroundColor Yellow
+# ========== STEP 2: Verify the deployed GitHub release setup hash matches ==========
+Write-Host "[2/5] Verifying GitHub release installer hash matches manifest..." -ForegroundColor Yellow
 
-$exeTmp = Join-Path $env:TEMP "lrgex-pkg-verify.exe"
+$releaseSetupUrl = "https://github.com/LRGEX/Restore/releases/download/v$version/$SETUP_NAME"
+$exeTmp = Join-Path $env:TEMP "lrgex-pkg-verify-setup.exe"
 try {
-    Invoke-WebRequest "$DOWNLOAD_BASE/$EXE_NAME`?v=$version" -OutFile $exeTmp -UseBasicParsing -TimeoutSec 120
+    Invoke-WebRequest $releaseSetupUrl -OutFile $exeTmp -UseBasicParsing -TimeoutSec 120
 } catch {
-    Fail "Download" "Cannot download $DOWNLOAD_BASE/$EXE_NAME - server issue? ($_)"
+    Fail "Download" "Cannot download $releaseSetupUrl - did deploy.ps1 upload setup to GitHub release? ($_)"
 }
 
 $downloadedHash = (Get-FileHash $exeTmp -Algorithm SHA256).Hash.ToLowerInvariant()
 Remove-Item $exeTmp -Force -ErrorAction SilentlyContinue
 
-# ========== VERIFICATION GATE 2: deployed exe matches manifest ==========
-if (-not (Check "Deployed exe hash == manifest hash" ($downloadedHash -eq $exeHash) "manifest=$exeHash downloaded=$downloadedHash")) {
-    Fail "Hash mismatch" "The exe on the server doesn't match latest.json - CDN cache issue or stale deploy"
+# ========== VERIFICATION GATE 2: deployed setup matches manifest ==========
+if (-not (Check "GitHub release setup hash == manifest hash" ($downloadedHash -eq $setupHash) "manifest=$setupHash downloaded=$downloadedHash")) {
+    Fail "Hash mismatch" "The setup exe on GitHub release doesn't match latest.json - stale release or deploy"
 }
 Write-Host ""
 Write-Host "  Version:  $version" -ForegroundColor Green
-Write-Host "  Hash:     $exeHash" -ForegroundColor Green
+Write-Host "  Hash:     $setupHash" -ForegroundColor Green
 Write-Host ""
 
 # ========== STEP 3: Generate winget manifests (3 YAML files) ==========
 Write-Host "[3/5] Generating winget manifests..." -ForegroundColor Yellow
 
-# Winget manifest pattern: MIRRORS the merged Compress manifests exactly
+# Winget manifest pattern: Template B (Inno Setup) - mirrors merged LRGEX.Compress
 # - 3-part version (matches Cargo.toml + GitHub tag)
-# - InstallerUrl = GitHub release asset (deploy.ps1 uploads the same exe there;
-#   hash identical to the CDN copy - verified)
-# - LicenseUrl branch = master (this repo's default branch - /main/ 404s and
-#   fails winget URL validation, see PR #506547 first attempt)
+# - InstallerType: inno with /CURRENTUSER scope flag (prevents UAC hang in validation VM)
+# - ProductCode: LRGEX Restore_is1 (matches Inno Setup AppId)
+# - LicenseUrl branch = master (this repo's default branch)
 
 $wingetVersion = "$version"
 $wingetDir = Join-Path $PROJECT_ROOT "winget-manifest\$wingetVersion"
 New-Item -ItemType Directory -Path $wingetDir -Force | Out-Null
 
 # UPPERCASE hash for winget (opposite of chocolatey)
-$upperHash = $exeHash.ToUpperInvariant()
+$upperHash = $setupHash.ToUpperInvariant()
 
 # ManifestVersion: 1.6.0 EXACTLY - the proven value (not 1.4.x, not 1.9.0)
 
@@ -127,11 +127,16 @@ $yamlInstaller = @"
 PackageIdentifier: LRGEX.Restore
 PackageVersion: $wingetVersion
 InstallerLocale: en-US
-InstallerType: portable
+InstallerType: inno
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/LRGEX/Restore/releases/download/v$version/$EXE_NAME
+    InstallerUrl: $releaseSetupUrl
     InstallerSha256: $upperHash
+    InstallerSwitches:
+      Silent: /VERYSILENT /NORESTART /CURRENTUSER
+      SilentWithProgress: /VERYSILENT /NORESTART /CURRENTUSER
+    Scope: user
+    ProductCode: LRGEX Restore_is1
 ManifestType: installer
 ManifestVersion: 1.6.0
 "@
@@ -197,7 +202,7 @@ foreach ($f in $yamlFiles) {
     if (-not (Check "$fname has no BOM" (-not $hasBom) "BOM detected")) { $gate3 = $false }
     if (-not (Check "$fname has LF endings" (-not $hasCRLF) "CRLF detected")) { $gate3 = $false }
 }
-if (-not (Check "Installer type is portable" ($yamlInstaller -match "InstallerType:\s*portable") "wrong installer type")) { $gate3 = $false }
+if (-not (Check "Installer type is inno" ($yamlInstaller -match "InstallerType:\s*inno") "wrong installer type")) { $gate3 = $false }
 if (-not (Check "ManifestVersion is 1.6.0" ($yamlInstaller -match "ManifestVersion:\s*1\.6\.0") "wrong version - must be exactly 1.6.0")) { $gate3 = $false }
 if (-not (Check "Hash is UPPERCASE 64 chars" ($upperHash.Length -eq 64 -and $upperHash -ceq $upperHash.ToUpper()) "hash format wrong")) { $gate3 = $false }
 if (-not $gate3) { Fail "Winget manifest" "One or more YAML files failed validation" }
@@ -209,7 +214,7 @@ Write-Host ""
 Write-Host "[4/5] Generating Chocolatey package..." -ForegroundColor Yellow
 
 # LOWERCASE hash for chocolatey (opposite of winget)
-$lowerHash = $exeHash.ToLowerInvariant()
+$lowerHash = $setupHash.ToLowerInvariant()
 
 $chocoDir = Join-Path $PROJECT_ROOT "chocolatey"
 $chocoTools = Join-Path $chocoDir "tools"
@@ -243,30 +248,53 @@ $nuspecContent = @"
 $chocoInstallContent = @"
 `$ErrorActionPreference = 'Stop'
 
-`$packageName = 'lrgex-restore'
-`$installDir = Join-Path `$env:LOCALAPPDATA 'LRGEX-Restore'
-New-Item -ItemType Directory -Path `$installDir -Force | Out-Null
+if (-not [Environment]::Is64BitOperatingSystem) {
+    throw 'LRGEX Restore requires 64-bit Windows.'
+}
 
-`$exePath = Join-Path `$installDir '$EXE_NAME'
-Get-ChocolateyWebFile -PackageName `$packageName -FileFullPath `$exePath -Url64bit 'https://github.com/LRGEX/Restore/releases/download/v$version/$EXE_NAME' -Checksum64 '$lowerHash' -ChecksumType64 'sha256'
+`$packageArgs = @{
+    packageName    = 'lrgex-restore'
+    fileType       = 'exe'
+    url64bit       = '$releaseSetupUrl'
+    checksum64     = '$lowerHash'
+    checksumType64 = 'sha256'
+    softwareName   = 'LRGEX Restore*'
+    silentArgs     = '/VERYSILENT /NORESTART /NOCANCEL /SP- /ALLUSERS'
+    validExitCodes = @(0, 3010)
+}
 
-Write-Host "LRGEX Restore downloaded to: `$exePath"
-Write-Host "Run it to set up your backup folder (first-run wizard)."
+Install-ChocolateyPackage @packageArgs
 "@
 
 $chocoUninstallContent = @"
 `$ErrorActionPreference = 'Stop'
 
-`$installDir = Join-Path `$env:LOCALAPPDATA 'LRGEX-Restore'
-`$exePath = Join-Path `$installDir '$EXE_NAME'
+`$packageName = 'lrgex-restore'
+`$uninstaller = `$null
 
-if (Test-Path `$exePath) {
-    Remove-Item `$exePath -Force
+`$machineKey = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LRGEX Restore_is1' -ErrorAction SilentlyContinue
+if (`$machineKey -and `$machineKey.UninstallString) {
+    `$uninstaller = `$machineKey.UninstallString.Trim('"')
 }
-if ((Test-Path `$installDir) -and -not (Get-ChildItem `$installDir)) {
-    Remove-Item `$installDir -Force
+
+if (-not `$uninstaller) {
+    `$userKey = Get-ItemProperty -Path 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\LRGEX Restore_is1' -ErrorAction SilentlyContinue
+    if (`$userKey -and `$userKey.UninstallString) {
+        `$uninstaller = `$userKey.UninstallString.Trim('"')
+    }
 }
-Write-Warning "Your cloud backup folder (LRGEX-saves) is NOT touched by uninstall."
+
+if (`$uninstaller) {
+    Uninstall-ChocolateyPackage ``
+        -PackageName `$packageName ``
+        -FileType exe ``
+        -SilentArgs '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' ``
+        -File `$uninstaller
+} else {
+    Write-Warning "LRGEX Restore uninstaller not found in registry. Manual cleanup may be needed."
+}
+
+Write-Warning "Your cloud backup folder is NOT touched by uninstall."
 "@
 
 $nuspecPath = Join-Path $chocoDir "lrgex-restore.nuspec"
@@ -302,7 +330,7 @@ $onWinget = winget search LRGEX.Restore 2>$null | Select-String "LRGEX.Restore"
 Write-Host "  WINGET SUBMISSION:" -ForegroundColor Cyan
 if ($onWinget) {
     Write-Host "    Package already on winget - UPDATE (no PAT needed):" -ForegroundColor White
-    Write-Host "    wingetcreate update LRGEX.Restore -u https://github.com/LRGEX/Restore/releases/download/v$version/$EXE_NAME -v $version -s -n" -ForegroundColor Cyan
+    Write-Host "    wingetcreate update LRGEX.Restore -u $releaseSetupUrl -v $version -s -n" -ForegroundColor Cyan
     Write-Host "    (browser opens, sign in as LRGEX, PR created)" -ForegroundColor Gray
 } else {
     Write-Host "    NEW package - first submission (needs PAT):" -ForegroundColor White
@@ -328,12 +356,12 @@ Write-Host "  ALL CHECKS PASSED - READY TO SUBMIT" -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Version:       $version (winget: $wingetVersion)" -ForegroundColor White
-Write-Host "  SHA-256:       $exeHash" -ForegroundColor White
+Write-Host "  SHA-256:       $setupHash" -ForegroundColor White
 Write-Host "  Winget:        $wingetDir (3 YAML files, verified)" -ForegroundColor White
 Write-Host "  Chocolatey:    $chocoDir (nuspec + install + uninstall, verified)" -ForegroundColor White
-Write-Host "  Download URL:  $DOWNLOAD_BASE/$EXE_NAME" -ForegroundColor White
+Write-Host "  Download URL:  $releaseSetupUrl" -ForegroundColor White
 Write-Host ""
-Write-Host "  Manifest hash == deployed exe hash: VERIFIED" -ForegroundColor Green
+Write-Host "  Release setup hash == manifest hash: VERIFIED" -ForegroundColor Green
 Write-Host "  YAML LF endings + no BOM:            VERIFIED" -ForegroundColor Green
 Write-Host "  ManifestVersion 1.6.0:               VERIFIED" -ForegroundColor Green
 Write-Host "  Hash UPPERCASE (winget):             VERIFIED" -ForegroundColor Green

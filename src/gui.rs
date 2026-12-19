@@ -891,12 +891,18 @@ pub fn run() {
     // Initial state
     refresh_folders(&app);
     let h = health::get_health();
-    app.set_health_text(format!(" {} ", h.label).into());
-    app.set_health_color(match h.status.as_str() {
+    let init_health_text: slint::SharedString = if h.reason.is_empty() {
+        format!(" {} ", h.label).into()
+    } else {
+        format!(" {} - {} ", h.label, h.reason).into()
+    };
+    let init_health_color = match h.status.as_str() {
         "GREEN" => slint::Color::from_rgb_u8(76, 175, 80),
         "AMBER" => slint::Color::from_rgb_u8(200, 140, 0),
         _ => slint::Color::from_rgb_u8(200, 30, 30),
-    });
+    };
+    app.set_health_text(init_health_text.clone());
+    app.set_health_color(init_health_color);
     update_rc_label(&app);
 
     // First launch from home: auto-enable right-click (flag set by setup_home).
@@ -1879,9 +1885,11 @@ Failed: {}", failures.join(", ")));
         });
     }
 
-    // Shared cache for last health result (avoids schtasks on every 3s tick)
+    // Shared cache for last health result (avoids schtasks on every 3s tick).
+    // Seeded with the initial startup health so the first progress tick never
+    // overwrites the banner back to "Checking..." for 30 seconds.
     let health_cache: std::sync::Arc<std::sync::Mutex<(slint::SharedString, slint::Color)>> =
-        std::sync::Arc::new(std::sync::Mutex::new((" Checking...".into(), slint::Color::from_rgb_u8(76, 175, 80))));
+        std::sync::Arc::new(std::sync::Mutex::new((init_health_text, init_health_color)));
 
     // --- Input dialog OK handler (routes by input-mode) ---
     {
@@ -2133,7 +2141,11 @@ Failed: {}", failures.join(", ")));
             let cache_tick = cache.clone(); // FnMut timer: fresh Arc clone per tick
             std::thread::spawn(move || {
                 let h = health::get_health();
-                let text: slint::SharedString = format!(" {} - {} ", h.label, h.reason).into();
+                let text: slint::SharedString = if h.reason.is_empty() {
+                    format!(" {} ", h.label).into()
+                } else {
+                    format!(" {} - {} ", h.label, h.reason).into()
+                };
                 let color = match h.status.as_str() {
                     "GREEN" => slint::Color::from_rgb_u8(76, 175, 80),
                     "AMBER" => slint::Color::from_rgb_u8(200, 140, 0),
@@ -2326,19 +2338,19 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
 
     if let Some(picked) = picked {
         // v1.7.1: ask HOW to use the picked folder.
-        // Yes    = create a dedicated "LRGEX-saves" subfolder (clean isolation)
+        // Yes    = create a dedicated "LRGEX-Restore" subfolder (clean isolation)
         // No     = use the folder directly (scaffold in its root)
         // Cancel = user wants a CUSTOM name: they create+pick the folder themselves
         let choice = rfd::MessageDialog::new()
             .set_title("How to use this folder?")
             .set_description(&format!(
-                "You picked:\n{}\n\nYES — Create a dedicated 'LRGEX-saves' subfolder here (recommended: everything stays isolated in one place).\n\nNO — Use this folder directly. The app, backups, and settings will be created in its root, alongside anything already inside it.\n\nCANCEL — Use a differently-named folder: create it yourself, then pick it.",
+                "You picked:\n{}\n\nYES — Create a dedicated 'LRGEX-Restore' subfolder here (recommended: everything stays isolated in one place).\n\nNO — Use this folder directly. The app, backups, and settings will be created in its root, alongside anything already inside it.\n\nCANCEL — Use a differently-named folder: create it yourself, then pick it.",
                 picked.display()))
             .set_buttons(rfd::MessageButtons::YesNoCancel)
             .show();
 
         let home = match choice {
-            rfd::MessageDialogResult::Yes => picked.join("LRGEX-saves"),
+            rfd::MessageDialogResult::Yes => picked.join("LRGEX-Restore"),
             rfd::MessageDialogResult::No => picked,
             _ => {
                 // Custom name: user creates the folder, picks it
@@ -2382,11 +2394,14 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             // Flag: tell the new exe (launching from home) to enable right-click by default.
             let _ = std::fs::write(home.join(".lrgex").join("enable-rc"), "");
 
+            let is_inno = config::is_inno_install();
+
             // DESKTOP shortcut pointing at the CLOUD HOME exe — visible,
-            // obvious, right in front of the user. Works for winget, choco,
-            // and website downloads. Without this, users must navigate to
-            // the hidden cloud folder every time.
-            {
+            // obvious, right in front of the user. For Inno installs, Inno
+            // already placed LRGEX Restore.lnk on the Desktop + Start Menu
+            // (and main.rs forwards it to the cloud home), so skip creating
+            // a duplicate icon.
+            if !is_inno {
                 // Resolve the REAL Desktop via PowerShell (handles OneDrive
                 // redirect — %USERPROFILE%\Desktop is wrong for redirected users)
                 let desktop_result = std::process::Command::new("powershell.exe")
@@ -2420,23 +2435,28 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             }
 
             // Tell the user where to find the app.
-            // v1.7.4: winget-aware message — if running from a winget-managed
-            // path, tell the user how to remove it the winget way instead of
-            // "delete this copy" (which is confusing for a package-managed exe).
             let is_winget = exe.display().to_string().to_lowercase().contains("microsoft\\winget\\packages");
-            let cleanup_msg = if is_winget {
-                "\n\nThis copy was installed by winget — you can remove it with:\nwinget uninstall LRGEX.Restore".to_string()
+            let setup_desc = if is_inno {
+                format!(
+                    "LRGEX Restore is now configured at:\n{}\n\nUse the Desktop or Start Menu shortcut to launch it anytime.",
+                    home.display()
+                )
             } else {
-                format!("\n\nYou can delete this copy ({}).", exe.display())
+                let cleanup_msg = if is_winget {
+                    "\n\nThis copy was installed by winget — you can remove it with:\nwinget uninstall LRGEX.Restore".to_string()
+                } else {
+                    format!("\n\nYou can delete this copy ({}).", exe.display())
+                };
+                format!(
+                    "LRGEX Restore is now installed at:\n{}\n\nA desktop shortcut has been created — double-click it to launch.{}",
+                    home.display(),
+                    cleanup_msg
+                )
             };
 
             rfd::MessageDialog::new()
                 .set_title("Setup Complete")
-                .set_description(&format!(
-                    "LRGEX Restore is now installed at:\n{}\n\nA desktop shortcut has been created — double-click it to launch.{}",
-                    home.display(),
-                    cleanup_msg
-                ))
+                .set_description(&setup_desc)
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
 

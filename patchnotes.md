@@ -1,5 +1,25 @@
 # Patch Notes — LRGEX Restore
 
+## v1.7.5 — Windows Installer (Desktop + Start Menu) + Atomic Config Recovery
+
+### Unified Windows Installer (`LRGEXRestore-Setup.exe`)
+- Dual-mode Inno Setup installer for WinGet, Chocolatey, and direct download — identical behavior everywhere
+- Creates Desktop and Start Menu shortcuts + adds `LRGEXRestore` to `PATH` immediately at install time (works for both Admin and standard users)
+- Launching from the installed shortcut seamlessly opens your configured cloud home with zero duplicate icons
+- Standalone portable `LRGEXRestore.exe` remains available alongside the installer
+
+### Atomic config writes + `.bak` recovery
+- `junction-config.json` and change-detection manifests now write atomically via `MoveFileExW` (`MOVEFILE_WRITE_THROUGH`)
+- Previous valid `junction-config.json` is snapshotted to `.lrgex/junction-config.json.bak` (~2 KB) and automatically recovered if a crash or cloud-sync lock ever corrupts the primary file
+
+### Fixed: restore progress stuck at `0%`
+- Restore decompression now streams live progress bytes instead of opening the archive twice and displaying `0%` until completion
+
+### Fixed: startup banner stuck on "Checking..." + cleaner first-run defaults
+- Health banner shows live status immediately on launch (no 30-second `"Checking..."` stall or trailing `" - "`)
+- Fresh installs with 0 folders show `"Ready — add a folder to start backing up"` instead of `"Starting up — preparing your first backup"`
+- Default isolated subfolder name updated from `LRGEX-saves` to `LRGEX-Restore` (existing installations unaffected)
+
 ## v1.7.4 — Start Menu shortcut + winget-ready
 
 ### Start Menu shortcut created on first-run setup

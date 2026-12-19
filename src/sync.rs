@@ -250,38 +250,6 @@ pub fn walk_tree(base: &Path, excluded: &[String]) -> Option<(Vec<FileEnt>, u64,
     Some((out, total, count))
 }
 
-fn walk_inner(base: &Path, current: &Path, excluded: &[String], out: &mut Vec<FileEnt>, total: &mut u64, failed: &mut Vec<String>) {
-    let entries = match std::fs::read_dir(current) {
-        Ok(e) => e,
-        Err(_) => {
-            failed.push(current.to_string_lossy().to_string());
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_s = name.to_string_lossy();
-        if excluded.iter().any(|e| e.as_str() == name_s.as_ref()) { continue; }
-
-        let ft = match entry.file_type() { Ok(t) => t, Err(_) => continue };
-        if ft.is_symlink() { continue; }
-
-        let path = entry.path();
-        if ft.is_dir() {
-            walk_inner(base, &path, excluded, out, total, failed);
-        } else {
-            let meta = entry.metadata();
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let mtime = meta.as_ref().ok().and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()).unwrap_or(0);
-            *total += size;
-            let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
-            out.push(FileEnt { path, rel, size, mtime });
-        }
-    }
-}
-
 /// Exact header construction for tar 0.4 (deterministic: mtime/uid/gid zeroed, 0o644).
 fn make_header(size: u64, mtime: u64) -> tar::Header {
     let mut h = tar::Header::new_gnu();
@@ -1041,11 +1009,15 @@ impl std::io::Read for CountingReader {
 
 /// Unpack an archive into dest with a FRESH decoder (the zstd stream is
 /// single-use). `preserve_mtime=false` for the legacy/FAT32 fallback.
-fn unpack_fresh(archive: &Path, dest: &Path, preserve_mtime: bool) -> Result<(), String> {
-    use std::io::Read;
+fn unpack_fresh(
+    archive: &Path,
+    dest: &Path,
+    preserve_mtime: bool,
+    bytes_read: Arc<AtomicU64>,
+) -> Result<(), String> {
+    bytes_read.store(0, Ordering::Relaxed);
     let f = std::fs::File::open(archive).map_err(|e| e.to_string())?;
-    let bytes_read = Arc::new(AtomicU64::new(0));
-    let counting_file = CountingReader { inner: f, counter: bytes_read.clone() };
+    let counting_file = CountingReader { inner: f, counter: bytes_read };
     let decoder = zstd::Decoder::new(counting_file).map_err(|e| e.to_string())?;
     let mut tar = tar::Archive::new(decoder);
     tar.set_preserve_mtime(preserve_mtime);
@@ -1077,23 +1049,7 @@ pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
     let leaf_name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     crate::synclog::write(&format!("  [DECOMPRESS] {} size={} bytes", leaf_name, arch_size));
 
-    let file = match std::fs::File::open(archive) {
-        Ok(f) => f,
-        Err(e) => { let _ = std::fs::remove_dir_all(&temp_dir); return (false, format!("cannot open archive: {}", e)); }
-    };
-
     let bytes_read = Arc::new(AtomicU64::new(0));
-    let counting_file = CountingReader { inner: file, counter: bytes_read.clone() };
-
-    let decoder = match zstd::Decoder::new(counting_file) {
-        Ok(d) => d,
-        Err(e) => { let _ = std::fs::remove_dir_all(&temp_dir); return (false, format!("corrupt archive (zstd): {}", e)); }
-    };
-    let mut tar = tar::Archive::new(decoder);
-    // Restore REAL mtimes (new archives carry them, clamped FAT32-safe).
-    tar.set_preserve_mtime(true);
-    tar.set_preserve_permissions(false);
-
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = stop.clone();
     let bytes_clone = bytes_read.clone();
@@ -1110,10 +1066,9 @@ pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
         }
     });
 
-    let _ = &tar; // built above for the header probe
     // Unpack with a FRESH decoder per attempt — the zstd stream is consumed
     // by the first unpack and cannot be replayed.
-    let mut unpack_result = unpack_fresh(archive, &temp_dir, true);
+    let mut unpack_result = unpack_fresh(archive, &temp_dir, true, bytes_read.clone());
     if unpack_result.is_err() {
         // LEGACY-ARCHIVE FALLBACK: pre-v1.7 archives carry mtime=0 (1970)
         // which FAT32 rejects (pre-1980 impossible). Retry WITHOUT metadata —
@@ -1121,7 +1076,7 @@ pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
         crate::synclog::write("  [DECOMPRESS] retry without metadata (legacy archive / FAT32 destination)");
         let _ = std::fs::remove_dir_all(&temp_dir);
         let _ = std::fs::create_dir_all(&temp_dir);
-        unpack_result = unpack_fresh(archive, &temp_dir, false);
+        unpack_result = unpack_fresh(archive, &temp_dir, false, bytes_read.clone());
     }
     if let Err(e) = unpack_result {
         stop.store(true, Ordering::Relaxed);
@@ -1353,7 +1308,7 @@ fn detect_change(stored: &[FileMeta], current_files: &[FileEnt], progress: Optio
 
 fn write_stored_manifest(sidecar: &Path, manifest: &[FileMeta]) {
     if let Ok(json) = serde_json::to_string(manifest) {
-        let _ = std::fs::write(sidecar, format!("manifest:{}", json));
+        let _ = crate::config::write_atomic(sidecar, &format!("manifest:{}", json), false);
     }
 }
 
