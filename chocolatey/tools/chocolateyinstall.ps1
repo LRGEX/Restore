@@ -1,11 +1,18 @@
 $ErrorActionPreference = 'Stop'
 
-$packageName = 'lrgex-restore'
-$installDir = Join-Path $env:LOCALAPPDATA 'LRGEX-Restore'
-New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+if (-not [Environment]::Is64BitOperatingSystem) {
+    throw 'LRGEX Restore requires 64-bit Windows.'
+}
 
-$exePath = Join-Path $installDir 'LRGEXRestore.exe'
-Get-ChocolateyWebFile -PackageName $packageName -FileFullPath $exePath -Url64bit 'https://github.com/LRGEX/Restore/releases/download/v1.7.4/LRGEXRestore.exe' -Checksum64 '32a8c3db06a384c8229b562d9c1abfb1fe64e946826242d3859dbe2e228b9c01' -ChecksumType64 'sha256'
+$packageArgs = @{
+    packageName    = 'lrgex-restore'
+    fileType       = 'exe'
+    url64bit       = 'https://github.com/LRGEX/Restore/releases/download/v1.7.5/LRGEXRestore-Setup.exe'
+    checksum64     = 'c91501d2984780b1304de9ef460060b118ecf45f61207563b55816441d2a92fe'
+    checksumType64 = 'sha256'
+    softwareName   = 'LRGEX Restore*'
+    silentArgs     = '/VERYSILENT /NORESTART /NOCANCEL /SP- /ALLUSERS'
+    validExitCodes = @(0, 3010)
+}
 
-Write-Host "LRGEX Restore downloaded to: $exePath"
-Write-Host "Run it to set up your backup folder (first-run wizard)."
+Install-ChocolateyPackage @packageArgs
