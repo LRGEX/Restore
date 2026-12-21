@@ -1148,10 +1148,19 @@ pub fn run() {
                 let i = idx as usize;
                 if i >= cfg.junctions.len() { return; }
                 let source_path = cfg.junctions[i].source_path.clone();
-                if let Ok((_, ar)) = ops::toggle_auto_restore(&source_path) {
-                    refresh_folders(&a);
-                    a.set_status_text(format!("Auto-restore {}.", if ar { "ON" } else { "OFF" }).into());
-                    a.set_selected_index(idx);
+                match ops::toggle_auto_restore(&source_path) {
+                    Ok((_, ar)) => {
+                        refresh_folders(&a);
+                        a.set_status_text(format!("Auto-restore {}.", if ar { "ON" } else { "OFF" }).into());
+                        a.set_selected_index(idx);
+                    }
+                    Err(err) => {
+                        rfd::MessageDialog::new()
+                            .set_title("Error")
+                            .set_description(&err)
+                            .set_buttons(rfd::MessageButtons::Ok)
+                            .show();
+                    }
                 }
         });
     }
