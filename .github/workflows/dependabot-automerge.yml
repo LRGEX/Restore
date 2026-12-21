@@ -62,18 +62,21 @@ jobs:
               continue
             fi
 
-            # Guard 2: every commit authored by dependabot[bot] + non-major update-type
+            # Guard 2: every commit is either dependabot[bot], or a GitHub server-side
+            # update-branch 2-parent merge commit authored by our own automerge app;
+            # plus at least one dependabot[bot] commit with non-major update-type.
             if ! COMMITS_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/commits?per_page=100")"; then
               echo "  SKIP #${PR_NUM}: failed to paginate commits"
               continue
             fi
             COMMIT_COUNT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][]] | length')"
-            NON_BOT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select((.author.login // "") != "dependabot[bot]")] | length')"
-            if [ "$COMMIT_COUNT" -eq 0 ] || [ "$NON_BOT" -ne 0 ]; then
-              echo "  SKIP #${PR_NUM}: invalid commit authorship (count=${COMMIT_COUNT} non_bot=${NON_BOT})"
+            BOT_COUNT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select((.author.login // "") == "dependabot[bot]")] | length')"
+            INVALID_COMMITS="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select(((.author.login // "") != "dependabot[bot]") and (((.author.login // "") == "lrgex-restore-automerge[bot]" and (.committer.login // "") == "web-flow" and ((.parents | length) == 2)) | not))] | length')"
+            if [ "$COMMIT_COUNT" -eq 0 ] || [ "$BOT_COUNT" -eq 0 ] || [ "$INVALID_COMMITS" -ne 0 ]; then
+              echo "  SKIP #${PR_NUM}: invalid commit authorship (count=${COMMIT_COUNT} bot=${BOT_COUNT} invalid=${INVALID_COMMITS})"
               continue
             fi
-            COMMIT_MSGS="$(printf '%s' "$COMMITS_JSON" | jq -r '.[][].commit.message')"
+            COMMIT_MSGS="$(printf '%s' "$COMMITS_JSON" | jq -r '.[][] | select((.author.login // "") == "dependabot[bot]") | .commit.message')"
             UPDATE_LINES="$(grep -E '^[[:space:]]*update-type:' <<< "$COMMIT_MSGS" || true)"
             if [ -z "$UPDATE_LINES" ]; then
               echo "  SKIP #${PR_NUM}: zero update-type lines (fail-closed)"
@@ -121,7 +124,7 @@ jobs:
           app-id: ${{ secrets.AUTOMERGE_APP_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
 
-      - name: Approve & merge (or rebase if behind dev)
+      - name: Approve & merge (or update if behind dev)
         if: steps.find.outputs.has_eligible == 'true'
         env:
           GH_TOKEN: ${{ steps.app_token.outputs.token }}
@@ -133,16 +136,33 @@ jobs:
           for item in "${ITEMS[@]}"; do
             PR_NUM="${item%%:*}"
             HEAD_SHA="${item##*:}"
-            STATE="$(gh pr view "$PR_NUM" --repo "$REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
+
+            STATE="UNKNOWN"
+            for _ in 1 2 3 4 5; do
+              STATE="$(gh pr view "$PR_NUM" --repo "$REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
+              if [ "$STATE" != "UNKNOWN" ]; then
+                break
+              fi
+              sleep 3
+            done
             echo "PR #${PR_NUM}: mergeStateStatus=${STATE}"
+
             if [ "$STATE" = "BEHIND" ]; then
               echo "PR #${PR_NUM} is behind dev — updating branch (will auto-merge once CI re-runs green)..."
               gh pr update-branch "$PR_NUM" --repo "$REPO"
               # Process one behind PR at a time so rebases don't thrash each other
               break
+            elif [ "$STATE" = "DIRTY" ] || [ "$STATE" = "UNKNOWN" ]; then
+              echo "SKIP PR #${PR_NUM}: mergeStateStatus=${STATE}"
+              continue
             else
               gh pr review "$PR_NUM" --repo "$REPO" --approve --body "Auto-approved: Dependabot non-major update passed all CI checks."
-              gh pr merge "$PR_NUM" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA"
-              echo "Approved & armed auto-merge on PR #${PR_NUM}."
+              if gh pr merge "$PR_NUM" --repo "$REPO" --squash --match-head-commit "$HEAD_SHA"; then
+                echo "Merged PR #${PR_NUM} directly."
+              else
+                echo "Direct merge deferred on PR #${PR_NUM} — arming auto-merge..."
+                gh pr merge "$PR_NUM" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA"
+                echo "Approved & armed auto-merge on PR #${PR_NUM}."
+              fi
             fi
           done
