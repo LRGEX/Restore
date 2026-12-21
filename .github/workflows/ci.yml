@@ -30,6 +30,32 @@ jobs:
       - name: Lint selftest (instruments must bite)
         run: bash scripts/lint-selftest.sh
 
+      - name: Check PR description (Before / After required)
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          CLEAN="$(printf '%s\n' "$PR_BODY" | sed -E 's/<!--.*-->//g')"
+          HAS_BEFORE=0
+          HAS_AFTER=0
+          if grep -qiE '^[[:space:]]*(#{1,6}[[:space:]]*|\*{2})?Before([[:space:]:*-]|$)' <<< "$CLEAN"; then
+            HAS_BEFORE=1
+          fi
+          if grep -qiE '^[[:space:]]*(#{1,6}[[:space:]]*|\*{2})?After([[:space:]:*-]|$)' <<< "$CLEAN"; then
+            HAS_AFTER=1
+          fi
+          if [ "$HAS_BEFORE" -ne 1 ] || [ "$HAS_AFTER" -ne 1 ]; then
+            echo "FAIL: PR description must include clear 'Before' and 'After' sections in plain words."
+            echo "Example:"
+            echo "  ## Before"
+            echo "  What happens right now."
+            echo "  ## After"
+            echo "  What changes after this PR merges."
+            exit 1
+          fi
+          echo "PASS: PR description includes Before and After sections."
+
   build-test:
     name: Build, Test & Installer
     runs-on: windows-latest

@@ -1,5 +1,8 @@
-## Summary
-<!-- What changed and why? -->
+## Before
+<!-- Plain words: what happens right now (the problem, bug, or missing capability)? -->
+
+## After
+<!-- Plain words: what changes after this PR is merged? -->
 
 ## Verification
 - [ ] `cargo test` passes locally (or via CI)
@@ -7,4 +10,4 @@
 - [ ] Tested on Windows / VM if touching installer, shortcuts, or GUI layout
 
 ## Notes
-<!-- Any edge cases, breaking changes, or follow-ups -->
+<!-- Optional: edge cases, follow-ups, or screenshots -->
