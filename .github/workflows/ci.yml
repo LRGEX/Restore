@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, master]
+  push:
+    branches: [dev, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint & Actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Actionlint (with shellcheck)
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+
+      - name: Quality gate (restore-lint)
+        run: bash scripts/restore-lint.sh --check
+
+      - name: Lint selftest (instruments must bite)
+        run: bash scripts/lint-selftest.sh
+
+  build-test:
+    name: Build, Test & Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run unit tests (no silent skips)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $testLines = & cargo test --locked 2>&1
+          $rc = $LASTEXITCODE
+          $ErrorActionPreference = "Stop"
+          $testLines | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            Write-Error "cargo test failed with exit code $rc"
+            exit $rc
+          }
+          $ignored = $testLines | ForEach-Object { "$_" } | Select-String -Pattern '([1-9]\d*) ignored'
+          if ($ignored) {
+            Write-Error "Silent test skips detected: $($ignored -join '; ')"
+            exit 1
+          }
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Compile Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version = "([^"]*)"') {
+            throw "Cannot read version from Cargo.toml"
+          }
+          $version = $matches[1]
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            Write-Host "ISCC.exe not pre-installed — installing Inno Setup via Chocolatey..."
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after install"
+          }
+          & $iscc "/DMyAppVersion=$version" installer\lrgex-restore.iss
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+          $setup = Get-Item "target\installer\LRGEXRestore-Setup.exe"
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Installer built: $($setup.FullName) ($($setup.Length) bytes, SHA256=$hash)"
+
+      - name: Upload dev installer artifact (for VM testing before merge to master)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LRGEXRestore-Setup-dev
+          path: target/installer/LRGEXRestore-Setup.exe
+          retention-days: 7
