@@ -154,6 +154,7 @@ pub struct SyncReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RestoreSkip {
+    pub path: String,
     pub name: String,
     pub reason: String,
 }
@@ -210,6 +211,10 @@ pub struct ConfigView {
 #[derive(Debug, Clone)]
 pub struct InitOptions {
     pub direct: bool,
+    /// When `true` (CLI default), auto-detect and reconnect an existing home at
+    /// `<picked>` or `<picked>\LRGEX-Restore`. Set `false` when caller already
+    /// resolved the exact target folder (e.g. GUI Yes/No/Cancel wizard).
+    pub detect_existing: bool,
     pub register_schedule: bool,
     pub enable_right_click: bool,
     pub copy_exe: bool,
@@ -222,6 +227,7 @@ impl Default for InitOptions {
     fn default() -> Self {
         Self {
             direct: false,
+            detect_existing: true,
             register_schedule: true,
             enable_right_click: true,
             copy_exe: true,
@@ -233,6 +239,7 @@ impl Default for InitOptions {
 #[derive(Debug, Clone, Serialize)]
 pub struct InitResult {
     pub home: String,
+    pub exe_path: String,
     pub reconnected: bool,
     pub existing_folders: usize,
     pub schedule_registered: bool,
@@ -276,12 +283,12 @@ pub fn normalize_user_path(raw: &str) -> PathBuf {
             .join(p)
     };
     let normalized = lexical_normalize(&abs);
-    let s = normalized.to_string_lossy();
+    let expanded_long = pathutil::expand_short_path(&normalized.to_string_lossy());
     // Preserve drive roots like "C:\", strip redundant trailing slashes elsewhere
-    if s.len() > 3 && (s.ends_with('\\') || s.ends_with('/')) {
-        PathBuf::from(s.trim_end_matches(['\\', '/']))
+    if expanded_long.len() > 3 && (expanded_long.ends_with('\\') || expanded_long.ends_with('/')) {
+        PathBuf::from(expanded_long.trim_end_matches(['\\', '/']))
     } else {
-        normalized
+        PathBuf::from(expanded_long)
     }
 }
 
@@ -633,6 +640,52 @@ pub fn add_folder(
     })
 }
 
+/// Right-click (`-link`) upsert matching exact 1.7.5 behavior:
+/// replaces any existing junction entry for `raw_path` with `auto_restore = true`,
+/// saves config, and immediately runs a forced sync to cloud.
+pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
+    let norm = normalize_user_path(raw_path);
+    let path_str = norm.to_string_lossy().to_string();
+    let name = leaf_name(&path_str);
+
+    let mut cfg = config::load_config();
+    let already_tracked = cfg
+        .junctions
+        .iter()
+        .any(|j| config::same_path(&j.source_path, &path_str));
+    cfg.junctions
+        .retain(|j| !config::same_path(&j.source_path, &path_str));
+    cfg.junctions.push(Junction {
+        source_path: path_str.clone(),
+        auto_restore: true,
+        created: synclog::timestamp(),
+        is_game: false,
+        volume_id: None,
+    });
+    if !config::save_config(&cfg) {
+        return Err(
+            "Could not save the config (disk full or OneDrive lock?) — the folder was NOT added."
+                .into(),
+        );
+    }
+
+    let (ok, msg) =
+        sync::sync_pair_to_cloud(&path_str, &cfg.excluded_names, cfg.max_versions, true);
+    if ok {
+        health::write_status(1, 0, 0, &[]);
+    }
+
+    Ok(AddFolderResult {
+        path: path_str,
+        name,
+        already_tracked,
+        auto_restore: true,
+        synced: true,
+        sync_ok: ok,
+        message: msg,
+    })
+}
+
 /// Remove a folder from `junction-config.json` only (leaves backup files intact).
 /// Returns `(resolved_source_path, leaf_name, has_backup_files)`.
 pub fn remove_folder_from_config(target: &str) -> Result<(String, String, bool), String> {
@@ -670,29 +723,65 @@ pub fn delete_folder_backup(source_path: &str, timeout_ms: u32) -> Result<bool, 
             Ok(true)
         }
         None => Err(
-            "A sync is running — the backup files could not be deleted now. Try again when the sync finishes."
+            "A sync is running — the backup files could not be deleted now. Remove it again when the sync finishes."
                 .into(),
         ),
     }
 }
 
 pub fn remove_folder(target: &str, delete_backup: bool) -> Result<RemoveFolderResult, String> {
+    remove_folder_with_timeout(target, delete_backup, 10_000)
+}
+
+/// Remove a folder from config and (when `delete_backup == true`) delete its
+/// backups atomically under the global mutation lock. If the lock cannot be
+/// acquired while a sync is active, NEITHER config NOR backup files are modified.
+pub fn remove_folder_with_timeout(
+    target: &str,
+    delete_backup: bool,
+    lock_timeout_ms: u32,
+) -> Result<RemoveFolderResult, String> {
+    if !delete_backup {
+        let (source_path, name, had_backup) = remove_folder_from_config(target)?;
+        let message = if had_backup {
+            format!("'{}' removed from sync list (backup files kept).", name)
+        } else {
+            format!("'{}' removed from sync list.", name)
+        };
+        return Ok(RemoveFolderResult {
+            path: source_path,
+            name,
+            had_backup,
+            backup_deleted: false,
+            message,
+        });
+    }
+
+    // Hold the global lock BEFORE modifying config so a lock timeout during an
+    // active sync never drops the folder from config while leaving backups orphaned.
+    let _pair_lock = sync::acquire_pair_lock(lock_timeout_ms).ok_or_else(|| {
+        "A sync is running — cannot remove folder and delete its backup right now. Try again when the sync finishes."
+            .to_string()
+    })?;
+
     let (source_path, name, had_backup) = remove_folder_from_config(target)?;
-    let (backup_deleted, message) = if delete_backup && had_backup {
-        match delete_folder_backup(&source_path, 10_000) {
-            Ok(deleted) => (
-                deleted,
-                format!("'{}' and its backup fully removed.", name),
-            ),
-            Err(e) => return Err(e),
+    let mut backup_deleted = false;
+    if had_backup {
+        let backup_dir = config::backup_dir_for(&source_path);
+        let versions_dir = config::trash_path_for(&source_path);
+        if backup_dir.exists() {
+            let _ = std::fs::remove_dir_all(&backup_dir);
         }
-    } else if had_backup {
-        (
-            false,
-            format!("'{}' removed from sync list (backup files kept).", name),
-        )
+        if versions_dir.exists() {
+            let _ = std::fs::remove_dir_all(&versions_dir);
+        }
+        backup_deleted = true;
+    }
+
+    let message = if backup_deleted {
+        format!("'{}' and its backup fully removed.", name)
     } else {
-        (false, format!("'{}' removed from sync list.", name))
+        format!("'{}' removed from sync list.", name)
     };
 
     Ok(RemoveFolderResult {
@@ -964,6 +1053,12 @@ pub fn any_destination_non_empty(targets: &[String]) -> bool {
         .any(|p| Path::new(p).exists() && !sync::is_dir_empty(p))
 }
 
+/// Guard for async restore progress polling: once the restore has finished,
+/// late heartbeat ticks must never overwrite the final result message.
+pub fn should_apply_restore_progress(restore_done: bool, msg: &str) -> bool {
+    !restore_done && !msg.is_empty()
+}
+
 /// Restore a list of resolved folder paths with pre-check, logging, and
 /// post-restore migration marker. Invokes `on_each(index, total, leaf)` before
 /// each folder so GUI/CLI can show progress.
@@ -984,8 +1079,9 @@ where
     let failures = sync::pre_check_restore(targets);
     let precheck_skipped: Vec<RestoreSkip> = failures
         .iter()
-        .map(|(n, r)| RestoreSkip {
-            name: n.clone(),
+        .map(|(p, r)| RestoreSkip {
+            path: p.clone(),
+            name: leaf_name(p),
             reason: r.clone(),
         })
         .collect();
@@ -1005,10 +1101,7 @@ where
     } else {
         targets
             .iter()
-            .filter(|path| {
-                let leaf = leaf_name(path);
-                !failures.iter().any(|(n, _)| n == &leaf)
-            })
+            .filter(|path| !failures.iter().any(|(failed_path, _)| config::same_path(failed_path, path)))
             .cloned()
             .collect()
     };
@@ -1188,11 +1281,26 @@ pub fn scan_games() -> Vec<FoundSaveInfo> {
 }
 
 pub fn repair_folder(target: &str, new_raw_path: &str) -> Result<RepairResult, String> {
+    repair_folder_with_timeout(target, new_raw_path, 10_000)
+}
+
+pub fn repair_folder_with_timeout(
+    target: &str,
+    new_raw_path: &str,
+    lock_timeout_ms: u32,
+) -> Result<RepairResult, String> {
     let new_norm = normalize_user_path(new_raw_path);
     if !new_norm.is_dir() {
         return Err(format!("New folder path does not exist: {}", new_raw_path));
     }
     let new_path = new_norm.to_string_lossy().to_string();
+
+    // Serialize against any active backup/restore FIRST, then reload live config
+    // under the lock so concurrent edits or syncs are never overwritten.
+    let _pair_lock = sync::acquire_pair_lock(lock_timeout_ms).ok_or_else(|| {
+        "A sync is running — cannot repair folder while backup is active. Try again in a moment."
+            .to_string()
+    })?;
 
     let mut cfg = config::load_config();
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
@@ -1210,11 +1318,6 @@ pub fn repair_folder(target: &str, new_raw_path: &str) -> Result<RepairResult, S
         return Err(format!("'{}' is already in your protected list.", new_path));
     }
 
-    // Serialize against any active backup/restore before renaming the backup folder.
-    let _pair_lock = sync::acquire_pair_lock(10_000).ok_or_else(|| {
-        "A sync is running — cannot repair folder while backup is active. Try again in a moment."
-            .to_string()
-    })?;
     synclog::write(&format!("  [REPAIR] {} -> {}", old_path, new_path));
     config::rekey_backup(&old_path, &new_path);
     cfg.junctions[idx].source_path = new_path.clone();
@@ -1384,19 +1487,28 @@ pub fn detect_existing_home(picked: &Path) -> Option<PathBuf> {
 }
 
 /// Initialize (or reconnect) a cloud backup home directory.
-/// Used by CLI `init`; GUI `setup_home()` keeps its interactive dialogs + Desktop shortcut.
+/// Single setup codepath shared by both GUI `setup_home()` and CLI `init`.
 pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String> {
     let norm_picked = normalize_user_path(&picked.to_string_lossy());
     if norm_picked.as_os_str().is_empty() {
         return Err("Destination folder path is empty.".into());
     }
 
-    let (home, reconnected) = if let Some(existing) = detect_existing_home(&norm_picked) {
-        (existing, true)
+    let (home, reconnected) = if opts.detect_existing {
+        if let Some(existing) = detect_existing_home(&norm_picked) {
+            (existing, true)
+        } else if opts.direct {
+            (norm_picked, false)
+        } else {
+            (norm_picked.join("LRGEX-Restore"), false)
+        }
     } else if opts.direct {
-        (norm_picked, false)
+        let already = norm_picked.join(".lrgex").join("junction-config.json").is_file();
+        (norm_picked, already)
     } else {
-        (norm_picked.join("LRGEX-Restore"), false)
+        let target = norm_picked.join("LRGEX-Restore");
+        let already = target.join(".lrgex").join("junction-config.json").is_file();
+        (target, already)
     };
 
     std::fs::create_dir_all(&home)
@@ -1404,17 +1516,24 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
     let lrgex_dir = home.join(".lrgex");
     std::fs::create_dir_all(&lrgex_dir)
         .map_err(|e| format!("Could not create '{}': {}", lrgex_dir.display(), e))?;
-    std::fs::write(lrgex_dir.join("home"), "LRGEX Restore Home")
-        .map_err(|e| format!("Could not write home marker: {}", e))?;
 
     let dest_exe = home.join("LRGEXRestore.exe");
     if opts.copy_exe {
-        if let Ok(cur_exe) = std::env::current_exe() {
-            if !config::same_path(&cur_exe.to_string_lossy(), &dest_exe.to_string_lossy()) {
-                let _ = std::fs::copy(&cur_exe, &dest_exe);
-            }
+        let cur_exe = std::env::current_exe()
+            .map_err(|e| format!("Could not locate current executable: {}", e))?;
+        if !config::same_path(&cur_exe.to_string_lossy(), &dest_exe.to_string_lossy()) {
+            std::fs::copy(&cur_exe, &dest_exe).map_err(|e| {
+                format!(
+                    "Could not copy executable to '{}': {}",
+                    dest_exe.display(),
+                    e
+                )
+            })?;
         }
     }
+
+    std::fs::write(lrgex_dir.join("home"), "LRGEX Restore Home")
+        .map_err(|e| format!("Could not write home marker: {}", e))?;
 
     let cfg_path = lrgex_dir.join("junction-config.json");
     if !cfg_path.exists() {
@@ -1428,6 +1547,11 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
     let allow_hooks = opts.write_system_hooks && std::env::var_os("LRGEX_RESTORE_HOME").is_none();
     if allow_hooks {
         config::set_canonical_home(&home);
+        // Clean up any stray .lrgex created in the original exe location (e.g. Desktop/Downloads).
+        let orig_lrgex = config::exe_dir().join(".lrgex");
+        if orig_lrgex != lrgex_dir && orig_lrgex.is_dir() {
+            let _ = std::fs::remove_dir_all(&orig_lrgex);
+        }
         config::set_home_override(Some(home.clone()));
     } else {
         #[cfg(test)]
@@ -1458,6 +1582,7 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
 
     Ok(InitResult {
         home: home.to_string_lossy().to_string(),
+        exe_path: dest_exe.to_string_lossy().to_string(),
         reconnected,
         existing_folders,
         schedule_registered,
@@ -1736,6 +1861,7 @@ mod tests {
 
         let opts = InitOptions {
             direct: false,
+            detect_existing: true,
             register_schedule: false,
             enable_right_click: false,
             copy_exe: false,
@@ -1758,5 +1884,261 @@ mod tests {
         let r2 = init_home(&cloud_root, &opts).expect("reconnect init");
         assert!(r2.reconnected);
         assert_eq!(r2.existing_folders, 1);
+    }
+
+    #[test]
+    fn test_init_home_reports_error_when_exe_copy_fails() {
+        let th = TempHome::new("init_copy_err");
+        let target = th.sources.join("BadHome");
+        // Pre-create a directory at LRGEXRestore.exe so std::fs::copy fails deterministically.
+        std::fs::create_dir_all(target.join("LRGEXRestore.exe")).unwrap();
+
+        let opts = InitOptions {
+            direct: true,
+            detect_existing: false,
+            register_schedule: false,
+            enable_right_click: false,
+            copy_exe: true,
+            write_system_hooks: false,
+        };
+        let err = init_home(&target, &opts).expect_err("copy over directory must fail");
+        assert!(
+            err.contains("Could not copy executable"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_short_83_path_matches_long_path_and_pair_key() {
+        let th = TempHome::new("short83");
+        let long_dir = th.sources.join("LongFolderNameForShortPathTest");
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let long_str = pathutil::expand_short_path(&long_dir.to_string_lossy());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+            let wide: Vec<u16> = std::ffi::OsStr::new(&long_str)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut buf = vec![0u16; 512];
+            let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+            assert!(len > 0, "GetShortPathNameW failed");
+            let short_str = String::from_utf16_lossy(&buf[..len as usize]);
+
+            assert_eq!(
+                pathutil::expand_short_path(&short_str).to_lowercase(),
+                long_str.to_lowercase()
+            );
+            assert!(config::same_path(&short_str, &long_str));
+            assert_eq!(pathutil::contract(&short_str), pathutil::contract(&long_str));
+            assert_eq!(config::pair_key(&short_str), config::pair_key(&long_str));
+
+            // Non-existent child under a short path still resolves the existing ancestor
+            let missing_short = format!("{}\\FutureSubdir", short_str);
+            let missing_long = format!("{}\\FutureSubdir", long_str);
+            assert_eq!(
+                pathutil::expand_short_path(&missing_short).to_lowercase(),
+                missing_long.to_lowercase()
+            );
+        }
+    }
+
+    #[test]
+    fn test_already_tracked_folder_does_not_double_sync() {
+        let th = TempHome::new("no_double_sync");
+        let src = th.sources.join("GameNoDouble");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("slot.sav"), b"v1").unwrap();
+
+        let first = add_folder(&src.to_string_lossy(), true, true, true).expect("first add");
+        assert!(!first.already_tracked);
+        assert!(first.sync_ok);
+        assert!(list_versions_for_source(&first.path).is_empty());
+
+        // Modify file, then run the findgames-confirm gate: add_folder_config
+        // must report already_tracked=true so the caller skips syncing and
+        // preserves existing settings without rotating a snapshot.
+        std::fs::write(src.join("slot.sav"), b"v2-modified").unwrap();
+        let second = add_folder_config(&src.to_string_lossy(), false, false).expect("second add");
+        assert!(second.already_tracked);
+        assert!(second.auto_restore, "existing auto_restore must be preserved");
+        assert!(second.is_game, "existing is_game must be preserved");
+        assert!(
+            list_versions_for_source(&first.path).is_empty(),
+            "already-tracked check must not trigger a second backup"
+        );
+    }
+
+    #[test]
+    fn test_migration_pending_marker_expires_after_7_days() {
+        let _th = TempHome::new("mig_expiry");
+        let marker = config::data_dir().join("migration-pending");
+
+        sync::set_migration_pending();
+        assert!(marker.exists());
+        assert!(sync::migration_pending(), "fresh marker must be active");
+
+        // Backdate marker mtime to 8 days ago — must expire and self-delete.
+        let eight_days_ago = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(8 * 86_400);
+        let f = std::fs::OpenOptions::new().write(true).open(&marker).unwrap();
+        f.set_modified(eight_days_ago).unwrap();
+        drop(f);
+
+        assert!(
+            !sync::migration_pending(),
+            "marker older than 7 days must expire"
+        );
+        assert!(!marker.exists(), "expired marker file must be cleaned up");
+    }
+
+    /// Spawn a background thread that holds the process-wide Windows pair mutex
+    /// until `release_tx` is dropped/sent. (Windows mutexes are re-entrant on
+    /// the same thread, so lock contention MUST be held by another thread.)
+    fn hold_pair_lock_on_other_thread() -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let _lock = sync::acquire_pair_lock(30_000).expect("bg thread acquire pair lock");
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("wait for bg thread to acquire lock");
+        (release_tx, handle)
+    }
+
+    #[test]
+    fn test_repair_folder_refuses_while_lock_held_and_reloads_after_lock() {
+        let th = TempHome::new("repair_lock");
+        let old_dir = th.sources.join("old_drive").join("LockSaves");
+        let new_dir = th.sources.join("new_drive").join("LockSaves");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(old_dir.join("a.sav"), b"data").unwrap();
+
+        let added = add_folder(&old_dir.to_string_lossy(), true, false, true).expect("add+sync");
+        assert!(added.sync_ok);
+        let old_backup = config::backup_file_for(&added.path);
+        assert!(old_backup.exists());
+
+        // Hold lock on another thread -> repair must fail without touching backup or config.
+        let (release_tx, handle) = hold_pair_lock_on_other_thread();
+        let err = repair_folder_with_timeout("LockSaves", &new_dir.to_string_lossy(), 150)
+            .expect_err("repair must fail while pair lock is held");
+        assert!(err.contains("sync is running"), "unexpected error: {}", err);
+        assert!(old_backup.exists(), "backup must stay untouched on lock timeout");
+        assert!(config::same_path(
+            &config::load_config().junctions[0].source_path,
+            &added.path
+        ));
+
+        drop(release_tx);
+        handle.join().unwrap();
+
+        // Once lock is released, repair succeeds and moves backup.
+        let rep = repair_folder_with_timeout("LockSaves", &new_dir.to_string_lossy(), 5_000)
+            .expect("repair after unlock");
+        assert!(config::same_path(&rep.new_path, &new_dir.to_string_lossy()));
+        assert!(config::backup_file_for(&rep.new_path).exists());
+    }
+
+    #[test]
+    fn test_remove_with_delete_backup_during_sync_keeps_config_and_backup_intact() {
+        let th = TempHome::new("remove_lock");
+        let src = th.sources.join("BusyFolder");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("file.dat"), b"important").unwrap();
+
+        let added = add_folder(&src.to_string_lossy(), true, false, true).expect("add+sync");
+        assert!(added.sync_ok);
+        let backup = config::backup_file_for(&added.path);
+        assert!(backup.exists());
+
+        // While sync lock is held, remove(--delete-backup) must fail BEFORE
+        // touching config so neither config nor backup is left inconsistent.
+        let (release_tx, handle) = hold_pair_lock_on_other_thread();
+        let err = remove_folder_with_timeout("BusyFolder", true, 150)
+            .expect_err("remove with delete_backup must fail while lock is held");
+        assert!(err.contains("sync is running"), "unexpected error: {}", err);
+        assert_eq!(
+            config::load_config().junctions.len(),
+            1,
+            "folder must remain in config when delete-backup cannot take the lock"
+        );
+        assert!(backup.exists(), "backup archive must remain on disk");
+
+        drop(release_tx);
+        handle.join().unwrap();
+
+        // Once lock is free, remove(--delete-backup) removes BOTH config and backup.
+        let rem = remove_folder_with_timeout("BusyFolder", true, 5_000).expect("remove after unlock");
+        assert!(rem.backup_deleted);
+        assert_eq!(config::load_config().junctions.len(), 0);
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn test_restore_precheck_skips_by_full_path_not_leaf_name() {
+        let th = TempHome::new("skip_full_path");
+        let game_a = th.sources.join("GameA").join("Saves");
+        let game_b = th.sources.join("GameB").join("Saves");
+        std::fs::create_dir_all(&game_a).unwrap();
+        std::fs::create_dir_all(&game_b).unwrap();
+        std::fs::write(game_b.join("progress.sav"), b"good-save-b").unwrap();
+
+        // Only GameB/Saves has a backup; GameA/Saves shares leaf "Saves" and has NO backup.
+        let added_b = add_folder(&game_b.to_string_lossy(), true, false, true).expect("backup B");
+        assert!(added_b.sync_ok);
+        std::fs::remove_file(game_b.join("progress.sav")).unwrap();
+
+        let game_a_str = normalize_user_path(&game_a.to_string_lossy())
+            .to_string_lossy()
+            .to_string();
+        let report = restore_targets_with_progress(&[game_a_str.clone(), added_b.path.clone()], |_, _, _| {});
+
+        assert!(!report.aborted);
+        assert_eq!(report.precheck_skipped.len(), 1);
+        assert!(config::same_path(&report.precheck_skipped[0].path, &game_a_str));
+        assert_eq!(report.ok_count, 1, "GameB/Saves must still be restored");
+        assert_eq!(report.fail_count, 0);
+        assert_eq!(
+            std::fs::read(game_b.join("progress.sav")).unwrap(),
+            b"good-save-b"
+        );
+    }
+
+    #[test]
+    fn test_should_apply_restore_progress_blocks_late_ticks() {
+        assert!(should_apply_restore_progress(false, "Decompressing Saves..."));
+        assert!(!should_apply_restore_progress(false, ""));
+        assert!(!should_apply_restore_progress(true, "Decompressing Saves..."));
+        assert!(!should_apply_restore_progress(true, ""));
+    }
+
+    #[test]
+    fn test_link_folder_replaces_existing_entry_and_enables_auto_restore() {
+        let th = TempHome::new("link_upsert");
+        let src = th.sources.join("RightClickDir");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("doc.txt"), b"hello").unwrap();
+
+        // Start with auto_restore = false (already tracked)
+        let _ = add_folder_config(&src.to_string_lossy(), false, true).unwrap();
+        assert!(!config::load_config().junctions[0].auto_restore);
+
+        // Right-click -link on already tracked folder must match 1.7.5:
+        // dedup/replace entry with auto_restore = true and sync immediately.
+        let res = link_folder(&src.to_string_lossy()).expect("link_folder");
+        assert!(res.already_tracked);
+        assert!(res.sync_ok, "link sync failed: {}", res.message);
+        let cfg = config::load_config();
+        assert_eq!(cfg.junctions.len(), 1);
+        assert!(cfg.junctions[0].auto_restore);
+        assert!(!cfg.junctions[0].is_game);
     }
 }

@@ -292,7 +292,7 @@ fn load_config_from(path: &Path) -> Config {
     let current_user = user_profile.rsplit(std::path::MAIN_SEPARATOR).next().unwrap_or("").to_lowercase();
 
     for j in &mut cfg.junctions {
-        j.source_path = crate::pathutil::expand(&j.source_path);
+        j.source_path = crate::pathutil::expand_short_path(&crate::pathutil::expand(&j.source_path));
         let lower = j.source_path.to_lowercase();
         let sep = std::path::MAIN_SEPARATOR;
         // L4: heal on the ACTUAL system drive (%SystemDrive%, not hardcoded c:) —
@@ -435,7 +435,11 @@ fn fnv1a_hex(s: &str) -> String {
 /// EXPANDED, case-folded, trailing-slash-trimmed forms, so contracted config
 /// paths (%APPDATA%\Foo) match picker-expanded ones (C:\Users\X\...\Foo).
 pub fn same_path(a: &str, b: &str) -> bool {
-    let norm = |p: &str| crate::pathutil::expand(p).trim_end_matches(['\\', '/']).to_lowercase();
+    let norm = |p: &str| {
+        crate::pathutil::expand_short_path(&crate::pathutil::expand(p))
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    };
     norm(a) == norm(b)
 }
 /// Hash base is the CONTRACTED form (pathutil::contract) — stable across
@@ -474,8 +478,9 @@ pub fn safe_filename(name: &str) -> String {
 /// %KNOWNFOLDER:SavedGames%) has no trailing component, and taking the leaf
 /// from the token leaked a COLON into the folder name — Windows rejects it.
 pub fn pair_key(source: &str) -> String {
-    let contracted = crate::pathutil::contract(source);
-    let leaf = match Path::new(source).file_name() {
+    let long = crate::pathutil::expand_short_path(source);
+    let contracted = crate::pathutil::contract(&long);
+    let leaf = match Path::new(&long).file_name() {
         Some(n) => n.to_string_lossy().to_string(),
         None => "pair".into(),
     };

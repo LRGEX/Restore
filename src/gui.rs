@@ -932,39 +932,37 @@ pub fn run() {
                 let w = w.clone();
                 // MessageDialog + config update on background thread (appears on top)
                 std::thread::spawn(move || {
-                    let mut cfg = config::load_config();
-                    // L2: normalized dedup — config::same_path handles contracted/expanded
-                    if !cfg.junctions.iter().any(|j| config::same_path(&j.source_path, &p)) {
-                        let leaf = std::path::Path::new(&p).file_name()
-                            .map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let already = config::load_config()
+                        .junctions
+                        .iter()
+                        .any(|j| config::same_path(&j.source_path, &p));
+                    if !already {
+                        let leaf = ops::leaf_name(&p);
                         let ar = rfd::MessageDialog::new()
                             .set_title("Add Folder")
                             .set_description(&format!("Add '{}' to sync list?\n\nEnable auto-restore?", leaf))
                             .set_buttons(rfd::MessageButtons::YesNo)
                             .show() == rfd::MessageDialogResult::Yes;
-                        cfg.junctions.push(config::Junction {
-                            source_path: p.clone(), auto_restore: ar, created: synclog::timestamp(), is_game: false,
-                            volume_id: None,
-                        });
-                        if !config::save_config(&cfg) {
-                            rfd::MessageDialog::new()
-                                .set_title("Error")
-                                .set_description("Could not save the config (disk full or OneDrive lock?) — the folder was NOT added.")
-                                .set_buttons(rfd::MessageButtons::Ok)
-                                .show();
-                            return;
-                        }
 
-                        // Immediately backup the newly added folder — don't wait for interval
-                        crate::synclog::write_progress(&format!("Compressing {}...", leaf));
-                        let (ok, msg) = crate::sync::sync_pair_to_cloud(&p, &cfg.excluded_names, cfg.max_versions, true);
-                        crate::synclog::write_progress("");
-                        if ok { crate::health::write_status(1, 0, 0, &[]); }
-                        w.upgrade_in_event_loop(move |a| {
-                            a.set_source_text(p.into());
-                            a.set_status_text(msg.into());
-                            refresh_folders(&a);
-                        }).ok();
+                        // Load/mutate config AFTER the Yes/No answer via shared ops::add_folder.
+                        match ops::add_folder(&p, ar, false, true) {
+                            Ok(res) => {
+                                let p_ui = res.path;
+                                let msg = res.message;
+                                w.upgrade_in_event_loop(move |a| {
+                                    a.set_source_text(p_ui.into());
+                                    a.set_status_text(msg.into());
+                                    refresh_folders(&a);
+                                }).ok();
+                            }
+                            Err(err) => {
+                                rfd::MessageDialog::new()
+                                    .set_title("Error")
+                                    .set_description(&err)
+                                    .set_buttons(rfd::MessageButtons::Ok)
+                                    .show();
+                            }
+                        }
                     } else {
                         // Already in config — just update UI
                         w.upgrade_in_event_loop(move |a| {
@@ -1078,7 +1076,7 @@ pub fn run() {
                         if !p.is_empty() {
                             let p2 = p.clone();
                             w3.upgrade_in_event_loop(move |a| {
-                                if !a.get_restore_done() {
+                                if ops::should_apply_restore_progress(a.get_restore_done(), &p2) {
                                     a.set_restore_msg(p2.into());
                                 }
                             }).ok();
@@ -1371,7 +1369,7 @@ pub fn run() {
     {
         let w = app.as_weak();
         app.on_repair_paths_clicked(move || {
-            let a = match w.upgrade() { Some(a) => a, None => return };
+            if w.upgrade().is_none() { return; }
             let cfg = config::load_config();
             let missing: Vec<String> = cfg.junctions.iter()
                 // EXPANDED form — stored paths are contracted (%USERPROFILE%\...)
@@ -1387,7 +1385,7 @@ pub fn run() {
                     .show();
                 return;
             }
-            let mut repaired = 0;
+            let mut pending_repairs: Vec<(String, String)> = Vec::new();
             for old_path in missing {
                 let confirm = rfd::MessageDialog::new()
                     .set_title("Repair Folder")
@@ -1403,22 +1401,36 @@ pub fn run() {
                 {
                     let new_path = new_root.to_string_lossy().to_string();
                     if !new_path.is_empty() {
-                        match ops::repair_folder(&old_path, &new_path) {
-                            Ok(_) => repaired += 1,
-                            Err(err) => {
-                                rfd::MessageDialog::new().set_title("Error")
-                                    .set_description(&err)
-                                    .set_buttons(rfd::MessageButtons::Ok).show();
-                            }
-                        }
+                        pending_repairs.push((old_path, new_path));
                     }
                 }
             }
-            if repaired > 0 {
-                refresh_folders(&a);
-                rfd::MessageDialog::new().set_title("Repaired")
-                    .set_description(&format!("Repaired {} folder(s). Backups follow automatically.", repaired))
-                    .set_buttons(rfd::MessageButtons::Ok).show();
+            if !pending_repairs.is_empty() {
+                // Keep the pair-lock wait and re-key I/O OFF the UI thread.
+                let w2 = w.clone();
+                std::thread::spawn(move || {
+                    let mut repaired = 0usize;
+                    let mut errors: Vec<String> = Vec::new();
+                    for (old_path, new_path) in pending_repairs {
+                        match ops::repair_folder(&old_path, &new_path) {
+                            Ok(_) => repaired += 1,
+                            Err(err) => errors.push(err),
+                        }
+                    }
+                    if repaired > 0 {
+                        let _ = w2.upgrade_in_event_loop(|a| { refresh_folders(&a); });
+                    }
+                    if !errors.is_empty() {
+                        rfd::MessageDialog::new().set_title("Error")
+                            .set_description(&errors.join("\n\n"))
+                            .set_buttons(rfd::MessageButtons::Ok).show();
+                    }
+                    if repaired > 0 {
+                        rfd::MessageDialog::new().set_title("Repaired")
+                            .set_description(&format!("Repaired {} folder(s). Backups follow automatically.", repaired))
+                            .set_buttons(rfd::MessageButtons::Ok).show();
+                    }
+                });
             }
         });
     }
@@ -1598,8 +1610,8 @@ pub fn run() {
     }
 
     // --- Versions (per folder) ---
-    // Shared state for version restore (paths + source)
-    let version_state: std::rc::Rc<std::cell::RefCell<(Vec<std::path::PathBuf>, String)>> =
+    // Shared state for version restore/preview (VersionInfo list + source)
+    let version_state: std::rc::Rc<std::cell::RefCell<(Vec<ops::VersionInfo>, String)>> =
         std::rc::Rc::new(std::cell::RefCell::new((vec![], String::new())));
 
     // --- Versions button: populate list + show panel ---
@@ -1624,14 +1636,12 @@ pub fn run() {
                 return;
             }
 
-            // Store paths + source in shared state
-            let paths: Vec<std::path::PathBuf> = snapshots.iter().map(|v| v.path.clone()).collect();
-            *vs.borrow_mut() = (paths, source);
-
             // Populate Slint model
             let model = slint::VecModel::from_iter(
                 snapshots.iter().map(|v| VersionEntry { display: v.display.clone().into() })
             );
+            *vs.borrow_mut() = (snapshots, source);
+
             a.set_versions_title(format!("Versions ({})", leaf).into());
             a.set_versions_list(slint::ModelRc::new(model));
             a.set_selected_version(-1);
@@ -1654,9 +1664,9 @@ pub fn run() {
                     .show();
                 return;
             }
-            let (paths, source) = vs.borrow().clone();
+            let (versions, source) = vs.borrow().clone();
             let i = idx as usize;
-            if i >= paths.len() { return; }
+            if i >= versions.len() { return; }
 
             let confirm = rfd::MessageDialog::new()
                 .set_title("Confirm Restore")
@@ -1665,13 +1675,24 @@ pub fn run() {
                 .show() == rfd::MessageDialogResult::Yes;
             if !confirm { return; }
 
-            let (ok, msg) = sync::restore_snapshot(&paths[i], &source);
+            let res = ops::restore_version(&source, &versions[i].id);
             a.set_versions_visible(false);
-            rfd::MessageDialog::new()
-                .set_title(if ok { "Restored" } else { "Restore Failed" })
-                .set_description(if ok { "Folder restored successfully.".into() } else { format!("Error: {}", msg) })
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
+            match res {
+                Ok(_) => {
+                    rfd::MessageDialog::new()
+                        .set_title("Restored")
+                        .set_description("Folder restored successfully.")
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
+                Err(msg) => {
+                    rfd::MessageDialog::new()
+                        .set_title("Restore Failed")
+                        .set_description(&format!("Error: {}", msg))
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
+            }
         });
     }
 
@@ -1690,13 +1711,13 @@ pub fn run() {
                     .show();
                 return;
             }
-            let (paths, _) = vs.borrow().clone();
+            let (versions, _) = vs.borrow().clone();
             let i = idx as usize;
-            if i >= paths.len() { return; }
+            if i >= versions.len() { return; }
 
             // Find .tar.zst inside the snapshot directory
             let mut archive_path = None;
-            if let Ok(entries) = std::fs::read_dir(&paths[i]) {
+            if let Ok(entries) = std::fs::read_dir(&versions[i].path) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.extension().map(|e| e == "zst").unwrap_or(false) {
@@ -1805,17 +1826,21 @@ pub fn run() {
                 }
                 1 => { // Max Versions
                     if let Ok(n) = val.trim().parse::<i32>() {
-                        match ops::set_max_versions(n) {
-                            Ok(saved) => {
-                                rfd::MessageDialog::new()
-                                    .set_title("Max Versions")
-                                    .set_description(&format!("Will keep last {} version(s).", saved))
-                                    .set_buttons(rfd::MessageButtons::Ok)
-                                    .show();
+                        if n >= 1 {
+                            match ops::set_max_versions(n) {
+                                Ok(saved) => {
+                                    rfd::MessageDialog::new()
+                                        .set_title("Max Versions")
+                                        .set_description(&format!("Will keep last {} version(s).", saved))
+                                        .set_buttons(rfd::MessageButtons::Ok)
+                                        .show();
+                                }
+                                Err(err) => {
+                                    rfd::MessageDialog::new().set_title("Error").set_description(&err).set_buttons(rfd::MessageButtons::Ok).show();
+                                }
                             }
-                            Err(err) => {
-                                rfd::MessageDialog::new().set_title("Invalid").set_description(&err).set_buttons(rfd::MessageButtons::Ok).show();
-                            }
+                        } else {
+                            rfd::MessageDialog::new().set_title("Invalid").set_description("Enter 1 or more.").set_buttons(rfd::MessageButtons::Ok).show();
                         }
                     } else {
                         rfd::MessageDialog::new().set_title("Invalid").set_description("Enter a whole number.").set_buttons(rfd::MessageButtons::Ok).show();

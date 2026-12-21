@@ -1667,7 +1667,7 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
 
         // 1. Backup archive exists (in any supported form)?
         if !restorable {
-            failures.push((leaf, "backup missing".into()));
+            failures.push((path.clone(), "backup missing".into()));
             continue;
         }
 
@@ -1681,7 +1681,7 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
                 .map(|_| header == [0x28, 0xb5, 0x2f, 0xfd])
                 .unwrap_or(false);
             if !valid_zstd {
-                failures.push((leaf, "backup archive is corrupt or incomplete".into()));
+                failures.push((path.clone(), "backup archive is corrupt or incomplete".into()));
                 continue;
             }
         }
@@ -1691,12 +1691,12 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
             let test = dest.join(".lrgex_write_test");
             match std::fs::File::create(&test) {
                 Ok(_) => { let _ = std::fs::remove_file(&test); true }
-                Err(e) => { failures.push((leaf, format!("write test failed: {}", e))); continue; }
+                Err(e) => { failures.push((path.clone(), format!("write test failed: {}", e))); continue; }
             }
         } else {
             match std::fs::create_dir_all(dest) {
                 Ok(_) => true,
-                Err(e) => { failures.push((leaf, format!("cannot create folder: {}", e))); continue; }
+                Err(e) => { failures.push((path.clone(), format!("cannot create folder: {}", e))); continue; }
             }
         };
         let _ = can_write;

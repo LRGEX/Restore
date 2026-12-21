@@ -74,7 +74,7 @@ fn main() {
             .show() == rfd::MessageDialogResult::Yes;
         if !confirm { return; }
 
-        match ops::add_folder(&link_path, true, false, true) {
+        match ops::link_folder(&link_path) {
             Ok(res) if res.sync_ok => {
                 rfd::MessageDialog::new()
                     .set_title("Sync Complete")
