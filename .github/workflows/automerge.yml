@@ -156,12 +156,13 @@ jobs:
               elif [ "$COMMIT_COUNT" -eq 0 ]; then
                 skip "guard e: zero commits on dependabot PR (fail-closed)"
               else
-                if ! NON_BOT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select((.author.login // "") != "dependabot[bot]")] | length')"; then
+                if ! BOT_COUNT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select((.author.login // "") == "dependabot[bot]")] | length')" \
+                  || ! INVALID_COMMITS="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select(((.author.login // "") != "dependabot[bot]") and (((.author.login // "") == "lrgex-restore-automerge[bot]" and (.committer.login // "") == "web-flow" and ((.parents | length) == 2)) | not))] | length')"; then
                   skip "guard e: failed to verify commit authors"
-                elif [ "$NON_BOT" -ne 0 ]; then
-                  skip "guard e: dependabot PR contains ${NON_BOT} commit(s) whose linked author.login != dependabot[bot]"
+                elif [ "$BOT_COUNT" -eq 0 ] || [ "$INVALID_COMMITS" -ne 0 ]; then
+                  skip "guard e: dependabot PR has invalid commit authorship (bot=${BOT_COUNT} invalid=${INVALID_COMMITS})"
                 else
-                  if ! COMMIT_MSGS="$(printf '%s' "$COMMITS_JSON" | jq -r '.[][].commit.message')"; then
+                  if ! COMMIT_MSGS="$(printf '%s' "$COMMITS_JSON" | jq -r '.[][] | select((.author.login // "") == "dependabot[bot]") | .commit.message')"; then
                     skip "guard e: failed to extract commit messages"
                   else
                     UPDATE_LINES="$(grep -E '^[[:space:]]*update-type:' <<< "$COMMIT_MSGS" || true)"
