@@ -1,0 +1,227 @@
+name: Automerge
+
+on:
+  workflow_run:
+    workflows: ["Automerge Trigger"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "PR number to evaluate (DRY-RUN ONLY — never mints a token or merges)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  automerge:
+    name: Evaluate Guards & Arm Auto-Merge
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate guards (fail-closed)
+        id: guards
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ inputs.pr_number }}
+          RUN_PR_JSON: ${{ toJson(github.event.workflow_run.pull_requests) }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          BASE_BRANCH: dev
+          APPROVER: LRGEX
+        run: |
+          set -euo pipefail
+
+          SKIPPED=0
+          skip() {
+            echo "SKIP: $1"
+            SKIPPED=1
+          }
+          finish() {
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              if [ "$SKIPPED" -eq 0 ]; then
+                echo "DRY-RUN VERDICT: WOULD ARM auto-merge (pr=#${PR_NUM:-?} head=${HEAD_SHA:-?})"
+              else
+                echo "DRY-RUN VERDICT: WOULD NOT ARM auto-merge"
+              fi
+              echo "eligible=false" >> "$GITHUB_OUTPUT"
+            else
+              if [ "$SKIPPED" -eq 0 ]; then
+                echo "VERDICT: ELIGIBLE — arming auto-merge (pr=#${PR_NUM} head=${HEAD_SHA})"
+                {
+                  echo "eligible=true"
+                  echo "pr_number=${PR_NUM}"
+                  echo "head_sha=${HEAD_SHA}"
+                } >> "$GITHUB_OUTPUT"
+              else
+                echo "VERDICT: SKIPPED — auto-merge NOT armed"
+                echo "eligible=false" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+            exit 0
+          }
+
+          # ── Resolve PR number ──────────────────────────────────────────────
+          PR_NUM=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! [[ "$INPUT_PR" =~ ^[0-9]+$ ]]; then
+              skip "resolve: invalid pr_number '$INPUT_PR'"
+              finish
+            fi
+            PR_NUM="$INPUT_PR"
+          else
+            if ! PR_NUM="$(printf '%s' "$RUN_PR_JSON" | jq -r '.[0].number // empty')"; then
+              skip "resolve: failed to parse workflow_run.pull_requests"
+              finish
+            fi
+            if [ -z "$PR_NUM" ] && [ -n "$RUN_HEAD_SHA" ]; then
+              if ! OPEN_PRS="$(gh api --paginate --slurp "repos/${REPO}/pulls?state=open&per_page=100")"; then
+                skip "resolve: failed to query open PRs API"
+                finish
+              fi
+              if ! PR_NUM="$(printf '%s' "$OPEN_PRS" | jq -r --arg sha "$RUN_HEAD_SHA" '[.[][] | select(.head.sha == $sha)][0].number // empty')"; then
+                skip "resolve: failed to match head_sha in open PRs"
+                finish
+              fi
+            fi
+            if [ -z "$PR_NUM" ]; then
+              skip "resolve: no PR associated with workflow_run (head_branch=${RUN_HEAD_BRANCH} head_sha=${RUN_HEAD_SHA})"
+              finish
+            fi
+          fi
+          echo "Resolved PR: #${PR_NUM} (event=${EVENT_NAME})"
+
+          # ── Re-read LIVE PR from API (never trust event payload alone) ────
+          if ! PR_JSON="$(gh api "repos/${REPO}/pulls/${PR_NUM}")"; then
+            skip "resolve: failed to fetch PR #${PR_NUM} from API"
+            finish
+          fi
+
+          if ! PR_FIELDS="$(printf '%s' "$PR_JSON" | jq -r '[.base.ref, (.head.repo.full_name // ""), .state, (.draft | tostring), .head.sha, (.user.login // "")] | @tsv')"; then
+            skip "resolve: failed to parse PR #${PR_NUM} metadata"
+            finish
+          fi
+          IFS=$'\t' read -r PR_BASE PR_HEAD_REPO PR_STATE PR_DRAFT HEAD_SHA PR_AUTHOR <<< "$PR_FIELDS"
+
+          # Guard (a): PR base branch == BASE_BRANCH
+          if [ "$PR_BASE" = "$BASE_BRANCH" ]; then
+            echo "PASS [guard a]: base branch is '${PR_BASE}'"
+          else
+            skip "guard a: base branch is '${PR_BASE}' (required '${BASE_BRANCH}')"
+          fi
+
+          # Guard (b): PR head repo == this repo (no forks)
+          if [ -n "$PR_HEAD_REPO" ] && [ "$PR_HEAD_REPO" = "$REPO" ]; then
+            echo "PASS [guard b]: head repo is '${PR_HEAD_REPO}' (not a fork)"
+          else
+            skip "guard b: head repo is '${PR_HEAD_REPO}' (forks not eligible; required '${REPO}')"
+          fi
+
+          # Guard (f): PR is open and not draft
+          if [ "$PR_STATE" = "open" ] && [ "$PR_DRAFT" = "false" ]; then
+            echo "PASS [guard f]: PR is open and not draft"
+          else
+            skip "guard f: PR state='${PR_STATE}' draft='${PR_DRAFT}'"
+          fi
+
+          # Guard (d): PR touches nothing under .github/** (workflow/rules stay manual)
+          if ! FILES_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/files?per_page=100")"; then
+            skip "guard d: failed to paginate PR files API"
+          else
+            if ! FILE_COUNT="$(printf '%s' "$FILES_JSON" | jq -r '[.[][]] | length')"; then
+              skip "guard d: failed to parse PR files list"
+            elif [ "$FILE_COUNT" -eq 0 ]; then
+              skip "guard d: PR files list is empty (fail-closed)"
+            else
+              if ! GH_FILES="$(printf '%s' "$FILES_JSON" | jq -r '[.[][].filename | select(startswith(".github/"))] | join(", ")')"; then
+                skip "guard d: failed to inspect .github/ paths"
+              elif [ -n "$GH_FILES" ]; then
+                skip "guard d: PR touches .github/** (${GH_FILES})"
+              else
+                echo "PASS [guard d]: no files under .github/** (${FILE_COUNT} files checked)"
+              fi
+            fi
+          fi
+
+          # Guard (e): Dependabot PRs skip version-update:semver-major (fail-closed commit parsing)
+          if [ "$PR_AUTHOR" = "dependabot[bot]" ]; then
+            if ! COMMITS_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/commits?per_page=100")"; then
+              skip "guard e: failed to paginate PR commits API"
+            else
+              if ! COMMIT_COUNT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][]] | length')"; then
+                skip "guard e: failed to parse PR commits"
+              elif [ "$COMMIT_COUNT" -eq 0 ]; then
+                skip "guard e: zero commits on dependabot PR (fail-closed)"
+              else
+                if ! NON_BOT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select((.author.login // "") != "dependabot[bot]")] | length')"; then
+                  skip "guard e: failed to verify commit authors"
+                elif [ "$NON_BOT" -ne 0 ]; then
+                  skip "guard e: dependabot PR contains ${NON_BOT} commit(s) whose linked author.login != dependabot[bot]"
+                else
+                  if ! COMMIT_MSGS="$(printf '%s' "$COMMITS_JSON" | jq -r '.[][].commit.message')"; then
+                    skip "guard e: failed to extract commit messages"
+                  else
+                    UPDATE_LINES="$(grep -E '^[[:space:]]*update-type:' <<< "$COMMIT_MSGS" || true)"
+                    if [ -z "$UPDATE_LINES" ]; then
+                      skip "guard e: zero 'update-type:' lines found in dependabot commits (fail-closed)"
+                    elif grep -qF 'version-update:semver-major' <<< "$UPDATE_LINES"; then
+                      skip "guard e: dependabot major update detected (version-update:semver-major)"
+                    else
+                      echo "PASS [guard e]: dependabot non-major update ($(tr '\n' '; ' <<< "$UPDATE_LINES"))"
+                    fi
+                  fi
+                fi
+              fi
+            fi
+          else
+            echo "N/A  [guard e]: author is '${PR_AUTHOR}' (not dependabot[bot])"
+          fi
+
+          # Guard (c) + Guard (g): Latest non-comment review by APPROVER is APPROVED on LIVE HEAD_SHA
+          if ! REVIEWS_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/reviews?per_page=100")"; then
+            skip "guard c/g: failed to paginate PR reviews API"
+          else
+            if ! LATEST_REVIEW="$(printf '%s' "$REVIEWS_JSON" | jq -r --arg approver "$APPROVER" '[.[][] | select((.user.login // "") == $approver and (.state != "COMMENTED"))] | last | if . == null then "" else [(.state // ""), (.commit_id // "")] | @tsv end')"; then
+              skip "guard c/g: failed to parse PR reviews"
+            elif [ -z "$LATEST_REVIEW" ]; then
+              skip "guard c: no approval review found from '${APPROVER}'"
+              skip "guard g: no approved commit_id from '${APPROVER}'"
+            else
+              IFS=$'\t' read -r REV_STATE REV_COMMIT <<< "$LATEST_REVIEW"
+              if [ "$REV_STATE" = "APPROVED" ]; then
+                echo "PASS [guard c]: latest review by '${APPROVER}' is APPROVED"
+              else
+                skip "guard c: latest review by '${APPROVER}' is '${REV_STATE}' (required APPROVED)"
+              fi
+              if [ "$REV_STATE" = "APPROVED" ] && [ -n "$REV_COMMIT" ] && [ "$REV_COMMIT" = "$HEAD_SHA" ]; then
+                echo "PASS [guard g]: approved commit '${REV_COMMIT}' matches live head '${HEAD_SHA}'"
+              else
+                skip "guard g: review commit '${REV_COMMIT}' != live head '${HEAD_SHA}'"
+              fi
+            fi
+          fi
+
+          finish
+
+      - name: Mint short-lived GitHub App token
+        if: github.event_name == 'workflow_run' && steps.guards.outputs.eligible == 'true'
+        id: app_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Arm auto-merge (squash, locked to approved head commit)
+        if: github.event_name == 'workflow_run' && steps.guards.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ steps.guards.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.guards.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          gh pr merge "$PR_NUM" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA"
+          echo "Auto-merge armed on PR #${PR_NUM} for head ${HEAD_SHA}."
