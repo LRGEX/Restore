@@ -1,9 +1,9 @@
 # Rule files & release-critical paths — owner review always required
+# (Cargo.toml / Cargo.lock are gated on dev by CI + required review, allowing
+# lrgex-restore-automerge to auto-approve & merge green non-major Dependabot PRs.)
 /.github/ @LRGEX
 /scripts/ @LRGEX
 /installer/ @LRGEX
-/Cargo.toml @LRGEX
-/Cargo.lock @LRGEX
 /LICENSE @LRGEX
 /TRADEMARK.md @LRGEX
 /signing.pub @LRGEX

@@ -1,0 +1,15 @@
+name: Automerge Trigger
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions: {}
+
+jobs:
+  trigger:
+    name: Signal Automerge
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger workflow_run
+        run: echo "Review submitted — signaling Automerge workflow on default branch."

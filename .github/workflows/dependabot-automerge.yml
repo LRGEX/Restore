@@ -1,0 +1,148 @@
+name: Dependabot Automerge
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
+
+jobs:
+  dependabot-automerge:
+    name: Auto-Approve & Merge Green Dependabot PRs
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Find eligible green Dependabot PRs (fail-closed)
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: dev
+        run: |
+          set -euo pipefail
+
+          if ! OPEN_PRS="$(gh api --paginate --slurp "repos/${REPO}/pulls?state=open&base=${BASE_BRANCH}&per_page=100")"; then
+            echo "SKIP: failed to query open PRs"
+            echo "has_eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! PR_LIST="$(printf '%s' "$OPEN_PRS" | jq -r '[.[][] | select((.user.login // "") == "dependabot[bot]" and .draft == false and (.head.repo.full_name // "") == $repo) | [.number, .head.sha] | @tsv] | .[]' --arg repo "$REPO")"; then
+            echo "SKIP: failed to parse Dependabot PR list"
+            echo "has_eligible=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ELIGIBLE=""
+          while IFS=$'\t' read -r PR_NUM HEAD_SHA; do
+            [ -z "$PR_NUM" ] && continue
+            echo "Evaluating Dependabot PR #${PR_NUM} (head=${HEAD_SHA})..."
+
+            # Guard 1: zero files under .github/** (fail-closed)
+            if ! FILES_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/files?per_page=100")"; then
+              echo "  SKIP #${PR_NUM}: failed to paginate PR files"
+              continue
+            fi
+            FILE_COUNT="$(printf '%s' "$FILES_JSON" | jq -r '[.[][]] | length')"
+            if [ "$FILE_COUNT" -eq 0 ]; then
+              echo "  SKIP #${PR_NUM}: empty file list (fail-closed)"
+              continue
+            fi
+            GH_FILES="$(printf '%s' "$FILES_JSON" | jq -r '[.[][].filename | select(startswith(".github/"))] | join(", ")')"
+            if [ -n "$GH_FILES" ]; then
+              echo "  SKIP #${PR_NUM}: touches .github/** (${GH_FILES})"
+              continue
+            fi
+
+            # Guard 2: every commit authored by dependabot[bot] + non-major update-type
+            if ! COMMITS_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/commits?per_page=100")"; then
+              echo "  SKIP #${PR_NUM}: failed to paginate commits"
+              continue
+            fi
+            COMMIT_COUNT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][]] | length')"
+            NON_BOT="$(printf '%s' "$COMMITS_JSON" | jq -r '[.[][] | select((.author.login // "") != "dependabot[bot]")] | length')"
+            if [ "$COMMIT_COUNT" -eq 0 ] || [ "$NON_BOT" -ne 0 ]; then
+              echo "  SKIP #${PR_NUM}: invalid commit authorship (count=${COMMIT_COUNT} non_bot=${NON_BOT})"
+              continue
+            fi
+            COMMIT_MSGS="$(printf '%s' "$COMMITS_JSON" | jq -r '.[][].commit.message')"
+            UPDATE_LINES="$(grep -E '^[[:space:]]*update-type:' <<< "$COMMIT_MSGS" || true)"
+            if [ -z "$UPDATE_LINES" ]; then
+              echo "  SKIP #${PR_NUM}: zero update-type lines (fail-closed)"
+              continue
+            fi
+            if grep -qF 'version-update:semver-major' <<< "$UPDATE_LINES"; then
+              echo "  SKIP #${PR_NUM}: major update requires manual review"
+              continue
+            fi
+
+            # Guard 3: both required CI checks succeeded on LIVE HEAD_SHA
+            if ! CHECKS_JSON="$(gh api --paginate --slurp "repos/${REPO}/commits/${HEAD_SHA}/check-runs?per_page=100")"; then
+              echo "  SKIP #${PR_NUM}: failed to query check-runs"
+              continue
+            fi
+            LINT_OK="$(printf '%s' "$CHECKS_JSON" | jq -r '[.[].check_runs[] | select(.name == "Lint & Actionlint" and .status == "completed" and .conclusion == "success")] | length')"
+            BUILD_OK="$(printf '%s' "$CHECKS_JSON" | jq -r '[.[].check_runs[] | select(.name == "Build, Test & Installer" and .status == "completed" and .conclusion == "success")] | length')"
+            if [ "$LINT_OK" -eq 0 ] || [ "$BUILD_OK" -eq 0 ]; then
+              echo "  SKIP #${PR_NUM}: required checks not green yet (lint=${LINT_OK} build=${BUILD_OK})"
+              continue
+            fi
+
+            echo "  ELIGIBLE #${PR_NUM} (head=${HEAD_SHA})"
+            if [ -n "$ELIGIBLE" ]; then
+              ELIGIBLE="${ELIGIBLE},${PR_NUM}:${HEAD_SHA}"
+            else
+              ELIGIBLE="${PR_NUM}:${HEAD_SHA}"
+            fi
+          done <<< "$PR_LIST"
+
+          if [ -n "$ELIGIBLE" ]; then
+            {
+              echo "has_eligible=true"
+              echo "prs=${ELIGIBLE}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "has_eligible=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint short-lived GitHub App token
+        if: steps.find.outputs.has_eligible == 'true'
+        id: app_token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.AUTOMERGE_APP_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
+
+      - name: Approve & merge (or rebase if behind dev)
+        if: steps.find.outputs.has_eligible == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PRS: ${{ steps.find.outputs.prs }}
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra ITEMS <<< "$PRS"
+          for item in "${ITEMS[@]}"; do
+            PR_NUM="${item%%:*}"
+            HEAD_SHA="${item##*:}"
+            STATE="$(gh pr view "$PR_NUM" --repo "$REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
+            echo "PR #${PR_NUM}: mergeStateStatus=${STATE}"
+            if [ "$STATE" = "BEHIND" ]; then
+              echo "PR #${PR_NUM} is behind dev — updating branch (will auto-merge once CI re-runs green)..."
+              gh pr update-branch "$PR_NUM" --repo "$REPO"
+              # Process one behind PR at a time so rebases don't thrash each other
+              break
+            else
+              gh pr review "$PR_NUM" --repo "$REPO" --approve --body "Auto-approved: Dependabot non-major update passed all CI checks."
+              gh pr merge "$PR_NUM" --repo "$REPO" --auto --squash --match-head-commit "$HEAD_SHA"
+              echo "Approved & armed auto-merge on PR #${PR_NUM}."
+            fi
+          done
