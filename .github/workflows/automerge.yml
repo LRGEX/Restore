@@ -51,9 +51,11 @@ jobs:
             else
               if [ "$SKIPPED" -eq 0 ]; then
                 echo "VERDICT: ELIGIBLE — arming auto-merge (pr=#${PR_NUM} head=${HEAD_SHA})"
-                echo "eligible=true" >> "$GITHUB_OUTPUT"
-                echo "pr_number=${PR_NUM}" >> "$GITHUB_OUTPUT"
-                echo "head_sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+                {
+                  echo "eligible=true"
+                  echo "pr_number=${PR_NUM}"
+                  echo "head_sha=${HEAD_SHA}"
+                } >> "$GITHUB_OUTPUT"
               else
                 echo "VERDICT: SKIPPED — auto-merge NOT armed"
                 echo "eligible=false" >> "$GITHUB_OUTPUT"
