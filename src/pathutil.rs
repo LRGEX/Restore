@@ -281,7 +281,9 @@ mod tests {
 
     #[test]
     fn test_case_insensitive() {
-        let contracted = contract(r"c:\users\lrg4you\AppData\Local\hermes");
+        let local = std::env::var("LOCALAPPDATA").unwrap();
+        let lower_path = format!(r"{}\hermes", local.to_lowercase());
+        let contracted = contract(&lower_path);
         assert!(contracted.starts_with("%LOCALAPPDATA%"), "Case-insensitive failed: {}", contracted);
     }
 
