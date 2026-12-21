@@ -46,9 +46,48 @@ impl Default for Config {
     }
 }
 
-pub fn script_dir() -> PathBuf {
+static HOME_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Directory containing the currently running executable (ignores home override).
+pub fn exe_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
     exe.parent().unwrap_or(std::path::Path::new(".")).to_path_buf()
+}
+
+/// Override the active LRGEX Restore home directory for this process.
+/// Used by CLI mode (when invoked from an Inno install dir or via `LRGEX_RESTORE_HOME`).
+/// GUI/scheduled-task mode leaves this `None`.
+#[allow(dead_code)]
+pub fn set_home_override(path: Option<PathBuf>) {
+    if let Ok(mut guard) = HOME_OVERRIDE.write() {
+        *guard = path;
+    }
+}
+
+/// Thread-local home override for parallel unit tests (never leaks into sibling tests).
+#[cfg(test)]
+pub fn set_test_home_override(path: Option<PathBuf>) {
+    TEST_HOME_OVERRIDE.with(|cell| {
+        *cell.borrow_mut() = path;
+    });
+}
+
+pub fn script_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_HOME_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return p;
+    }
+    if let Ok(guard) = HOME_OVERRIDE.read() {
+        if let Some(ref p) = *guard {
+            return p.clone();
+        }
+    }
+    exe_dir()
 }
 
 /// Internal state directory — all config/log/marker files live here.
@@ -315,7 +354,7 @@ pub fn is_home() -> bool {
 
 /// True when running from an Inno Setup install directory (unins000.exe sits alongside the exe).
 pub fn is_inno_install() -> bool {
-    script_dir().join("unins000.exe").exists()
+    exe_dir().join("unins000.exe").exists()
 }
 
 const REG_PATH: &str = r"SOFTWARE\LRGEX\Restore";

@@ -790,7 +790,7 @@ fn fmt_dur(secs: f64) -> String {
     let s = secs as u64;
     if s >= 60 { format!("{}m {}s", s / 60, s % 60) } else { format!("{}s", s) }
 }
-use crate::{config, sync, health, synclog};
+use crate::{config, sync, health, synclog, ops};
 
 pub fn run() {
     // Startup sweep: clean up orphaned temp files from killed compressions.
@@ -990,50 +990,46 @@ pub fn run() {
                 let cfg = config::load_config();
                 // L2: normalized dedup
                 if cfg.junctions.iter().any(|j| config::same_path(&j.source_path, &path)) {
-                    let leaf_name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                    let leaf_name = ops::leaf_name(&path);
                     a.set_status_text(format!("Compressing {}...", leaf_name).into());
                     a.set_operation_running(true);
                     let w2 = w.clone();
                     std::thread::spawn(move || {
-                        crate::synclog::write_progress(&format!("Compressing {}...", leaf_name));
-                        let (ok, msg) = sync::sync_pair_to_cloud(&path, &cfg.excluded_names, cfg.max_versions, true);
-                        crate::synclog::write_progress("");
-                        if ok { health::write_status(1, 0, 0, &[]); }
+                        let msg = match ops::sync_one(&path, true) {
+                            Ok(r) => r.message,
+                            Err(e) => e,
+                        };
                         w2.upgrade_in_event_loop(move |a| {
                             a.set_operation_running(false); a.set_status_text(msg.into());
                         }).ok();
                     });
                     return;
                 }
-                let leaf = std::path::Path::new(&path)
-                    .file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let leaf = ops::leaf_name(&path);
                 let ar = rfd::MessageDialog::new()
                     .set_title("Auto-Restore")
                     .set_description(&format!("Enable auto-restore for '{}'?", leaf))
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show() == rfd::MessageDialogResult::Yes;
-                let mut c2 = config::load_config();
-                c2.junctions.retain(|j| j.source_path != path);
-                c2.junctions.push(config::Junction {
-                    source_path: path.clone(), auto_restore: ar, created: synclog::timestamp(), is_game: false,
-                    volume_id: None,
-                });
-                if !config::save_config(&c2) {
-                    rfd::MessageDialog::new()
-                        .set_title("Error")
-                        .set_description("Could not save the config (disk full or OneDrive lock?) — the folder was NOT added.")
-                        .set_buttons(rfd::MessageButtons::Ok)
-                        .show();
-                    return;
-                }
+                let outcome = match ops::add_folder_config(&path, ar, false) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        rfd::MessageDialog::new()
+                            .set_title("Error")
+                            .set_description(&err)
+                            .set_buttons(rfd::MessageButtons::Ok)
+                            .show();
+                        return;
+                    }
+                };
                 a.set_operation_running(true);
-                a.set_status_text(format!("Compressing {}...", leaf).into());
+                a.set_status_text(format!("Compressing {}...", outcome.name).into());
                 let w3 = w.clone();
                 std::thread::spawn(move || {
-                    crate::synclog::write_progress(&format!("Compressing {}...", leaf));
-                    let (ok, msg) = sync::sync_pair_to_cloud(&path, &c2.excluded_names, c2.max_versions, true);
-                    crate::synclog::write_progress("");
-                    if ok { health::write_status(1, 0, 0, &[]); }
+                    let msg = match ops::sync_one(&outcome.path, true) {
+                        Ok(r) => r.message,
+                        Err(e) => e,
+                    };
                     w3.upgrade_in_event_loop(move |a| {
                         refresh_folders(&a);
                         a.set_operation_running(false);
@@ -1068,90 +1064,60 @@ pub fn run() {
                 count_cfg.junctions.iter().map(|j| j.source_path.clone()).collect()
             };
 
-            // PRE-CHECK: skip folders that fail (permissions, corrupt archive).
-            // Restore the rest. Each folder is still atomic (never half-written).
-            let failures = crate::sync::pre_check_restore(&to_restore);
-            let mut skipped_msg = String::new();
-            let to_restore: Vec<String> = if failures.is_empty() {
-                to_restore
-            } else if failures.len() >= to_restore.len() {
-                // ALL failed — nothing to restore
-                let msg = format!("RESTORE ABORTED — all {} folder(s) failed pre-check:
-
-{}",
-                    failures.len(),
-                    failures.iter().map(|(name, reason)| format!("  {}: {}", name, reason)).collect::<Vec<_>>().join("
-"));
-                a.set_restore_msg(msg.into());
-                a.set_restore_failed(true);
-                a.set_restore_done(true);
-                a.set_restore_visible(true);
-                return;
-            } else {
-                // Some failed — filter them out, save reasons for final message
-                let skipped: Vec<String> = failures.iter().map(|(n, r)| format!("{}: {}", n, r)).collect();
-                skipped_msg = skipped.join("; ");
-                to_restore.into_iter().filter(|path| {
-                    let leaf = std::path::Path::new(path).file_name()
-                        .map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    !failures.iter().any(|(n, _)| n == &leaf)
-                }).collect()
-            };
-            let junctions = to_restore;
             a.set_restore_msg("Preparing...".into());
             a.set_restore_visible(true);
             a.set_restore_done(false);
-            let total = junctions.len();
             let w2 = w.clone();
             std::thread::spawn(move || {
-                let mut count = 0;
-                let mut failures: Vec<String> = vec![];
-                for (i, source) in junctions.iter().enumerate() {
-                    let leaf = std::path::Path::new(source).file_name()
-                        .map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let stop_hb = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stop_hb2 = stop_hb.clone();
+                let w3 = w2.clone();
+                std::thread::spawn(move || {
+                    while !stop_hb2.load(std::sync::atomic::Ordering::Relaxed) {
+                        let p = crate::synclog::read_progress();
+                        if !p.is_empty() {
+                            let p2 = p.clone();
+                            w3.upgrade_in_event_loop(move |a| { a.set_restore_msg(p2.into()); }).ok();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                });
+                let report = ops::restore_targets_with_progress(&to_restore, |i, total, leaf| {
                     let prog = format!("Decompressing {} ({} of {})...", leaf, i + 1, total);
                     w2.upgrade_in_event_loop(move |a| { a.set_restore_msg(prog.into()); }).ok();
-                    let stop_hb = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let stop_hb2 = stop_hb.clone();
-                    let w3 = w2.clone();
-                    std::thread::spawn(move || {
-                        while !stop_hb2.load(std::sync::atomic::Ordering::Relaxed) {
-                            let p = crate::synclog::read_progress();
-                            if !p.is_empty() {
-                                let p2 = p.clone();
-                                w3.upgrade_in_event_loop(move |a| { a.set_restore_msg(p2.into()); }).ok();
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(500));
-                        }
-                    });
-                    let (ok, reason) = sync::restore_pair_from_cloud(source);
-                    stop_hb.store(true, std::sync::atomic::Ordering::Relaxed);
-                    crate::synclog::write(&format!("  [RESTORE] {} — {} — {}", if ok { "OK" } else { "FAIL" }, leaf, reason));
-                    if ok { count += 1; }
-                    else { failures.push(format!("{}: {}", leaf, reason)); }
-                }
-                // Any successful restore should set the migration marker —
-                // the health timer (every 30s) will check it and run migration
-                // automatically when the game creates a new ID folder.
-                if count > 0 {
-                    crate::sync::set_migration_pending();
-                }
-                let (msg, failed) = if count == total && failures.is_empty() && skipped_msg.is_empty() {
-                    (format!("Restored {} folder(s).", count), false)
+                });
+                stop_hb.store(true, std::sync::atomic::Ordering::Relaxed);
+
+                let (msg, failed) = if report.aborted {
+                    let m = format!(
+                        "RESTORE ABORTED — all {} folder(s) failed pre-check:\n\n{}",
+                        report.precheck_skipped.len(),
+                        report.precheck_skipped.iter()
+                            .map(|s| format!("  {}: {}", s.name, s.reason))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    (m, true)
+                } else if report.fail_count == 0 && report.precheck_skipped.is_empty() {
+                    (format!("Restored {} folder(s).", report.ok_count), false)
                 } else {
-                    let mut m = format!("Restored {} of {}.", count, total);
-                    if !skipped_msg.is_empty() {
-                        m.push_str(&format!("
-
-Skipped:
-{}", skipped_msg));
+                    let total = report.results.len();
+                    let mut m = format!("Restored {} of {}.", report.ok_count, total);
+                    if !report.precheck_skipped.is_empty() {
+                        let skipped = report.precheck_skipped.iter()
+                            .map(|s| format!("{}: {}", s.name, s.reason))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        m.push_str(&format!("\n\nSkipped:\n{}", skipped));
                     }
-                    if !failures.is_empty() {
-                        m.push_str(&format!("
-
-Failed: {}", failures.join(", ")));
+                    let failed_list: Vec<String> = report.results.iter()
+                        .filter(|r| !r.ok)
+                        .map(|r| format!("{}: {}", r.name, r.message))
+                        .collect();
+                    if !failed_list.is_empty() {
+                        m.push_str(&format!("\n\nFailed: {}", failed_list.join(", ")));
                     }
-                    (m, failures.len() > 0)
+                    (m, report.fail_count > 0)
                 };
                 w2.upgrade_in_event_loop(move |a| {
                     a.set_restore_msg(msg.into());
@@ -1176,15 +1142,15 @@ Failed: {}", failures.join(", ")));
                         .show();
                     return;
                 }
-                let mut cfg = config::load_config();
+                let cfg = config::load_config();
                 let i = idx as usize;
                 if i >= cfg.junctions.len() { return; }
-                cfg.junctions[i].auto_restore = !cfg.junctions[i].auto_restore;
-                let ar = cfg.junctions[i].auto_restore;
-                config::save_config(&cfg);
-                refresh_folders(&a);
-                a.set_status_text(format!("Auto-restore {}.", if ar { "ON" } else { "OFF" }).into());
-                a.set_selected_index(idx);
+                let source_path = cfg.junctions[i].source_path.clone();
+                if let Ok((_, ar)) = ops::toggle_auto_restore(&source_path) {
+                    refresh_folders(&a);
+                    a.set_status_text(format!("Auto-restore {}.", if ar { "ON" } else { "OFF" }).into());
+                    a.set_selected_index(idx);
+                }
         });
     }
 
@@ -1202,43 +1168,33 @@ Failed: {}", failures.join(", ")));
                     .show();
                 return;
             }
-            let mut cfg = config::load_config();
+            let cfg = config::load_config();
             let i = idx as usize;
             if i >= cfg.junctions.len() { return; }
             let source_path = cfg.junctions[i].source_path.clone();
-            let name = std::path::Path::new(&source_path)
-                .file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let name = ops::leaf_name(&source_path);
             let confirm = rfd::MessageDialog::new()
                 .set_title("Confirm Remove")
                 .set_description(&format!("Remove '{}' from sync list?", name))
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show() == rfd::MessageDialogResult::Yes;
             if !confirm { return; }
-            // L-9: re-resolve by PATH before mutating — the index may point at a
-            // different junction if the config changed since selection (removes
-            // the wrong pair's entry).
-            let mut cfg = config::load_config(); // fresh load: dialogs took time
-            match cfg.junctions.iter().position(|j| config::same_path(&j.source_path, &source_path)) {
-                Some(pos) => {
-                    cfg.junctions.remove(pos);
-                    if !config::save_config(&cfg) {
+            let (resolved_path, name, has_backup) = match ops::remove_folder_from_config(&source_path) {
+                Ok(v) => v,
+                Err(err) => {
+                    if err.contains("Could not save") {
                         rfd::MessageDialog::new()
                             .set_title("Error")
-                            .set_description("Could not save the config — the folder may still be in the list.")
+                            .set_description(&err)
                             .set_buttons(rfd::MessageButtons::Ok)
                             .show();
-                        return;
                     }
+                    return;
                 }
-                None => return, // already gone — nothing to do
-            }
+            };
             a.set_selected_index(-1);
             refresh_folders(&a);
 
-            // Ask if user wants to also delete the backup files (C2: keyed dirs)
-            let backup_dir = config::backup_dir_for(&source_path);
-            let versions_dir = config::trash_path_for(&source_path);
-            let has_backup = !name.is_empty() && (backup_dir.exists() || versions_dir.exists());
             if has_backup {
                 let delete_backup = rfd::MessageDialog::new()
                     .set_title("Delete Backup?")
@@ -1246,34 +1202,22 @@ Failed: {}", failures.join(", ")));
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show() == rfd::MessageDialogResult::Yes;
                 if delete_backup {
-                    // M-3 + L-1: deletion under the global lock, OFF the UI thread —
-                    // the 10s lock wait froze the window; dialogs from the worker
-                    // (rfd is thread-safe on Windows).
-                    let backup_dir = backup_dir.clone();
-                    let versions_dir = versions_dir.clone();
-                    let name = name.clone();
                     std::thread::spawn(move || {
-                        let mut deleted = false;
-                        match sync::acquire_pair_lock(10_000) {
-                            Some(_lock) => {
-                                let _ = std::fs::remove_dir_all(&backup_dir);
-                                let _ = std::fs::remove_dir_all(&versions_dir);
-                                deleted = true;
-                            }
-                            None => {
+                        match ops::delete_folder_backup(&resolved_path, 10_000) {
+                            Ok(_) => {
                                 rfd::MessageDialog::new()
-                                    .set_title("Busy")
-                                    .set_description("A sync is running — the backup files could not be deleted now. Remove it again when the sync finishes.")
+                                    .set_title("Done")
+                                    .set_description(&format!("'{}' and its backup fully removed.", name))
                                     .set_buttons(rfd::MessageButtons::Ok)
                                     .show();
                             }
-                        }
-                        if deleted {
-                            rfd::MessageDialog::new()
-                                .set_title("Done")
-                                .set_description(&format!("'{}' and its backup fully removed.", name))
-                                .set_buttons(rfd::MessageButtons::Ok)
-                                .show();
+                            Err(err) => {
+                                rfd::MessageDialog::new()
+                                    .set_title("Busy")
+                                    .set_description(&err)
+                                    .set_buttons(rfd::MessageButtons::Ok)
+                                    .show();
+                            }
                         }
                     });
                 } else {
@@ -1329,9 +1273,8 @@ Failed: {}", failures.join(", ")));
 
     // --- Junction Health Check ---
     app.on_health_clicked(|| {
-        let cfg = config::load_config();
-        let total = cfg.junctions.len();
-        if total == 0 {
+        let report = ops::health_check();
+        if report.total == 0 {
             rfd::MessageDialog::new()
                 .set_title("Backup Health Check")
                 .set_description("No folders configured yet.")
@@ -1340,68 +1283,51 @@ Failed: {}", failures.join(", ")));
             return;
         }
         let mut details = String::new();
-        let mut ok_count = 0;
-        // STALE check: based on when the SYNC LAST RAN (sync-status.json mtime),
-        // not individual backup file age. If the sync ran within the interval,
-        // all folders were checked — unchanged folders are NOT stale just because
-        // their backup file is old (change detection correctly skipped them).
-        let sync_age_hours: i32 = std::fs::metadata(health::status_path())
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .map(|e| (e.as_secs() / 3600) as i32)
-            .unwrap_or(999);
-        let sync_stale = sync_age_hours > (cfg.sync_interval_minutes / 60) * 2;
-        for j in &cfg.junctions {
-            let leaf = std::path::Path::new(&j.source_path)
-                .file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let backup = config::backup_file_for(&j.source_path);
-            let source_exists = std::path::Path::new(&j.source_path).exists();
-            if backup.exists() {
-                ok_count += 1;
-                let size_mb = std::fs::metadata(&backup).map(|m| m.len() as f64 / 1_048_576.0).unwrap_or(0.0);
-                let age_hours = std::fs::metadata(&backup).ok()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.elapsed().ok())
-                    .map(|e| e.as_secs() / 3600)
-                    .unwrap_or(999);
+        for item in &report.items {
+            if item.has_backup {
+                let size_mb = item.size_bytes as f64 / 1_048_576.0;
+                let age_hours = item.age_hours.unwrap_or(999);
                 let age_str = if age_hours < 24 {
                     format!("{}h ago", age_hours)
                 } else {
                     format!("{}d ago", age_hours / 24)
                 };
-                let src_status = if source_exists { "source OK" } else { "source MISSING" };
-                let stale = if sync_stale { " \u{26a0} STALE" } else { "" };
-                details.push_str(&format!("\n  {} \u{2014} {:.1} MB, {}, {}{}", leaf, size_mb, age_str, src_status, stale));
+                let src_status = if item.source_exists { "source OK" } else { "source MISSING" };
+                let stale = if item.stale { " \u{26a0} STALE" } else { "" };
+                details.push_str(&format!("\n  {} \u{2014} {:.1} MB, {}, {}{}", item.name, size_mb, age_str, src_status, stale));
             } else {
-                details.push_str(&format!("\n  {} \u{2014} NO BACKUP", leaf));
+                details.push_str(&format!("\n  {} \u{2014} NO BACKUP", item.name));
             }
         }
         rfd::MessageDialog::new()
             .set_title("Backup Health Check")
-            .set_description(&format!("{} of {} folders backed up:{}", ok_count, total, details))
+            .set_description(&format!("{} of {} folders backed up:{}", report.backed_up, report.total, details))
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
     });
 
     // --- Export Configuration ---
     app.on_export_clicked(|| {
-        let mut cfg = config::load_config();
-        for j in &mut cfg.junctions {
-            j.source_path = crate::pathutil::contract(&j.source_path);
-        }
         if let Some(path) = rfd::FileDialog::new()
             .set_file_name("lrgex-restore-config.json")
             .add_filter("JSON", &["json"])
             .save_file()
         {
-            if let Ok(data) = serde_json::to_string_pretty(&cfg) {
-                let _ = std::fs::write(&path, data);
-                rfd::MessageDialog::new()
-                    .set_title("Export Complete")
-                    .set_description("Configuration exported successfully.")
-                    .set_buttons(rfd::MessageButtons::Ok)
-                    .show();
+            match ops::export_config(&path) {
+                Ok(_) => {
+                    rfd::MessageDialog::new()
+                        .set_title("Export Complete")
+                        .set_description("Configuration exported successfully.")
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
+                Err(err) => {
+                    rfd::MessageDialog::new()
+                        .set_title("Export Failed")
+                        .set_description(&err)
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
             }
         }
     });
@@ -1414,29 +1340,21 @@ Failed: {}", failures.join(", ")));
                 .add_filter("JSON", &["json"])
                 .pick_file()
             {
-                if let Ok(raw) = std::fs::read_to_string(&path) {
-                    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-                    match serde_json::from_str::<config::Config>(raw) {
-                        Ok(cfg) => {
-                            let imported = config::save_config(&cfg);
-                            w.upgrade_in_event_loop(|a| { refresh_folders(&a); }).ok();
-                            rfd::MessageDialog::new()
-                                .set_title(if imported { "Import Complete" } else { "Import Failed" })
-                                .set_description(if imported {
-                                    "Configuration imported successfully."
-                                } else {
-                                    "Import parsed but could not be saved (disk full or OneDrive lock?) — NOTHING changed."
-                                })
-                                .set_buttons(rfd::MessageButtons::Ok)
-                                .show();
-                        }
-                        Err(_) => {
-                            rfd::MessageDialog::new()
-                                .set_title("Import Failed")
-                                .set_description("Could not read configuration file. Invalid format.")
-                                .set_buttons(rfd::MessageButtons::Ok)
-                                .show();
-                        }
+                match ops::import_config(&path) {
+                    Ok(_) => {
+                        w.upgrade_in_event_loop(|a| { refresh_folders(&a); }).ok();
+                        rfd::MessageDialog::new()
+                            .set_title("Import Complete")
+                            .set_description("Configuration imported successfully.")
+                            .set_buttons(rfd::MessageButtons::Ok)
+                            .show();
+                    }
+                    Err(err) => {
+                        rfd::MessageDialog::new()
+                            .set_title("Import Failed")
+                            .set_description(&err)
+                            .set_buttons(rfd::MessageButtons::Ok)
+                            .show();
                     }
                 }
             }
@@ -1450,12 +1368,12 @@ Failed: {}", failures.join(", ")));
         let w = app.as_weak();
         app.on_repair_paths_clicked(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
-            let mut cfg = config::load_config();
-            let missing: Vec<(usize, String)> = cfg.junctions.iter().enumerate()
+            let cfg = config::load_config();
+            let missing: Vec<String> = cfg.junctions.iter()
                 // EXPANDED form — stored paths are contracted (%USERPROFILE%\...)
                 // and would otherwise all be falsely flagged as missing.
-                .filter(|(_, j)| !std::path::Path::new(&crate::pathutil::expand(&j.source_path)).exists())
-                .map(|(i, j)| (i, j.source_path.clone()))
+                .filter(|j| !std::path::Path::new(&crate::pathutil::expand(&j.source_path)).exists())
+                .map(|j| j.source_path.clone())
                 .collect();
             if missing.is_empty() {
                 rfd::MessageDialog::new()
@@ -1466,7 +1384,7 @@ Failed: {}", failures.join(", ")));
                 return;
             }
             let mut repaired = 0;
-            for (i, old_path) in missing {
+            for old_path in missing {
                 let confirm = rfd::MessageDialog::new()
                     .set_title("Repair Folder")
                     .set_description(&format!(
@@ -1481,22 +1399,18 @@ Failed: {}", failures.join(", ")));
                 {
                     let new_path = new_root.to_string_lossy().to_string();
                     if !new_path.is_empty() {
-                        crate::synclog::write(&format!(
-                            "  [REPAIR] {} -> {}", old_path, new_path));
-                        // Re-key the backup so it follows the repaired path
-                        config::rekey_backup(&old_path, &new_path);
-                        cfg.junctions[i].source_path = new_path;
-                        repaired += 1;
+                        match ops::repair_folder(&old_path, &new_path) {
+                            Ok(_) => repaired += 1,
+                            Err(err) => {
+                                rfd::MessageDialog::new().set_title("Error")
+                                    .set_description(&err)
+                                    .set_buttons(rfd::MessageButtons::Ok).show();
+                            }
+                        }
                     }
                 }
             }
             if repaired > 0 {
-                if !config::save_config(&cfg) {
-                    rfd::MessageDialog::new().set_title("Error")
-                        .set_description("Could not save the config — repairs not saved.")
-                        .set_buttons(rfd::MessageButtons::Ok).show();
-                    return;
-                }
                 refresh_folders(&a);
                 rfd::MessageDialog::new().set_title("Repaired")
                     .set_description(&format!("Repaired {} folder(s). Backups follow automatically.", repaired))
@@ -1512,9 +1426,7 @@ Failed: {}", failures.join(", ")));
             let w = w.clone();
             std::thread::spawn(move || {
                 // Scan on a worker thread — bounded, read-only.
-                let existing: Vec<String> = config::load_config()
-                    .junctions.iter().map(|j| j.source_path.clone()).collect();
-                let found = crate::gamescan::find_game_saves(&existing);
+                let found = ops::scan_games();
                 if found.is_empty() {
                     rfd::MessageDialog::new()
                         .set_title("Find Game Saves")
@@ -1523,14 +1435,9 @@ Failed: {}", failures.join(", ")));
                         .show();
                     return;
                 }
-                // Build the model — all selected by default (matches old add-all behavior)
-                let found_data: Vec<(String, String, String)> = found.iter().map(|f| (
-                    f.protect.file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    f.protect.to_string_lossy().to_string(),
-                    f.reason.clone(),
-                )).collect();
+                let found_data: Vec<(String, String, String)> = found.into_iter()
+                    .map(|f| (f.name, f.protect_path, f.reason))
+                    .collect();
                 let _ = w.upgrade_in_event_loop(move |a| {
                     let model = slint::VecModel::from_iter(found_data.iter().map(|(name, path, reason)| GameSaveEntry {
                         name: name.clone().into(),
@@ -1612,32 +1519,17 @@ Failed: {}", failures.join(", ")));
                 let mut added = 0;
                 let mut failed = 0;
                 for (p, _reason) in &selected {
-                    let leaf = std::path::Path::new(p).file_name()
-                        .map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                    let mut cfg = config::load_config();
-                    if cfg.junctions.iter().any(|j| config::same_path(&j.source_path, p)) {
-                        continue; // already protected (race-safe re-check)
+                    match ops::add_folder(p, true, true, true) {
+                        Ok(res) if res.already_tracked => continue,
+                        Ok(res) if res.sync_ok => added += 1,
+                        Ok(_) => failed += 1,
+                        Err(err) => {
+                            failed += 1;
+                            let _ = w2.upgrade_in_event_loop(move |a| {
+                                a.set_status_text(err.into());
+                            });
+                        }
                     }
-                    cfg.junctions.push(config::Junction {
-                        source_path: p.clone(),
-                        auto_restore: true,
-                        created: crate::synclog::timestamp(),
-                        is_game: true,
-                        volume_id: None,
-                    });
-                    if !config::save_config(&cfg) {
-                        failed += 1;
-                        let msg = format!("Could not save config — '{}' NOT added", leaf);
-                        let _ = w2.upgrade_in_event_loop(move |a| {
-                            a.set_status_text(msg.into());
-                        });
-                        continue;
-                    }
-                    crate::synclog::write_progress(&format!("Compressing {}...", leaf));
-                    let (ok, reason) = crate::sync::sync_pair_to_cloud(
-                        p, &cfg.excluded_names, cfg.max_versions, true);
-                    crate::synclog::write_progress("");
-                    if ok { added += 1; } else { failed += 1; }
                 }
                 // ALWAYS update health + status — never leave the lamp stuck amber
                 let done_msg = if failed > 0 {
@@ -1714,26 +1606,8 @@ Failed: {}", failures.join(", ")));
             let i = idx as usize;
             if i >= cfg.junctions.len() { return; }
             let source = cfg.junctions[i].source_path.clone();
-            let leaf = std::path::Path::new(&source)
-                .file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let versions_folder = config::trash_path_for(&source);
-
-            let mut snapshots: Vec<(String, std::path::PathBuf)> = vec![];
-            if let Ok(entries) = std::fs::read_dir(&versions_folder) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    // L-3: shared validator (same rule as clean_versions).
-                    if sync::is_snapshot_name(&name) && entry.path().is_dir() {
-                        let formatted = format!(
-                            "{}-{}-{} {}:{}:{}",
-                            &name[0..4], &name[4..6], &name[6..8],
-                            &name[9..11], &name[11..13], &name[13..15]
-                        );
-                        snapshots.push((formatted, entry.path()));
-                    }
-                }
-            }
-            snapshots.sort_by(|a, b| b.0.cmp(&a.0)); // newest first
+            let leaf = ops::leaf_name(&source);
+            let snapshots = ops::list_versions_for_source(&source);
 
             if snapshots.is_empty() {
                 rfd::MessageDialog::new()
@@ -1745,12 +1619,12 @@ Failed: {}", failures.join(", ")));
             }
 
             // Store paths + source in shared state
-            let paths: Vec<std::path::PathBuf> = snapshots.iter().map(|(_, p)| p.clone()).collect();
+            let paths: Vec<std::path::PathBuf> = snapshots.iter().map(|v| v.path.clone()).collect();
             *vs.borrow_mut() = (paths, source);
 
             // Populate Slint model
             let model = slint::VecModel::from_iter(
-                snapshots.iter().map(|(display, _)| VersionEntry { display: display.clone().into() })
+                snapshots.iter().map(|v| VersionEntry { display: v.display.clone().into() })
             );
             a.set_versions_title(format!("Versions ({})", leaf).into());
             a.set_versions_list(slint::ModelRc::new(model));
@@ -1903,29 +1777,16 @@ Failed: {}", failures.join(", ")));
             match mode {
                 0 => { // Sync Interval
                     if let Ok(mins) = val.trim().parse::<i32>() {
-                        // L-7: Task Scheduler's repetition cap is 31 days (44640 min)
-                        // — schtasks rejects anything above, so validate up front.
-                        if mins >= 1 && mins <= 44640 {
-                            let mut c2 = config::load_config();
-                            c2.sync_interval_minutes = mins;
-                            config::save_config(&c2);
-                            // H-1/M-6: ONE worker thread — register, verify,
-                            // dialog. No channel, no UI-thread blocking (20s
-                            // freeze when Task Scheduler was slow), and the
-                            // config re-read happens in the SAME thread AFTER
-                            // save_config has returned — no race on `saved`.
+                        if (1..=44640).contains(&mins) {
                             std::thread::spawn(move || {
-                                let registered = sync::register_sync_task(mins);
-                                let saved = config::load_config().sync_interval_minutes == mins;
+                                let desc = match ops::set_interval(mins, true) {
+                                    Ok((m, true)) => format!("Set to {} minute(s).", m),
+                                    Ok((_, false)) => "Failed to register the scheduled task — interval NOT applied.".into(),
+                                    Err(err) => err,
+                                };
                                 rfd::MessageDialog::new()
                                     .set_title("Sync Interval")
-                                    .set_description(if registered && saved {
-                                        format!("Set to {} minute(s).", mins)
-                                    } else if !saved {
-                                        "Config could not be saved (disk full or OneDrive lock?) — interval NOT changed.".into()
-                                    } else {
-                                        "Failed to register the scheduled task — interval NOT applied.".into()
-                                    })
+                                    .set_description(&desc)
                                     .set_buttons(rfd::MessageButtons::Ok)
                                     .show();
                             });
@@ -1938,17 +1799,17 @@ Failed: {}", failures.join(", ")));
                 }
                 1 => { // Max Versions
                     if let Ok(n) = val.trim().parse::<i32>() {
-                        if n >= 1 {
-                            let mut c2 = config::load_config();
-                            c2.max_versions = n;
-                            config::save_config(&c2);
-                            rfd::MessageDialog::new()
-                                .set_title("Max Versions")
-                                .set_description(&format!("Will keep last {} version(s).", n))
-                                .set_buttons(rfd::MessageButtons::Ok)
-                                .show();
-                        } else {
-                            rfd::MessageDialog::new().set_title("Invalid").set_description("Enter 1 or more.").set_buttons(rfd::MessageButtons::Ok).show();
+                        match ops::set_max_versions(n) {
+                            Ok(saved) => {
+                                rfd::MessageDialog::new()
+                                    .set_title("Max Versions")
+                                    .set_description(&format!("Will keep last {} version(s).", saved))
+                                    .set_buttons(rfd::MessageButtons::Ok)
+                                    .show();
+                            }
+                            Err(err) => {
+                                rfd::MessageDialog::new().set_title("Invalid").set_description(&err).set_buttons(rfd::MessageButtons::Ok).show();
+                            }
                         }
                     } else {
                         rfd::MessageDialog::new().set_title("Invalid").set_description("Enter a whole number.").set_buttons(rfd::MessageButtons::Ok).show();
@@ -1956,17 +1817,24 @@ Failed: {}", failures.join(", ")));
                 }
                 2 => { // Exclusions
                     let trimmed = val.trim();
-                    let mut c2 = config::load_config();
-                    c2.excluded_names = if trimmed.is_empty() { vec![] } else {
-                        trimmed.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+                    let items: Vec<String> = if trimmed.is_empty() {
+                        vec![]
+                    } else {
+                        trimmed.split(',').map(|s| s.to_string()).collect()
                     };
-                    let result = if c2.excluded_names.is_empty() { "(none)".to_string() } else { c2.excluded_names.join(", ") };
-                    config::save_config(&c2);
-                    rfd::MessageDialog::new()
-                        .set_title("Exclusions Updated")
-                        .set_description(&format!("Exclusions: {}", result))
-                        .set_buttons(rfd::MessageButtons::Ok)
-                        .show();
+                    match ops::set_exclusions(items) {
+                        Ok(cleaned) => {
+                            let result = if cleaned.is_empty() { "(none)".to_string() } else { cleaned.join(", ") };
+                            rfd::MessageDialog::new()
+                                .set_title("Exclusions Updated")
+                                .set_description(&format!("Exclusions: {}", result))
+                                .set_buttons(rfd::MessageButtons::Ok)
+                                .show();
+                        }
+                        Err(err) => {
+                            rfd::MessageDialog::new().set_title("Error").set_description(&err).set_buttons(rfd::MessageButtons::Ok).show();
+                        }
+                    }
                 }
                 3 => { // Unlink from Windows
                     if val.trim().eq_ignore_ascii_case("yes") {
@@ -2466,41 +2334,14 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
 }
 
 fn refresh_folders(app: &App) {
-    let mut cfg = config::load_config();
-    let mut cfg_changed = false;
-
-    let model = VecModel::from_iter(cfg.junctions.iter_mut().map(|j| {
-        // Cached TRUE → skip scan entirely (confirmed game folder)
-        // Uncached/FALSE → scan (bounded 300-dir cap), cache if game found
-        let is_game = if j.is_game {
-            true
-        } else {
-            // v1.6.0: path-shape classifier first (case-insensitive, catches leaf
-            // and non-Steam layouts like BmGame\SaveData), tree-scan as fallback.
-            let detected = crate::gamescan::is_game_path(&j.source_path)
-                || crate::sync::is_game_folder(&j.source_path);
-            if detected {
-                j.is_game = true; // Cache: persist so future launches skip scan
-                cfg_changed = true;
-            }
-            detected
-        };
-        let leaf = std::path::Path::new(&j.source_path)
-            .file_name().map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| j.source_path.clone());
-        FolderEntry {
-            path: j.source_path.clone().into(),
-            name: leaf.into(),
-            auto_restore: if j.auto_restore { "ON" } else { "OFF" }.into(),
-            is_game,
-        }
+    let folders = ops::list_folders();
+    let model = VecModel::from_iter(folders.into_iter().map(|f| FolderEntry {
+        path: f.path.into(),
+        name: f.name.into(),
+        auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
+        is_game: f.is_game,
     }));
     app.set_folders(slint::ModelRc::new(model));
-
-    // Persist newly-detected game flags (TRUE only — never cache FALSE)
-    if cfg_changed {
-        let _ = config::save_config(&cfg);
-    }
 }
 
 fn update_rc_label(app: &App) {
@@ -2513,40 +2354,9 @@ fn update_rc_label(app: &App) {
 }
 
 fn is_rightclick_enabled() -> bool {
-    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey(r"Software\Classes\Directory\shell\LRGEXRestore").is_ok()
+    ops::is_rightclick_enabled()
 }
 
 fn toggle_rightclick(enable: bool) {
-    let sep = std::path::MAIN_SEPARATOR;
-    let shell_path = format!("Software{}Classes{}Directory{}shell", sep, sep, sep);
-    let shell = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .create_subkey(&shell_path)
-        .map(|(k,_)| k);
-    if enable {
-        if let Ok(shell) = shell {
-            // Create LRGEXRestore key with display name
-            if let Ok((key,_)) = shell.create_subkey("LRGEXRestore") {
-                let _ = key.set_value("", &"Add to LRGEX Restore");
-                // Icon = the exe itself (icon embedded via winres)
-                let exe = std::env::current_exe()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if !exe.is_empty() {
-                    let _ = key.set_value("Icon", &exe);
-                }
-                // Command subkey: exe -link "%V"
-                if let Ok((cmd,_)) = key.create_subkey("command") {
-                    let cmd_str = format!("\"{}\" -link \"%V\"", exe);
-                    let _ = cmd.set_value("", &cmd_str);
-                }
-            }
-        }
-    } else {
-        if let Ok(shell) = shell {
-            let _ = shell.delete_subkey_all("LRGEXRestore");
-        }
-    }
-
-
+    let _ = ops::set_rightclick_enabled(enable, None);
 }
