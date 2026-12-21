@@ -36,14 +36,45 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check if Rust/Installer build is needed (in-job path gate)
+        id: gate
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $res = (& pwsh -NoProfile -File scripts/ci-path-changed.ps1 `
+            -EventName $env:EVENT_NAME `
+            -BaseSha $env:BASE_SHA `
+            -HeadSha $env:HEAD_SHA `
+            -RefName $env:REF_NAME | Select-Object -Last 1).Trim()
+          if ($res -ne "true" -and $res -ne "false") {
+            Write-Error "Path gate returned invalid value '$res' (expected 'true' or 'false') — fail closed"
+            exit 1
+          }
+          "run_build=$res" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Skip notice (docs/non-build change only)
+        if: steps.gate.outputs.run_build == 'false'
+        shell: pwsh
+        run: Write-Host "Docs/non-build change only — skipping Rust & Inno build (fast green)."
 
       - name: Install Rust stable
+        if: steps.gate.outputs.run_build == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo dependencies
+        if: steps.gate.outputs.run_build == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Run unit tests (no silent skips)
+        if: steps.gate.outputs.run_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
@@ -62,10 +93,12 @@ jobs:
           }
 
       - name: Build release binary
+        if: steps.gate.outputs.run_build == 'true'
         shell: pwsh
         run: cargo build --release --locked
 
       - name: Compile Inno Setup installer
+        if: steps.gate.outputs.run_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -95,7 +128,7 @@ jobs:
           Write-Host "Installer built: $($setup.FullName) ($($setup.Length) bytes, SHA256=$hash)"
 
       - name: Upload dev installer artifact (for VM testing before merge to master)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        if: steps.gate.outputs.run_build == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/dev'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: LRGEXRestore-Setup-dev
