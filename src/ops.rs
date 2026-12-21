@@ -213,6 +213,9 @@ pub struct InitOptions {
     pub register_schedule: bool,
     pub enable_right_click: bool,
     pub copy_exe: bool,
+    /// Write HKCU registry `HomePath`, Task Scheduler task, and Explorer context menu.
+    /// Set to `false` in unit/integration tests so host OS state is never modified.
+    pub write_system_hooks: bool,
 }
 
 impl Default for InitOptions {
@@ -222,6 +225,7 @@ impl Default for InitOptions {
             register_schedule: true,
             enable_right_click: true,
             copy_exe: true,
+            write_system_hooks: true,
         }
     }
 }
@@ -408,10 +412,10 @@ pub fn status() -> StatusReport {
     }
 }
 
-/// List all protected folders with live metadata (exists, backup size/age,
-/// version count). Also caches newly-detected `is_game = true` flags identically
-/// to the GUI folder list refresh.
-pub fn list_folders() -> Vec<FolderInfo> {
+/// Fast folder list for GUI UI-thread refresh: reads config + caches newly
+/// detected `is_game = true` flags WITHOUT hitting OneDrive for backup `stat`
+/// or `_versions` `read_dir` calls.
+pub fn list_folders_basic() -> Vec<FolderInfo> {
     let mut cfg = config::load_config();
     let mut cfg_changed = false;
 
@@ -430,35 +434,44 @@ pub fn list_folders() -> Vec<FolderInfo> {
                 }
                 detected
             };
-            let name = leaf_name(&j.source_path);
-            let source_exists = Path::new(&j.source_path).exists();
-            let backup_file = config::backup_file_for(&j.source_path);
-            let backup_meta = std::fs::metadata(&backup_file).ok();
-            let has_backup = backup_meta.is_some();
-            let backup_size_bytes = backup_meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let backup_age_secs = backup_meta
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .map(|d| d.as_secs());
-            let version_count = count_versions_for_path(&j.source_path);
-
             FolderInfo {
-                name,
+                name: leaf_name(&j.source_path),
                 path: j.source_path.clone(),
                 auto_restore: j.auto_restore,
                 is_game,
                 created: j.created.clone(),
-                source_exists,
-                has_backup,
-                backup_size_bytes,
-                backup_age_secs,
-                version_count,
+                source_exists: false,
+                has_backup: false,
+                backup_size_bytes: 0,
+                backup_age_secs: None,
+                version_count: 0,
             }
         })
         .collect();
 
     if cfg_changed {
         let _ = config::save_config(&cfg);
+    }
+    out
+}
+
+/// List all protected folders with full live metadata (exists, backup size/age,
+/// version count). Used by CLI `list` (and any caller needing backup details).
+pub fn list_folders() -> Vec<FolderInfo> {
+    let mut out = list_folders_basic();
+    for f in &mut out {
+        f.source_exists = Path::new(&f.path).exists();
+        let backup_file = config::backup_file_for(&f.path);
+        if let Ok(meta) = std::fs::metadata(&backup_file) {
+            f.has_backup = true;
+            f.backup_size_bytes = meta.len();
+            f.backup_age_secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs());
+        }
+        f.version_count = count_versions_for_path(&f.path);
     }
     out
 }
@@ -844,7 +857,7 @@ pub fn sync_all(force: bool) -> SyncReport {
             if success {
                 ok += 1;
                 synclog::write(&format!("  [ OK ] {}", leaf));
-                if sync::migration_marker_exists() {
+                if sync::migration_pending() {
                     let mig = sync::migrate_save_ids(Path::new(&j.source_path));
                     for m in &mig {
                         synclog::write(&format!("  [MIGRATE] {}", m));
@@ -958,6 +971,16 @@ pub fn restore_targets_with_progress<F>(targets: &[String], mut on_each: F) -> R
 where
     F: FnMut(usize, usize, &str),
 {
+    if targets.is_empty() {
+        return RestoreReport {
+            aborted: false,
+            precheck_skipped: vec![],
+            results: vec![],
+            ok_count: 0,
+            fail_count: 0,
+        };
+    }
+
     let failures = sync::pre_check_restore(targets);
     let precheck_skipped: Vec<RestoreSkip> = failures
         .iter()
@@ -1187,6 +1210,11 @@ pub fn repair_folder(target: &str, new_raw_path: &str) -> Result<RepairResult, S
         return Err(format!("'{}' is already in your protected list.", new_path));
     }
 
+    // Serialize against any active backup/restore before renaming the backup folder.
+    let _pair_lock = sync::acquire_pair_lock(10_000).ok_or_else(|| {
+        "A sync is running — cannot repair folder while backup is active. Try again in a moment."
+            .to_string()
+    })?;
     synclog::write(&format!("  [REPAIR] {} -> {}", old_path, new_path));
     config::rekey_backup(&old_path, &new_path);
     cfg.junctions[idx].source_path = new_path.clone();
@@ -1396,23 +1424,28 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
             .map_err(|e| format!("Failed to write default config: {}", e))?;
     }
 
-    // Update registry canonical home unless a process-level test/env override is active
-    let env_home_active = std::env::var_os("LRGEX_RESTORE_HOME").is_some();
-    if !env_home_active {
+    // Update registry canonical home + OS hooks unless disabled (tests or LRGEX_RESTORE_HOME)
+    let allow_hooks = opts.write_system_hooks && std::env::var_os("LRGEX_RESTORE_HOME").is_none();
+    if allow_hooks {
         config::set_canonical_home(&home);
+        config::set_home_override(Some(home.clone()));
+    } else {
+        #[cfg(test)]
+        config::set_test_home_override(Some(home.clone()));
+        #[cfg(not(test))]
+        config::set_home_override(Some(home.clone()));
     }
-    config::set_home_override(Some(home.clone()));
 
     let cfg = config::load_config();
     let existing_folders = cfg.junctions.len();
 
-    let schedule_registered = if opts.register_schedule && !env_home_active {
+    let schedule_registered = if opts.register_schedule && allow_hooks {
         sync::register_sync_task(cfg.sync_interval_minutes)
     } else {
         false
     };
 
-    let right_click_enabled = if opts.enable_right_click && !env_home_active {
+    let right_click_enabled = if opts.enable_right_click && allow_hooks {
         let target_exe = if dest_exe.exists() {
             Some(dest_exe.as_path())
         } else {
@@ -1685,5 +1718,45 @@ mod tests {
         // Log tail is populated
         let lines = read_log(20);
         assert!(!lines.is_empty(), "expected sync.log entries");
+    }
+
+    #[test]
+    fn test_restore_empty_targets_is_not_aborted() {
+        let report = restore_targets_with_progress(&[], |_, _, _| {});
+        assert!(!report.aborted);
+        assert_eq!(report.ok_count, 0);
+        assert_eq!(report.fail_count, 0);
+    }
+
+    #[test]
+    fn test_init_home_creates_and_reconnects_without_touching_os() {
+        let th = TempHome::new("init_home");
+        let cloud_root = th.sources.join("OneDrive");
+        std::fs::create_dir_all(&cloud_root).unwrap();
+
+        let opts = InitOptions {
+            direct: false,
+            register_schedule: false,
+            enable_right_click: false,
+            copy_exe: false,
+            write_system_hooks: false,
+        };
+
+        // First init creates cloud_root\LRGEX-Restore
+        let r1 = init_home(&cloud_root, &opts).expect("first init");
+        assert!(!r1.reconnected);
+        assert_eq!(r1.existing_folders, 0);
+        let expected_home = cloud_root.join("LRGEX-Restore");
+        assert!(expected_home.join(".lrgex").join("home").exists());
+        assert!(expected_home.join(".lrgex").join("junction-config.json").exists());
+
+        // Add a folder, then re-init the parent dir — should detect & reconnect!
+        let sample = th.sources.join("GameA");
+        std::fs::create_dir_all(&sample).unwrap();
+        let _ = add_folder_config(&sample.to_string_lossy(), true, false).unwrap();
+
+        let r2 = init_home(&cloud_root, &opts).expect("reconnect init");
+        assert!(r2.reconnected);
+        assert_eq!(r2.existing_folders, 1);
     }
 }

@@ -1941,7 +1941,7 @@ pub fn clear_migration_pending() {
     let _ = std::fs::remove_file(config::data_dir().join("migration-pending"));
 }
 
-fn migration_pending() -> bool {
+pub fn migration_pending() -> bool {
     let marker = config::data_dir().join("migration-pending");
     if !marker.exists() { return false; }
     if let Ok(meta) = std::fs::metadata(&marker) {

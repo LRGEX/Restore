@@ -1077,7 +1077,11 @@ pub fn run() {
                         let p = crate::synclog::read_progress();
                         if !p.is_empty() {
                             let p2 = p.clone();
-                            w3.upgrade_in_event_loop(move |a| { a.set_restore_msg(p2.into()); }).ok();
+                            w3.upgrade_in_event_loop(move |a| {
+                                if !a.get_restore_done() {
+                                    a.set_restore_msg(p2.into());
+                                }
+                            }).ok();
                         }
                         std::thread::sleep(std::time::Duration::from_millis(500));
                     }
@@ -1519,10 +1523,12 @@ pub fn run() {
                 let mut added = 0;
                 let mut failed = 0;
                 for (p, _reason) in &selected {
-                    match ops::add_folder(p, true, true, true) {
-                        Ok(res) if res.already_tracked => continue,
-                        Ok(res) if res.sync_ok => added += 1,
-                        Ok(_) => failed += 1,
+                    match ops::add_folder_config(p, true, true) {
+                        Ok(outcome) if outcome.already_tracked => continue,
+                        Ok(outcome) => match ops::sync_one(&outcome.path, true) {
+                            Ok(r) if r.outcome == "ok" => added += 1,
+                            _ => failed += 1,
+                        },
                         Err(err) => {
                             failed += 1;
                             let _ = w2.upgrade_in_event_loop(move |a| {
@@ -2334,7 +2340,7 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
 }
 
 fn refresh_folders(app: &App) {
-    let folders = ops::list_folders();
+    let folders = ops::list_folders_basic();
     let model = VecModel::from_iter(folders.into_iter().map(|f| FolderEntry {
         path: f.path.into(),
         name: f.name.into(),
