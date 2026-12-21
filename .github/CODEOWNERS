@@ -1,0 +1,9 @@
+# Rule files & release-critical paths — owner review always required
+/.github/ @LRGEX
+/scripts/ @LRGEX
+/installer/ @LRGEX
+/Cargo.toml @LRGEX
+/Cargo.lock @LRGEX
+/LICENSE @LRGEX
+/TRADEMARK.md @LRGEX
+/signing.pub @LRGEX
