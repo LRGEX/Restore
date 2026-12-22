@@ -355,7 +355,7 @@ fn read_primary_config(path: &Path) -> PrimaryReadState {
 
 /// Fail-closed existence check: `true` if `p` exists OR if metadata lookup failed
 /// for a reason other than `NotFound` (e.g. cloud drive offline / access denied).
-fn file_present_or_blocked(p: &Path) -> bool {
+pub(crate) fn file_present_or_blocked(p: &Path) -> bool {
     match std::fs::symlink_metadata(p) {
         Ok(_) => true,
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
@@ -465,6 +465,32 @@ pub fn peek_config_state() -> (bool, u64) {
         (true, 0)
     } else {
         (false, config_state_fingerprint(&Config::default()))
+    }
+}
+
+/// Pure read-only inspection of a home folder's list for `ops::init_home`.
+/// Never writes files, never repairs `.bak`, and never writes to `sync.log`.
+/// Returns `Ok((folder_count, sync_interval_minutes))` when readable (including
+/// a brand-new empty home with no backups), or `Err(UNREAD_CONFIG_MSG)` when the
+/// list is damaged/unopenable without a valid `.bak` or backups exist without a list.
+pub fn peek_config_for_init(home_dir: &Path) -> Result<(usize, i32), String> {
+    let path = home_dir.join(".lrgex").join("junction-config.json");
+    let bak = home_dir.join(".lrgex").join("junction-config.json.bak");
+    let primary_state = read_primary_config(&path);
+    if let PrimaryReadState::Ok(cfg, _) = primary_state {
+        return Ok((cfg.junctions.len(), cfg.sync_interval_minutes));
+    }
+    if let Some((cfg, _)) = parse_config_file(&bak) {
+        return Ok((cfg.junctions.len(), cfg.sync_interval_minutes));
+    }
+    if !matches!(primary_state, PrimaryReadState::Missing)
+        || file_present_or_blocked(&bak)
+        || home_has_backups(home_dir)
+    {
+        Err(UNREAD_CONFIG_MSG.to_string())
+    } else {
+        let def = Config::default();
+        Ok((def.junctions.len(), def.sync_interval_minutes))
     }
 }
 
@@ -849,6 +875,8 @@ pub fn is_home() -> bool {
 /// Resolve the active home directory for CLI mode WITHOUT creating any files or folders.
 /// - When `LRGEX_RESTORE_HOME` is present (tests), it is authoritative and never falls
 ///   back to `exe_dir()` or the machine's HKCU registry `HomePath`.
+/// - In debug builds when `LRGEX_TEST_OS_STATE` is active, uses ONLY the seam's
+///   `home_path` so real-exe init tests never read the host PC's HKCU registry.
 /// - Otherwise: `exe_dir()` if it is a real home, else registry `HomePath` if it is a
 ///   real home, else `None`.
 pub fn resolve_cli_home() -> Option<PathBuf> {
@@ -858,6 +886,10 @@ pub fn resolve_cli_home() -> Option<PathBuf> {
         }
         let p = PathBuf::from(env_val);
         return if is_home_dir(&p) { Some(p) } else { None };
+    }
+    #[cfg(debug_assertions)]
+    if test_os_seam::active_path().is_some() {
+        return canonical_home().filter(|h| is_home_dir(h));
     }
     let exe = exe_dir();
     if is_home_dir(&exe) {
@@ -876,9 +908,83 @@ pub fn is_inno_install() -> bool {
     exe_dir().join("unins000.exe").exists()
 }
 
+/// Debug-only test seam for OS-level hooks (HKCU HomePath, Windows Task Scheduler,
+/// and Explorer right-click menu). Compiled ONLY with `debug_assertions` so ZERO
+/// seam code exists in the release executable.
+#[cfg(debug_assertions)]
+pub(crate) mod test_os_seam {
+    use serde::{Deserialize, Serialize};
+    use std::path::PathBuf;
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct TestOsState {
+        #[serde(default)]
+        pub home_path: Option<String>,
+        #[serde(default)]
+        pub task_registered: bool,
+        #[serde(default)]
+        pub task_exe: Option<String>,
+        #[serde(default)]
+        pub task_interval: Option<i32>,
+        #[serde(default)]
+        pub right_click_enabled: bool,
+        #[serde(default)]
+        pub right_click_exe: Option<String>,
+        #[serde(default)]
+        pub fail_registry: bool,
+        #[serde(default)]
+        pub fail_schedule: bool,
+        #[serde(default)]
+        pub fail_right_click: bool,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static THREAD_STATE_PATH: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub fn set_thread_state_path(path: Option<PathBuf>) {
+        THREAD_STATE_PATH.with(|c| *c.borrow_mut() = path);
+    }
+
+    pub fn active_path() -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(p) = THREAD_STATE_PATH.with(|c| c.borrow().clone()) {
+            return Some(p);
+        }
+        std::env::var_os("LRGEX_TEST_OS_STATE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
+    pub fn load() -> Option<TestOsState> {
+        let p = active_path()?;
+        match std::fs::read_to_string(&p) {
+            Ok(raw) => Some(serde_json::from_str(&raw).unwrap_or_default()),
+            Err(_) => Some(TestOsState::default()),
+        }
+    }
+
+    pub fn save(state: &TestOsState) -> Result<(), String> {
+        let Some(p) = active_path() else {
+            return Err("Test OS seam is not active.".into());
+        };
+        let data = serde_json::to_string_pretty(state)
+            .map_err(|e| format!("Failed to serialize test OS state: {}", e))?;
+        super::write_atomic(&p, &data, false)
+            .map_err(|e| format!("Failed to write test OS state '{}': {}", p.display(), e))
+    }
+}
+
 const REG_PATH: &str = r"SOFTWARE\LRGEX\Restore";
 
 pub fn canonical_home() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(st) = test_os_seam::load() {
+        return st.home_path.map(PathBuf::from);
+    }
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(REG_PATH)
         .ok()
@@ -886,14 +992,52 @@ pub fn canonical_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn set_canonical_home(path: &Path) {
-    if let Ok(key) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .create_subkey(REG_PATH) {
-        let _ = key.0.set_value("HomePath", &path.to_string_lossy().to_string());
+/// Write `HKCU\SOFTWARE\LRGEX\Restore\HomePath` and verify it reads back cleanly.
+pub fn try_set_canonical_home(path: &Path) -> Result<(), String> {
+    let target = path.to_string_lossy().to_string();
+    #[cfg(debug_assertions)]
+    if let Some(mut st) = test_os_seam::load() {
+        if st.fail_registry {
+            // Simulate a half-finished write so tests prove the failed step itself is undone.
+            st.home_path = Some(format!("{}.partial", target));
+            let _ = test_os_seam::save(&st);
+            return Err("Failed to write the HomePath registry entry.".into());
+        }
+        st.home_path = Some(target.clone());
+        test_os_seam::save(&st)?;
+        let verified = canonical_home()
+            .map(|p| same_path(&p.to_string_lossy(), &target))
+            .unwrap_or(false);
+        if !verified {
+            return Err("Failed to verify the HomePath registry entry.".into());
+        }
+        return Ok(());
     }
+    let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .create_subkey(REG_PATH)
+        .map_err(|e| format!("Failed to open registry key '{}': {}", REG_PATH, e))?;
+    key.set_value("HomePath", &target)
+        .map_err(|e| format!("Failed to write the HomePath registry entry: {}", e))?;
+    let verified = canonical_home()
+        .map(|p| same_path(&p.to_string_lossy(), &target))
+        .unwrap_or(false);
+    if !verified {
+        return Err("HomePath registry entry was not verified after writing.".into());
+    }
+    Ok(())
+}
+
+pub fn set_canonical_home(path: &Path) {
+    let _ = try_set_canonical_home(path);
 }
 
 pub fn clear_canonical_home() {
+    #[cfg(debug_assertions)]
+    if let Some(mut st) = test_os_seam::load() {
+        st.home_path = None;
+        let _ = test_os_seam::save(&st);
+        return;
+    }
     if let Ok(parent) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey_with_flags(r"SOFTWARE\LRGEX", winreg::enums::KEY_WRITE) {
         let _ = parent.delete_subkey_all("Restore");

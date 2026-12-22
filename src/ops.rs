@@ -258,17 +258,25 @@ pub struct ConfigView {
 }
 
 #[derive(Debug, Clone)]
+pub struct InitPlan {
+    pub picked: PathBuf,
+    pub target_home: PathBuf,
+    pub reconnected: bool,
+    pub switching_from: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
 pub struct InitOptions {
     pub direct: bool,
     /// When `true` (CLI default), auto-detect and reconnect an existing home at
     /// `<picked>` or `<picked>\LRGEX-Restore`. Set `false` when caller already
-    /// resolved the exact target folder (e.g. GUI Yes/No/Cancel wizard).
+    /// resolved the exact target folder.
     pub detect_existing: bool,
     pub register_schedule: bool,
     pub enable_right_click: bool,
     pub copy_exe: bool,
     /// Write HKCU registry `HomePath`, Task Scheduler task, and Explorer context menu.
-    /// Set to `false` in unit/integration tests so host OS state is never modified.
+    /// Set to `false` in unit tests that do not configure the test OS seam.
     pub write_system_hooks: bool,
 }
 
@@ -290,7 +298,10 @@ pub struct InitResult {
     pub home: String,
     pub exe_path: String,
     pub reconnected: bool,
-    pub existing_folders: usize,
+    pub switched_from: Option<String>,
+    pub existing_folders: Option<usize>,
+    pub list_unreadable: bool,
+    pub exe_updated: bool,
     pub schedule_registered: bool,
     pub right_click_enabled: bool,
 }
@@ -2086,82 +2097,541 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
 // ==================== RIGHT-CLICK & INIT HOME ====================
 
 pub fn is_rightclick_enabled() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(st) = config::test_os_seam::load() {
+        return st.right_click_enabled;
+    }
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Classes\Directory\shell\LRGEXRestore")
         .is_ok()
 }
 
+fn get_rightclick_exe() -> Option<String> {
+    #[cfg(debug_assertions)]
+    if let Some(st) = config::test_os_seam::load() {
+        return st.right_click_exe;
+    }
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Classes\Directory\shell\LRGEXRestore")
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("Icon").ok())
+        .filter(|s| !s.is_empty())
+}
+
+fn get_rightclick_command() -> Option<String> {
+    #[cfg(debug_assertions)]
+    if let Some(st) = config::test_os_seam::load() {
+        return st
+            .right_click_exe
+            .map(|exe| format!("\"{}\" -link \"%V\"", exe));
+    }
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Classes\Directory\shell\LRGEXRestore\command")
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("").ok())
+        .filter(|s| !s.is_empty())
+}
+
+fn rightclick_points_to_home(old_home: &Path) -> bool {
+    let exe_str = get_rightclick_exe().or_else(|| {
+        get_rightclick_command().and_then(|cmd| {
+            let trimmed = cmd.trim();
+            if let Some(rest) = trimmed.strip_prefix('"') {
+                rest.split('"').next().map(|s| s.to_string())
+            } else {
+                trimmed.split_whitespace().next().map(|s| s.to_string())
+            }
+        })
+    });
+    let Some(exe) = exe_str else {
+        return false;
+    };
+    let old_exe = old_home.join("LRGEXRestore.exe");
+    if config::same_path(&exe, &old_exe.to_string_lossy()) {
+        return true;
+    }
+    Path::new(&exe)
+        .parent()
+        .map(|p| config::same_path(&p.to_string_lossy(), &old_home.to_string_lossy()))
+        .unwrap_or(false)
+}
+
 pub fn set_rightclick_enabled(enable: bool, exe_override: Option<&Path>) -> bool {
+    let exe = exe_override
+        .map(|p| p.to_string_lossy().to_string())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        })
+        .unwrap_or_default();
+
+    #[cfg(debug_assertions)]
+    if let Some(mut st) = config::test_os_seam::load() {
+        if enable {
+            if st.fail_right_click || exe.is_empty() {
+                // Simulate a half-written key so tests prove the failed step itself is undone.
+                st.right_click_enabled = true;
+                st.right_click_exe = None;
+                let _ = config::test_os_seam::save(&st);
+                return false;
+            }
+            st.right_click_enabled = true;
+            st.right_click_exe = Some(exe);
+            return config::test_os_seam::save(&st).is_ok() && is_rightclick_enabled();
+        } else {
+            if st.fail_right_click {
+                // Simulate a half-finished removal so tests prove the failed step itself is undone.
+                st.right_click_exe = None;
+                let _ = config::test_os_seam::save(&st);
+                return true;
+            }
+            st.right_click_enabled = false;
+            st.right_click_exe = None;
+            let _ = config::test_os_seam::save(&st);
+            return is_rightclick_enabled();
+        }
+    }
+
     let sep = std::path::MAIN_SEPARATOR;
     let shell_path = format!("Software{}Classes{}Directory{}shell", sep, sep, sep);
     let shell = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .create_subkey(&shell_path)
         .map(|(k, _)| k);
     if enable {
-        if let Ok(shell) = shell {
-            if let Ok((key, _)) = shell.create_subkey("LRGEXRestore") {
-                let _ = key.set_value("", &"Add to LRGEX Restore");
-                let exe = exe_override
-                    .map(|p| p.to_string_lossy().to_string())
-                    .or_else(|| {
-                        std::env::current_exe()
-                            .ok()
-                            .map(|p| p.to_string_lossy().to_string())
-                    })
-                    .unwrap_or_default();
-                if !exe.is_empty() {
-                    let _ = key.set_value("Icon", &exe);
-                }
-                if let Ok((cmd, _)) = key.create_subkey("command") {
-                    let cmd_str = format!("\"{}\" -link \"%V\"", exe);
-                    let _ = cmd.set_value("", &cmd_str);
-                }
-            }
+        if exe.is_empty() {
+            return false;
         }
+        let prev_existed = is_rightclick_enabled();
+        let prev_icon = get_rightclick_exe();
+        let prev_cmd = get_rightclick_command();
+
+        let Ok(shell) = shell else {
+            return false;
+        };
+        let restore_prev = || {
+            if prev_existed {
+                if let Ok((key, _)) = shell.create_subkey("LRGEXRestore") {
+                    let _ = key.set_value("", &"Add to LRGEX Restore");
+                    if let Some(ref ic) = prev_icon {
+                        let _ = key.set_value("Icon", ic);
+                    }
+                    if let Some(ref c) = prev_cmd {
+                        if let Ok((cmd, _)) = key.create_subkey("command") {
+                            let _ = cmd.set_value("", c);
+                        }
+                    }
+                }
+            } else {
+                let _ = shell.delete_subkey_all("LRGEXRestore");
+            }
+        };
+
+        let Ok((key, _)) = shell.create_subkey("LRGEXRestore") else {
+            return false;
+        };
+        if key.set_value("", &"Add to LRGEX Restore").is_err()
+            || key.set_value("Icon", &exe).is_err()
+        {
+            restore_prev();
+            return false;
+        }
+        let Ok((cmd, _)) = key.create_subkey("command") else {
+            restore_prev();
+            return false;
+        };
+        let cmd_str = format!("\"{}\" -link \"%V\"", exe);
+        if cmd.set_value("", &cmd_str).is_err() {
+            restore_prev();
+            return false;
+        }
+        // Verify the command entry was really written with the expected target.
+        let verified = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Classes\Directory\shell\LRGEXRestore\command")
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("").ok())
+            .map(|v| v == cmd_str)
+            .unwrap_or(false);
+        if !verified || !is_rightclick_enabled() {
+            restore_prev();
+            return false;
+        }
+        return true;
     } else if let Ok(shell) = shell {
         let _ = shell.delete_subkey_all("LRGEXRestore");
     }
     is_rightclick_enabled()
 }
 
+/// Returns `true` when `dir` is an existing LRGEX Restore home: contains the
+/// `.lrgex\home` marker, `junction-config.json`, `junction-config.json.bak`,
+/// or real LRGEX backup archives (`backup/<key>/<key>.tar.zst` or `_versions`).
+pub fn is_existing_home(dir: &Path) -> bool {
+    let lrgex = dir.join(".lrgex");
+    config::file_present_or_blocked(&lrgex.join("home"))
+        || config::file_present_or_blocked(&lrgex.join("junction-config.json"))
+        || config::file_present_or_blocked(&lrgex.join("junction-config.json.bak"))
+        || config::home_has_backups(dir)
+}
+
 /// Detect whether `picked` (or `picked\LRGEX-Restore`) already holds an
 /// existing LRGEX Restore backup home (e.g. after a Windows reinstall).
 pub fn detect_existing_home(picked: &Path) -> Option<PathBuf> {
-    let direct_cfg = picked.join(".lrgex").join("junction-config.json");
-    if direct_cfg.is_file() {
+    if is_existing_home(picked) {
         return Some(picked.to_path_buf());
     }
     let sub = picked.join("LRGEX-Restore");
-    let sub_cfg = sub.join(".lrgex").join("junction-config.json");
-    if sub_cfg.is_file() {
+    if is_existing_home(&sub) {
         return Some(sub);
     }
     None
 }
 
-/// Remove a stray `.lrgex` directory from the original exe location (e.g.
-/// Desktop/Downloads) ONLY when it is NOT the target home (case-insensitive via
-/// `config::same_path`) and does NOT contain a real home (`home` marker or
-/// `junction-config.json`). Returns `true` if removed.
-pub fn cleanup_stray_lrgex(orig_lrgex: &Path, target_lrgex: &Path) -> bool {
-    if !orig_lrgex.is_dir() {
+/// Parse `(major, minor, patch, 0)` from this crate's `CARGO_PKG_VERSION`.
+pub fn current_app_version() -> (u16, u16, u16, u16) {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|s| s.parse::<u16>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch, 0)
+}
+
+/// Read the Win32 `VS_FIXEDFILEINFO` file version `(major, minor, patch, build)`
+/// embedded in a Windows executable (via `version.dll`). Returns `None` if the
+/// file cannot be read or carries no version resource.
+#[cfg(windows)]
+pub fn read_exe_version(path: &Path) -> Option<(u16, u16, u16, u16)> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct VsFixedFileInfo {
+        dw_signature: u32,
+        dw_struc_version: u32,
+        dw_file_version_ms: u32,
+        dw_file_version_ls: u32,
+        dw_product_version_ms: u32,
+        dw_product_version_ls: u32,
+        dw_file_flags_mask: u32,
+        dw_file_flags: u32,
+        dw_file_os: u32,
+        dw_file_type: u32,
+        dw_file_subtype: u32,
+        dw_file_date_ms: u32,
+        dw_file_date_ls: u32,
+    }
+
+    #[link(name = "version")]
+    extern "system" {
+        fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            lptstr_filename: *const u16,
+            dw_handle: u32,
+            dw_len: u32,
+            lp_data: *mut std::ffi::c_void,
+        ) -> i32;
+        fn VerQueryValueW(
+            p_block: *const std::ffi::c_void,
+            lp_sub_block: *const u16,
+            lplp_buffer: *mut *const std::ffi::c_void,
+            pu_len: *mut u32,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle: u32 = 0;
+    let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let ok = unsafe {
+        GetFileVersionInfoW(
+            wide.as_ptr(),
+            0,
+            size,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let root: [u16; 2] = [b'\\' as u16, 0];
+    let mut ptr: *const std::ffi::c_void = std::ptr::null();
+    let mut len: u32 = 0;
+    let qok = unsafe {
+        VerQueryValueW(
+            buf.as_ptr() as *const std::ffi::c_void,
+            root.as_ptr(),
+            &mut ptr,
+            &mut len,
+        )
+    };
+    if qok == 0 || ptr.is_null() || (len as usize) < std::mem::size_of::<VsFixedFileInfo>() {
+        return None;
+    }
+    let info = unsafe { std::ptr::read_unaligned(ptr as *const VsFixedFileInfo) };
+    if info.dw_signature != 0xFEEF_04BD {
+        return None;
+    }
+    let major = (info.dw_file_version_ms >> 16) as u16;
+    let minor = (info.dw_file_version_ms & 0xFFFF) as u16;
+    let patch = (info.dw_file_version_ls >> 16) as u16;
+    let build = (info.dw_file_version_ls & 0xFFFF) as u16;
+    Some((major, minor, patch, build))
+}
+
+#[cfg(not(windows))]
+pub fn read_exe_version(_path: &Path) -> Option<(u16, u16, u16, u16)> {
+    None
+}
+
+fn should_copy_exe(cur_exe: &Path, dest_exe: &Path) -> bool {
+    if config::same_path(&cur_exe.to_string_lossy(), &dest_exe.to_string_lossy()) {
         return false;
     }
-    if config::same_path(
-        &orig_lrgex.to_string_lossy(),
-        &target_lrgex.to_string_lossy(),
-    ) {
-        return false;
+    if !dest_exe.exists() || dest_exe.is_dir() {
+        return true;
     }
-    if orig_lrgex.join("home").exists() || orig_lrgex.join("junction-config.json").exists() {
-        return false;
+    match read_exe_version(dest_exe) {
+        Some(dest_ver) if dest_ver >= current_app_version() => false,
+        _ => true,
     }
-    std::fs::remove_dir_all(orig_lrgex).is_ok()
+}
+
+fn is_file_in_use_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33))
+}
+
+#[cfg(windows)]
+fn move_file_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn move_file_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
+/// Copy `cur_exe` into `dest_exe` via a same-directory temporary file and atomic
+/// rename. If `dest_exe` already exists (an older exe being updated), keeps a
+/// temporary backup copy so the caller can restore it verbatim if a later init
+/// step fails. Never leaves a stray `.tmp` file behind on failure.
+fn copy_exe_atomic(cur_exe: &Path, dest_exe: &Path) -> Result<Option<PathBuf>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if dest_exe.is_dir() {
+        return Err(format!(
+            "Could not copy executable to '{}': destination is a directory.",
+            dest_exe.display()
+        ));
+    }
+
+    let parent = dest_exe.parent().unwrap_or_else(|| Path::new("."));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+
+    let prev_backup = if dest_exe.is_file() {
+        let bak_tmp = parent.join(format!(".LRGEXRestore.prev.{}.{}.tmp", pid, seq));
+        if let Err(e) = std::fs::copy(dest_exe, &bak_tmp) {
+            let _ = std::fs::remove_file(&bak_tmp);
+            if is_file_in_use_error(&e) {
+                return Err(format!(
+                    "Could not update '{}' because LRGEX Restore is currently running or the file is in use. Please close LRGEX Restore and try again.",
+                    dest_exe.display()
+                ));
+            }
+            return Err(format!(
+                "Could not copy executable to '{}': {}",
+                dest_exe.display(),
+                e
+            ));
+        }
+        Some(bak_tmp)
+    } else {
+        None
+    };
+
+    let tmp_exe = parent.join(format!(".LRGEXRestore.{}.{}.tmp", pid, seq));
+    if let Err(e) = std::fs::copy(cur_exe, &tmp_exe) {
+        let _ = std::fs::remove_file(&tmp_exe);
+        if let Some(ref b) = prev_backup {
+            let _ = std::fs::remove_file(b);
+        }
+        return Err(format!(
+            "Could not copy executable to '{}': {}",
+            dest_exe.display(),
+            e
+        ));
+    }
+
+    if let Err(e) = move_file_replace(&tmp_exe, dest_exe) {
+        let _ = std::fs::remove_file(&tmp_exe);
+        if let Some(ref b) = prev_backup {
+            let _ = std::fs::remove_file(b);
+        }
+        if dest_exe.is_file() && is_file_in_use_error(&e) {
+            return Err(format!(
+                "Could not update '{}' because LRGEX Restore is currently running or the file is in use. Please close LRGEX Restore and try again.",
+                dest_exe.display()
+            ));
+        }
+        return Err(format!(
+            "Could not copy executable to '{}': {}",
+            dest_exe.display(),
+            e
+        ));
+    }
+
+    Ok(prev_backup)
+}
+
+const INIT_WITH_ENV_HOME_ERR: &str =
+    "Cannot run 'init' while LRGEX_RESTORE_HOME is set. Unset LRGEX_RESTORE_HOME and try again.";
+
+/// Pure read-only planning for `init`: resolves `<picked>`, checks for an
+/// existing home at `<picked>` or `<picked>\LRGEX-Restore`, and detects whether
+/// this PC is already configured with a different home. Touches nothing on disk
+/// or in the registry.
+pub fn plan_init(picked: &Path, direct: bool) -> Result<InitPlan, String> {
+    if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+        return Err(INIT_WITH_ENV_HOME_ERR.into());
+    }
+    if picked.to_string_lossy().trim().is_empty() {
+        return Err("Destination folder path is empty.".into());
+    }
+    let norm_picked = normalize_user_path(&picked.to_string_lossy());
+    if norm_picked.as_os_str().is_empty() {
+        return Err("Destination folder path is empty.".into());
+    }
+
+    let (target_home, reconnected) = if let Some(existing) = detect_existing_home(&norm_picked) {
+        (existing, true)
+    } else if direct {
+        (norm_picked.clone(), false)
+    } else {
+        (norm_picked.join("LRGEX-Restore"), false)
+    };
+
+    let switching_from = config::canonical_home().filter(|cur| {
+        !cur.as_os_str().is_empty()
+            && !config::same_path(&cur.to_string_lossy(), &target_home.to_string_lossy())
+    });
+
+    Ok(InitPlan {
+        picked: norm_picked,
+        target_home,
+        reconnected,
+        switching_from,
+    })
+}
+
+struct InitFsRollback {
+    created_dirs: Vec<PathBuf>,
+    created_files: Vec<PathBuf>,
+    replaced_exe_backup: Option<(PathBuf, PathBuf)>,
+}
+
+impl InitFsRollback {
+    fn new() -> Self {
+        Self {
+            created_dirs: Vec::new(),
+            created_files: Vec::new(),
+            replaced_exe_backup: None,
+        }
+    }
+
+    fn record_missing_dirs_for(&mut self, leaf: &Path) {
+        let mut missing = Vec::new();
+        let mut cur = leaf;
+        while !cur.exists() {
+            missing.push(cur.to_path_buf());
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() && p != cur => cur = p,
+                _ => break,
+            }
+        }
+        missing.reverse();
+        for d in missing {
+            if !self.created_dirs.iter().any(|existing| existing == &d) {
+                self.created_dirs.push(d);
+            }
+        }
+    }
+
+    fn commit(&mut self) {
+        if let Some((_, ref bak)) = self.replaced_exe_backup {
+            let _ = std::fs::remove_file(bak);
+        }
+        self.replaced_exe_backup = None;
+        self.created_files.clear();
+        self.created_dirs.clear();
+    }
+
+    fn rollback(&mut self) {
+        if let Some((ref dest, ref bak)) = self.replaced_exe_backup {
+            let _ = move_file_replace(bak, dest);
+            let _ = std::fs::remove_file(bak);
+        }
+        for f in self.created_files.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        // Only remove empty directories that THIS init call created (never remove_dir_all).
+        for d in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+        self.replaced_exe_backup = None;
+        self.created_files.clear();
+        self.created_dirs.clear();
+    }
 }
 
 /// Initialize (or reconnect) a cloud backup home directory for the CLI.
+/// - Never deletes any pre-existing file or folder.
+/// - Never overwrites a newer (or equal-version) `LRGEXRestore.exe` in the home.
+/// - Checks and copies everything first, registers schedule & right-click next,
+///   and writes the `HomePath` registry entry LAST.
+/// - Rolls back any changes made by this call if any step fails, leaving the PC
+///   and both homes as before.
 /// Note: GUI first-run setup (`gui::setup_home`) remains separate and untouched.
 pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String> {
+    if opts.write_system_hooks && std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+        return Err(INIT_WITH_ENV_HOME_ERR.into());
+    }
+    if picked.to_string_lossy().trim().is_empty() {
+        return Err("Destination folder path is empty.".into());
+    }
     let norm_picked = normalize_user_path(&picked.to_string_lossy());
     if norm_picked.as_os_str().is_empty() {
         return Err("Destination folder path is empty.".into());
@@ -2176,55 +2646,285 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
             (norm_picked.join("LRGEX-Restore"), false)
         }
     } else if opts.direct {
-        let already = norm_picked.join(".lrgex").join("junction-config.json").is_file();
+        let already = is_existing_home(&norm_picked);
         (norm_picked, already)
     } else {
         let target = norm_picked.join("LRGEX-Restore");
-        let already = target.join(".lrgex").join("junction-config.json").is_file();
+        let already = is_existing_home(&target);
         (target, already)
     };
 
-    std::fs::create_dir_all(&home)
-        .map_err(|e| format!("Could not create home directory '{}': {}", home.display(), e))?;
-    let lrgex_dir = home.join(".lrgex");
-    std::fs::create_dir_all(&lrgex_dir)
-        .map_err(|e| format!("Could not create '{}': {}", lrgex_dir.display(), e))?;
+    if home.exists() && !home.is_dir() {
+        return Err(format!(
+            "Could not create home directory '{}': path is an existing file.",
+            home.display()
+        ));
+    }
 
+    #[cfg(debug_assertions)]
+    let seam_active = config::test_os_seam::active_path().is_some();
+    #[cfg(not(debug_assertions))]
+    let seam_active = false;
+
+    let allow_hooks = opts.write_system_hooks;
+
+    // Snapshot previous OS hook state BEFORE modifying anything so any failure
+    // restores the PC to its exact prior state.
+    #[cfg(debug_assertions)]
+    let prev_seam_state = if allow_hooks && seam_active {
+        config::test_os_seam::load()
+    } else {
+        None
+    };
+
+    let prev_home = if allow_hooks {
+        config::canonical_home()
+    } else {
+        None
+    };
+    let switched_from = prev_home
+        .as_ref()
+        .filter(|cur| {
+            !cur.as_os_str().is_empty()
+                && !config::same_path(&cur.to_string_lossy(), &home.to_string_lossy())
+        })
+        .map(|p| p.to_string_lossy().to_string());
+
+    let prev_task_existed = if allow_hooks && !seam_active {
+        crate::health::task_exists()
+    } else {
+        false
+    };
+    let prev_task_interval = if allow_hooks && !seam_active && prev_task_existed {
+        prev_home
+            .as_ref()
+            .and_then(|h| config::peek_config_for_init(h).ok())
+            .map(|(_, iv)| iv)
+            .unwrap_or(1440)
+    } else {
+        1440
+    };
+    let prev_rc_exe = if allow_hooks && !seam_active && is_rightclick_enabled() {
+        get_rightclick_exe()
+    } else {
+        None
+    };
+
+    let mut fs_rb = InitFsRollback::new();
+
+    // 1. Create target home directory (tracking newly created dirs for rollback).
+    fs_rb.record_missing_dirs_for(&home);
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        fs_rb.rollback();
+        return Err(format!(
+            "Could not create home directory '{}': {}",
+            home.display(),
+            e
+        ));
+    }
+
+    // 2. Check & atomically copy LRGEXRestore.exe ONLY when missing or older.
     let dest_exe = home.join("LRGEXRestore.exe");
+    let mut exe_updated = false;
     if opts.copy_exe {
-        let cur_exe = std::env::current_exe()
-            .map_err(|e| format!("Could not locate current executable: {}", e))?;
-        if !config::same_path(&cur_exe.to_string_lossy(), &dest_exe.to_string_lossy()) {
-            std::fs::copy(&cur_exe, &dest_exe).map_err(|e| {
-                format!(
-                    "Could not copy executable to '{}': {}",
-                    dest_exe.display(),
-                    e
-                )
-            })?;
+        let cur_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                fs_rb.rollback();
+                return Err(format!("Could not locate current executable: {}", e));
+            }
+        };
+        if should_copy_exe(&cur_exe, &dest_exe) {
+            let existed_before = dest_exe.is_file();
+            match copy_exe_atomic(&cur_exe, &dest_exe) {
+                Ok(prev_bak) => {
+                    exe_updated = true;
+                    if let Some(bak) = prev_bak {
+                        fs_rb.replaced_exe_backup = Some((dest_exe.clone(), bak));
+                    } else if !existed_before {
+                        fs_rb.created_files.push(dest_exe.clone());
+                    }
+                }
+                Err(msg) => {
+                    fs_rb.rollback();
+                    return Err(msg);
+                }
+            }
         }
     }
 
-    std::fs::write(lrgex_dir.join("home"), "LRGEX Restore Home")
-        .map_err(|e| format!("Could not write home marker: {}", e))?;
-
-    let cfg_path = lrgex_dir.join("junction-config.json");
-    let bak_path = lrgex_dir.join("junction-config.json.bak");
-    if !cfg_path.exists() && !bak_path.exists() && !config::home_has_backups(&home) {
-        let data = serde_json::to_string_pretty(&Config::default())
-            .map_err(|e| format!("Failed to serialize default config: {}", e))?;
-        config::write_atomic(&cfg_path, &data, false)
-            .map_err(|e| format!("Failed to write default config: {}", e))?;
+    // 3. Create .lrgex directory and home marker (only if missing).
+    let lrgex_dir = home.join(".lrgex");
+    fs_rb.record_missing_dirs_for(&lrgex_dir);
+    if let Err(e) = std::fs::create_dir_all(&lrgex_dir) {
+        fs_rb.rollback();
+        return Err(format!(
+            "Could not create '{}': {}",
+            lrgex_dir.display(),
+            e
+        ));
     }
 
-    // Update registry canonical home + OS hooks unless disabled (tests or LRGEX_RESTORE_HOME)
-    let allow_hooks = opts.write_system_hooks && std::env::var_os("LRGEX_RESTORE_HOME").is_none();
+    let marker_path = lrgex_dir.join("home");
+    if !config::file_present_or_blocked(&marker_path) {
+        if let Err(e) = std::fs::write(&marker_path, "LRGEX Restore Home") {
+            fs_rb.rollback();
+            return Err(format!("Could not write home marker: {}", e));
+        }
+        fs_rb.created_files.push(marker_path);
+    }
+
+    // 4. Create default junction-config.json ONLY for a genuinely new empty home
+    //    (never when a config, .bak, or real LRGEX backups already exist).
+    let cfg_path = lrgex_dir.join("junction-config.json");
+    let bak_path = lrgex_dir.join("junction-config.json.bak");
+    if !config::file_present_or_blocked(&cfg_path)
+        && !config::file_present_or_blocked(&bak_path)
+        && !config::home_has_backups(&home)
+    {
+        let data = match serde_json::to_string_pretty(&Config::default()) {
+            Ok(d) => d,
+            Err(e) => {
+                fs_rb.rollback();
+                return Err(format!("Failed to serialize default config: {}", e));
+            }
+        };
+        if let Err(e) = config::write_atomic(&cfg_path, &data, false) {
+            fs_rb.rollback();
+            return Err(format!("Failed to write default config: {}", e));
+        }
+        fs_rb.created_files.push(cfg_path);
+    }
+
+    // 5. Pure read-only peek of the folder list (never repairs/mutates disk yet).
+    let (existing_folders, interval_minutes, list_unreadable) =
+        match config::peek_config_for_init(&home) {
+            Ok((count, iv)) => (Some(count), iv, false),
+            Err(_) => (None, 0, true),
+        };
+
+    // Refuse to switch away from an existing home if the new home's folder list
+    // cannot be read right now (connecting with an unreadable list is allowed
+    // ONLY when there is no other home configured).
+    if list_unreadable {
+        if let Some(ref old_home) = switched_from {
+            fs_rb.rollback();
+            return Err(format!(
+                "Cannot switch from '{}' to '{}' because the new home's folder list cannot be read right now. Nothing was changed.",
+                old_home,
+                home.display()
+            ));
+        }
+    }
+
+    // 6. OS hooks — schedule, then right-click, then registry HomePath LAST.
+    //    If any step fails, undo the failed step itself as well as all earlier
+    //    hooks and newly created files so the PC and both homes stay as before.
+    let mut schedule_registered = false;
+    let mut right_click_enabled = false;
+    let mut task_modified = false;
+    let mut rc_modified = false;
+
+    let rollback_hooks = |task_mod: bool, rc_mod: bool, reg_mod: bool| {
+        #[cfg(debug_assertions)]
+        if let Some(ref st) = prev_seam_state {
+            let _ = config::test_os_seam::save(st);
+            return;
+        }
+        if reg_mod {
+            if let Some(ref old_home) = prev_home {
+                let _ = config::try_set_canonical_home(old_home);
+            } else {
+                config::clear_canonical_home();
+            }
+        }
+        if rc_mod {
+            if let Some(ref old_exe) = prev_rc_exe {
+                let _ = set_rightclick_enabled(true, Some(Path::new(old_exe)));
+            } else {
+                let _ = set_rightclick_enabled(false, None);
+            }
+        }
+        if task_mod {
+            if prev_task_existed {
+                if let Some(ref old_home) = prev_home {
+                    let _ = sync::register_sync_task_for_home(old_home, prev_task_interval);
+                }
+            } else {
+                let _ = sync::unregister_sync_task();
+            }
+        }
+    };
+
     if allow_hooks {
-        config::set_canonical_home(&home);
-        // Clean up any stray .lrgex created in the original exe location (e.g. Desktop/Downloads),
-        // never deleting the target home (case-insensitive) or any real home with marker/config.
-        let orig_lrgex = config::exe_dir().join(".lrgex");
-        let _ = cleanup_stray_lrgex(&orig_lrgex, &lrgex_dir);
+        // 6a. Scheduled task:
+        // - Register for the new home when wanted and the list is readable.
+        // - When switching homes with no schedule wanted, remove the old task
+        //   so backups do not keep running against the old home.
+        if opts.register_schedule && !list_unreadable {
+            if !sync::register_sync_task_for_home(&home, interval_minutes) {
+                rollback_hooks(true, false, false);
+                fs_rb.rollback();
+                return Err("Failed to register the scheduled backup task.".into());
+            }
+            schedule_registered = true;
+            task_modified = true;
+        } else if !opts.register_schedule
+            && switched_from.is_some()
+            && crate::health::task_exists()
+        {
+            if !sync::unregister_sync_task() {
+                rollback_hooks(true, false, false);
+                fs_rb.rollback();
+                return Err("Failed to remove the previous home's scheduled backup task.".into());
+            }
+            task_modified = true;
+        }
+
+        // 6b. Right-click Explorer menu:
+        // - Enable pointing at `<home>\LRGEXRestore.exe` when wanted.
+        // - When switching homes with no right-click wanted, remove the old
+        //   entry if it points to the old home.
+        if opts.enable_right_click {
+            if !set_rightclick_enabled(true, Some(&dest_exe)) {
+                rollback_hooks(task_modified, true, false);
+                fs_rb.rollback();
+                return Err("Failed to enable the Explorer right-click menu.".into());
+            }
+            right_click_enabled = true;
+            rc_modified = true;
+        } else if let Some(ref old_home_str) = switched_from {
+            if is_rightclick_enabled() && rightclick_points_to_home(Path::new(old_home_str)) {
+                if set_rightclick_enabled(false, None) {
+                    rollback_hooks(task_modified, true, false);
+                    fs_rb.rollback();
+                    return Err(
+                        "Failed to remove the previous home's Explorer right-click menu.".into(),
+                    );
+                }
+                rc_modified = true;
+            }
+        }
+
+        // 6c. Registry HomePath — ALWAYS written LAST and verified on readback.
+        if let Err(e) = config::try_set_canonical_home(&home) {
+            rollback_hooks(task_modified, rc_modified, true);
+            fs_rb.rollback();
+            return Err(e);
+        }
+    }
+
+    // All steps succeeded — commit filesystem changes (remove temp exe backup).
+    fs_rb.commit();
+
+    if allow_hooks {
+        #[cfg(test)]
+        if config::has_test_home_override() {
+            config::set_test_home_override(Some(home.clone()));
+        } else {
+            config::set_home_override(Some(home.clone()));
+        }
+        #[cfg(not(test))]
         config::set_home_override(Some(home.clone()));
     } else {
         #[cfg(test)]
@@ -2233,31 +2933,14 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
         config::set_home_override(Some(home.clone()));
     }
 
-    let cfg = config::load_config();
-    let existing_folders = cfg.junctions.len();
-
-    let schedule_registered = if opts.register_schedule && allow_hooks {
-        sync::register_sync_task(cfg.sync_interval_minutes)
-    } else {
-        false
-    };
-
-    let right_click_enabled = if opts.enable_right_click && allow_hooks {
-        let target_exe = if dest_exe.exists() {
-            Some(dest_exe.as_path())
-        } else {
-            None
-        };
-        set_rightclick_enabled(true, target_exe)
-    } else {
-        false
-    };
-
     Ok(InitResult {
         home: home.to_string_lossy().to_string(),
         exe_path: dest_exe.to_string_lossy().to_string(),
         reconnected,
+        switched_from,
         existing_folders,
+        list_unreadable,
+        exe_updated,
         schedule_registered,
         right_click_enabled,
     })
@@ -2538,7 +3221,7 @@ mod tests {
     #[test]
     fn test_init_home_creates_and_reconnects_without_touching_os() {
         let th = TempHome::new("init_home");
-        let cloud_root = th.sources.join("OneDrive");
+        let cloud_root = th.sources.join("CloudDrive");
         std::fs::create_dir_all(&cloud_root).unwrap();
 
         let opts = InitOptions {
@@ -2553,7 +3236,8 @@ mod tests {
         // First init creates cloud_root\LRGEX-Restore
         let r1 = init_home(&cloud_root, &opts).expect("first init");
         assert!(!r1.reconnected);
-        assert_eq!(r1.existing_folders, 0);
+        assert_eq!(r1.existing_folders, Some(0));
+        assert!(!r1.list_unreadable);
         let expected_home = cloud_root.join("LRGEX-Restore");
         assert!(expected_home.join(".lrgex").join("home").exists());
         assert!(expected_home.join(".lrgex").join("junction-config.json").exists());
@@ -2565,7 +3249,8 @@ mod tests {
 
         let r2 = init_home(&cloud_root, &opts).expect("reconnect init");
         assert!(r2.reconnected);
-        assert_eq!(r2.existing_folders, 1);
+        assert_eq!(r2.existing_folders, Some(1));
+        assert!(!r2.list_unreadable);
     }
 
     #[test]
@@ -3004,51 +3689,6 @@ mod tests {
             b"existing-new-key-backup",
             "migration must NEVER overwrite an existing new-key backup"
         );
-    }
-
-    #[test]
-    fn test_cleanup_stray_lrgex_protects_case_variants_and_real_homes() {
-        let th = TempHome::new("stray_cleanup");
-
-        // 1. Different letter case of the SAME target .lrgex must NEVER be deleted.
-        let same_home = th.sources.join("MyCloudHome").join(".lrgex");
-        std::fs::create_dir_all(&same_home).unwrap();
-        std::fs::write(same_home.join("sync.log"), "keep").unwrap();
-        let lower_variant = PathBuf::from(same_home.to_string_lossy().to_lowercase());
-        let upper_variant = PathBuf::from(same_home.to_string_lossy().to_uppercase());
-        assert!(
-            !cleanup_stray_lrgex(&lower_variant, &upper_variant),
-            "case-variant of target home must never be deleted"
-        );
-        assert!(same_home.join("sync.log").exists());
-
-        // 2. Running from an EXISTING real home (has `home` marker) targeting another dir must NOT delete it.
-        let other_target = th.sources.join("NewHome").join(".lrgex");
-        let real_home_marker = th.sources.join("ExistingHomeA").join(".lrgex");
-        std::fs::create_dir_all(&real_home_marker).unwrap();
-        std::fs::write(real_home_marker.join("home"), "LRGEX Restore Home").unwrap();
-        assert!(
-            !cleanup_stray_lrgex(&real_home_marker, &other_target),
-            "existing home with `home` marker must never be deleted"
-        );
-        assert!(real_home_marker.join("home").exists());
-
-        // 3. Running from an existing home with `junction-config.json` (even without `home` marker) must NOT delete it.
-        let real_home_cfg = th.sources.join("ExistingHomeB").join(".lrgex");
-        std::fs::create_dir_all(&real_home_cfg).unwrap();
-        std::fs::write(real_home_cfg.join("junction-config.json"), "{}").unwrap();
-        assert!(
-            !cleanup_stray_lrgex(&real_home_cfg, &other_target),
-            "existing home with junction-config.json must never be deleted"
-        );
-        assert!(real_home_cfg.join("junction-config.json").exists());
-
-        // 4. Genuine stray .lrgex (no home marker, no junction-config.json, different dir) IS cleaned up.
-        let stray = th.sources.join("DesktopStray").join(".lrgex");
-        std::fs::create_dir_all(&stray).unwrap();
-        std::fs::write(stray.join("sync.log"), "stray").unwrap();
-        assert!(cleanup_stray_lrgex(&stray, &other_target));
-        assert!(!stray.exists());
     }
 
     #[test]
@@ -5370,5 +6010,110 @@ mod tests {
             "expected unread-list error, got: {}",
             unread_err
         );
+    }
+
+    #[test]
+    fn test_detect_existing_home_marker_bak_backups_and_versions() {
+        let th = TempHome::new("detect_home_all_signals");
+
+        // 1. Only `.lrgex\home` marker
+        let p_marker = th.sources.join("MarkerOnly");
+        let h_marker = p_marker.join("LRGEX-Restore");
+        std::fs::create_dir_all(h_marker.join(".lrgex")).unwrap();
+        std::fs::write(h_marker.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        assert_eq!(detect_existing_home(&p_marker), Some(h_marker.clone()));
+        assert_eq!(detect_existing_home(&h_marker), Some(h_marker));
+
+        // 2. Only `.lrgex\junction-config.json.bak`
+        let p_bak = th.sources.join("BakOnly");
+        let h_bak = p_bak.join("LRGEX-Restore");
+        std::fs::create_dir_all(h_bak.join(".lrgex")).unwrap();
+        std::fs::write(h_bak.join(".lrgex").join("junction-config.json.bak"), "{}").unwrap();
+        assert_eq!(detect_existing_home(&p_bak), Some(h_bak));
+
+        // 3. Only real LRGEX backup archive (`backup/<key>/<key>.tar.zst`)
+        let p_bkp = th.sources.join("BackupOnly");
+        let h_bkp = p_bkp.join("LRGEX-Restore");
+        std::fs::create_dir_all(h_bkp.join("backup").join("Saves_12345678")).unwrap();
+        std::fs::write(
+            h_bkp.join("backup").join("Saves_12345678").join("Saves_12345678.tar.zst"),
+            b"zst",
+        )
+        .unwrap();
+        assert_eq!(detect_existing_home(&p_bkp), Some(h_bkp));
+
+        // 4. Only real LRGEX version snapshot (`_versions/<key>/<YYYYMMDD_HHMMSS>/*.tar.zst`)
+        let p_ver = th.sources.join("VersionsOnly");
+        let h_ver = p_ver.join("LRGEX-Restore");
+        std::fs::create_dir_all(
+            h_ver.join("_versions").join("Saves_12345678").join("20261222_100000"),
+        )
+        .unwrap();
+        std::fs::write(
+            h_ver
+                .join("_versions")
+                .join("Saves_12345678")
+                .join("20261222_100000")
+                .join("snap.tar.zst"),
+            b"zst",
+        )
+        .unwrap();
+        assert_eq!(detect_existing_home(&p_ver), Some(h_ver));
+
+        // 5. Non-LRGEX arbitrary `backup/desktop.ini` must NOT be treated as an existing home
+        let p_fake = th.sources.join("UserOwnBackup");
+        std::fs::create_dir_all(p_fake.join("backup")).unwrap();
+        std::fs::write(p_fake.join("backup").join("desktop.ini"), b"ini").unwrap();
+        assert_eq!(detect_existing_home(&p_fake), None);
+    }
+
+    #[test]
+    fn test_init_home_seam_writes_registry_last_and_rolls_back() {
+        let th = TempHome::new("init_seam_rollback");
+        let seam_file = th.root.join("unit_os_state.json");
+        config::test_os_seam::set_thread_state_path(Some(seam_file.clone()));
+
+        struct SeamGuard;
+        impl Drop for SeamGuard {
+            fn drop(&mut self) {
+                config::test_os_seam::set_thread_state_path(None);
+            }
+        }
+        let _guard = SeamGuard;
+
+        let old_home = th.sources.join("OldHome");
+        std::fs::create_dir_all(old_home.join(".lrgex")).unwrap();
+        std::fs::write(old_home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+
+        let initial = config::test_os_seam::TestOsState {
+            home_path: Some(old_home.to_string_lossy().to_string()),
+            task_registered: true,
+            task_exe: Some(old_home.join("LRGEXRestore.exe").to_string_lossy().to_string()),
+            task_interval: Some(60),
+            right_click_enabled: true,
+            right_click_exe: Some(old_home.join("LRGEXRestore.exe").to_string_lossy().to_string()),
+            fail_registry: true,
+            fail_schedule: false,
+            fail_right_click: false,
+        };
+        config::test_os_seam::save(&initial).unwrap();
+
+        let new_parent = th.sources.join("NewHomeRoot");
+        std::fs::create_dir_all(&new_parent).unwrap();
+
+        let opts = InitOptions {
+            direct: false,
+            detect_existing: true,
+            register_schedule: true,
+            enable_right_click: true,
+            copy_exe: false,
+            write_system_hooks: true,
+        };
+        let err = init_home(&new_parent, &opts).expect_err("registry failure must fail init");
+        assert!(err.contains("HomePath"), "unexpected error: {}", err);
+
+        // Schedule and right-click were rolled back, registry stayed at OldHome, and new subfolder was cleaned up
+        assert_eq!(config::test_os_seam::load().unwrap(), initial);
+        assert!(!new_parent.join("LRGEX-Restore").exists());
     }
 }

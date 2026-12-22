@@ -2037,7 +2037,24 @@ pub fn set_test_task_register_result(val: Option<bool>) {
     TEST_TASK_REGISTER_RESULT.with(|c| c.set(val));
 }
 
-pub fn register_sync_task(interval_minutes: i32) -> bool {
+/// Register the scheduled task pointing at `<home>\LRGEXRestore.exe`,
+/// verifying afterwards that the task really exists.
+pub fn register_sync_task_for_home(home: &Path, interval_minutes: i32) -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(mut st) = config::test_os_seam::load() {
+        if st.fail_schedule {
+            // Simulate a half-finished task update so tests prove the failed step itself is undone.
+            st.task_registered = true;
+            st.task_exe = Some(home.join("LRGEXRestore.exe").to_string_lossy().to_string());
+            st.task_interval = None;
+            let _ = config::test_os_seam::save(&st);
+            return false;
+        }
+        st.task_registered = true;
+        st.task_exe = Some(home.join("LRGEXRestore.exe").to_string_lossy().to_string());
+        st.task_interval = Some(interval_minutes);
+        return config::test_os_seam::save(&st).is_ok() && crate::health::task_exists();
+    }
     #[cfg(test)]
     {
         if let Some(res) = TEST_TASK_REGISTER_RESULT.with(|c| c.get()) {
@@ -2058,10 +2075,6 @@ pub fn register_sync_task(interval_minutes: i32) -> bool {
             );
         }
     }
-    let home = match config::canonical_home() {
-        Some(h) => h,
-        None => return false,
-    };
     let exe = home.join("LRGEXRestore.exe");
     let exe_str = exe.to_string_lossy();
 
@@ -2144,7 +2157,59 @@ pub fn register_sync_task(interval_minutes: i32) -> bool {
         Err(_) => false,
     };
     let _ = std::fs::remove_file(&xml_path);
-    result
+    result && crate::health::task_exists()
+}
+
+pub fn register_sync_task(interval_minutes: i32) -> bool {
+    #[cfg(test)]
+    if config::test_os_seam::active_path().is_none() {
+        if let Some(res) = TEST_TASK_REGISTER_RESULT.with(|c| c.get()) {
+            return res;
+        }
+        if config::has_test_home_override() {
+            return true;
+        }
+    }
+    #[cfg(debug_assertions)]
+    if config::test_os_seam::active_path().is_none()
+        && std::env::var_os("LRGEX_RESTORE_HOME").is_some()
+    {
+        return !matches!(
+            std::env::var("LRGEX_TEST_TASK_REGISTER").as_deref(),
+            Ok("fail")
+        );
+    }
+    let home = match config::canonical_home() {
+        Some(h) => h,
+        None => return false,
+    };
+    register_sync_task_for_home(&home, interval_minutes)
+}
+
+/// Remove the scheduled task (used when switching homes with `--no-schedule`
+/// or rolling back a partially completed `init`).
+pub fn unregister_sync_task() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(mut st) = config::test_os_seam::load() {
+        if st.fail_schedule {
+            // Simulate a half-finished removal so tests prove the failed step itself is undone.
+            st.task_interval = None;
+            let _ = config::test_os_seam::save(&st);
+            return false;
+        }
+        st.task_registered = false;
+        st.task_exe = None;
+        st.task_interval = None;
+        return config::test_os_seam::save(&st).is_ok();
+    }
+    match Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", "LRGEX-Restore-Rust", "/F"])
+        .creation_flags(0x08000000u32)
+        .output()
+    {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    }
 }
 // ==================== SAVE-ID MIGRATION ====================
 
