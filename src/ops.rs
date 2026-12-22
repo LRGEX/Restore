@@ -66,16 +66,33 @@ pub struct WaitingFolderInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MissingFolderInfo {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FolderCounts {
+    pub folder_count: usize,
+    pub backed_up_count: usize,
+    pub no_backup_count: usize,
+    pub waiting_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
     pub home: String,
     pub initialized: bool,
     pub health_status: String,
     pub health_label: String,
     pub folder_count: usize,
-    pub protected_count: usize,
+    pub backed_up_count: usize,
+    pub no_backup_count: usize,
     pub waiting_count: usize,
     pub overdue_waiting_count: usize,
     pub waiting_folders: Vec<WaitingFolderInfo>,
+    pub missing_source_count: usize,
+    pub missing_source_folders: Vec<MissingFolderInfo>,
     pub task_registered: bool,
     pub right_click_enabled: bool,
     pub sync_interval_minutes: i32,
@@ -86,17 +103,27 @@ pub struct StatusReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ListReport {
+    pub folder_count: usize,
+    pub backed_up_count: usize,
+    pub no_backup_count: usize,
+    pub waiting_count: usize,
+    pub missing_source_count: usize,
+    pub folders: Vec<FolderInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct FolderInfo {
     pub name: String,
     pub path: String,
     pub auto_restore: bool,
     pub is_game: bool,
     pub created: String,
-    pub source_exists: bool,
-    pub has_backup: bool,
-    pub backup_size_bytes: u64,
+    pub source_exists: Option<bool>,
+    pub has_backup: Option<bool>,
+    pub backup_size_bytes: Option<u64>,
     pub backup_age_secs: Option<u64>,
-    pub version_count: usize,
+    pub version_count: Option<usize>,
     pub waiting_for_move: bool,
     pub waiting_since: Option<u64>,
     pub waiting_secs: Option<u64>,
@@ -409,37 +436,66 @@ pub fn resolve_folder(cfg: &Config, target: &str) -> Result<usize, ResolveError>
 
 // ==================== STATUS & LIST ====================
 
-pub fn status() -> StatusReport {
+/// Single source of truth for folder status counts shared by both `status` and `list`.
+/// Invariant: `backed_up_count + no_backup_count + waiting_count == folder_count`.
+pub fn summarize_folders(folders: &[FolderInfo]) -> FolderCounts {
+    let folder_count = folders.len();
+    let mut backed_up_count = 0usize;
+    let mut no_backup_count = 0usize;
+    let mut waiting_count = 0usize;
+    for f in folders {
+        if f.waiting_for_move {
+            waiting_count += 1;
+        } else if f.has_backup == Some(true) {
+            backed_up_count += 1;
+        } else {
+            no_backup_count += 1;
+        }
+    }
+    FolderCounts {
+        folder_count,
+        backed_up_count,
+        no_backup_count,
+        waiting_count,
+    }
+}
+
+fn build_status_report(cfg: &Config) -> StatusReport {
     let home_path = config::script_dir();
     let initialized = config::is_home();
-    let cfg = config::load_config();
     let h = health::get_health();
     let task_registered = health::task_exists();
     let right_click_enabled = is_rightclick_enabled();
 
-    let now = config::now_unix_secs();
+    let folders = list_folders_from_cfg(cfg);
+    let counts = summarize_folders(&folders);
+
     let mut waiting_folders = Vec::new();
     let mut overdue_waiting_count = 0usize;
-    for j in &cfg.junctions {
-        if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
-            let since = j.waiting_since.unwrap_or(now);
-            let secs = now.saturating_sub(since);
+    let mut missing_source_folders = Vec::new();
+    for f in &folders {
+        if f.waiting_for_move {
+            let since = f.waiting_since.unwrap_or_else(config::now_unix_secs);
+            let secs = f.waiting_secs.unwrap_or(0);
             let overdue = secs >= health::WAITING_WARN_SECS;
             if overdue {
                 overdue_waiting_count += 1;
             }
             waiting_folders.push(WaitingFolderInfo {
-                name: leaf_name(&j.source_path),
-                path: j.source_path.clone(),
+                name: f.name.clone(),
+                path: f.path.clone(),
                 waiting_since: since,
                 waiting_secs: secs,
                 overdue,
             });
+        } else if f.source_exists == Some(false) {
+            missing_source_folders.push(MissingFolderInfo {
+                name: f.name.clone(),
+                path: f.path.clone(),
+            });
         }
     }
-    let folder_count = cfg.junctions.len();
-    let waiting_count = waiting_folders.len();
-    let protected_count = folder_count.saturating_sub(waiting_count);
+    let missing_source_count = missing_source_folders.len();
 
     let (last_sync, last_ok, last_fail) = std::fs::read_to_string(health::status_path())
         .ok()
@@ -452,11 +508,14 @@ pub fn status() -> StatusReport {
         initialized,
         health_status: h.status,
         health_label: h.label,
-        folder_count,
-        protected_count,
-        waiting_count,
+        folder_count: counts.folder_count,
+        backed_up_count: counts.backed_up_count,
+        no_backup_count: counts.no_backup_count,
+        waiting_count: counts.waiting_count,
         overdue_waiting_count,
         waiting_folders,
+        missing_source_count,
+        missing_source_folders,
         task_registered,
         right_click_enabled,
         sync_interval_minutes: cfg.sync_interval_minutes,
@@ -467,11 +526,17 @@ pub fn status() -> StatusReport {
     }
 }
 
-/// Fast folder list for GUI UI-thread refresh: reads config + caches newly
-/// detected `is_game = true` flags WITHOUT hitting the cloud drive for backup
-/// `stat` or `_versions` `read_dir` calls.
-pub fn list_folders_basic() -> Vec<FolderInfo> {
-    let mut cfg = config::load_config();
+pub fn try_status() -> Result<StatusReport, String> {
+    let cfg = config::try_load_config()?;
+    Ok(build_status_report(&cfg))
+}
+
+pub fn status() -> StatusReport {
+    let cfg = config::load_config();
+    build_status_report(&cfg)
+}
+
+fn list_folders_basic_from_cfg(cfg: &mut Config, persist_is_game: bool) -> Vec<FolderInfo> {
     let mut cfg_changed = false;
 
     let out: Vec<FolderInfo> = cfg
@@ -487,7 +552,7 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
             } else {
                 let detected =
                     gamescan::is_game_path(&j.source_path) || sync::is_game_folder(&j.source_path);
-                if detected {
+                if detected && persist_is_game {
                     j.is_game = true;
                     cfg_changed = true;
                 }
@@ -499,11 +564,11 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
                 auto_restore: j.auto_restore,
                 is_game,
                 created: j.created.clone(),
-                source_exists: false,
-                has_backup: false,
-                backup_size_bytes: 0,
+                source_exists: None,
+                has_backup: None,
+                backup_size_bytes: None,
                 backup_age_secs: None,
-                version_count: 0,
+                version_count: None,
                 waiting_for_move: false,
                 waiting_since: j.waiting_since,
                 waiting_secs: None,
@@ -511,23 +576,32 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
         })
         .collect();
 
-    if cfg_changed {
-        let _ = config::save_config(&cfg);
+    if persist_is_game && cfg_changed {
+        let _ = config::save_config(cfg);
     }
     out
 }
 
-/// List all protected folders with full live metadata (exists, backup size/age,
-/// version count, waiting state). Used by CLI `list` (and any caller needing backup details).
-pub fn list_folders() -> Vec<FolderInfo> {
-    let mut out = list_folders_basic();
-    let cfg = config::load_config();
+/// Fast folder list for GUI UI-thread refresh: reads config + caches newly
+/// detected `is_game = true` flags WITHOUT hitting the cloud drive for backup
+/// `stat` or `_versions` `read_dir` calls.
+pub fn list_folders_basic() -> Vec<FolderInfo> {
+    let mut cfg = config::load_config();
+    list_folders_basic_from_cfg(&mut cfg, true)
+}
+
+fn list_folders_from_cfg(cfg: &Config) -> Vec<FolderInfo> {
+    let mut cfg_clone = cfg.clone();
+    let mut out = list_folders_basic_from_cfg(&mut cfg_clone, false);
     let now = config::now_unix_secs();
     for (idx, f) in out.iter_mut().enumerate() {
         let j_opt = cfg.junctions.get(idx);
         let volume_id = j_opt.and_then(|j| j.volume_id.as_deref());
         let waiting = config::pending_move_for_junction(&f.path, volume_id).is_some();
         if waiting {
+            // Unchecked while waiting (old key / other disk not probed): leave
+            // source_exists, has_backup, backup_size_bytes, backup_age_secs,
+            // and version_count as None (serialized as null in JSON).
             let since = j_opt.and_then(|j| j.waiting_since).or(f.waiting_since).unwrap_or(now);
             f.waiting_for_move = true;
             f.waiting_since = Some(since);
@@ -537,20 +611,51 @@ pub fn list_folders() -> Vec<FolderInfo> {
         f.waiting_for_move = false;
         f.waiting_since = None;
         f.waiting_secs = None;
-        f.source_exists = Path::new(&f.path).exists();
+        f.source_exists = Some(Path::new(&f.path).exists());
         let backup_file = config::backup_file_for(&f.path);
         if let Ok(meta) = std::fs::metadata(&backup_file) {
-            f.has_backup = true;
-            f.backup_size_bytes = meta.len();
+            f.has_backup = Some(true);
+            f.backup_size_bytes = Some(meta.len());
             f.backup_age_secs = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.elapsed().ok())
                 .map(|d| d.as_secs());
+        } else {
+            f.has_backup = Some(false);
+            f.backup_size_bytes = Some(0);
+            f.backup_age_secs = None;
         }
-        f.version_count = count_versions_for_path(&f.path);
+        f.version_count = Some(count_versions_for_path(&f.path));
     }
     out
+}
+
+/// List all folders with full live metadata and shared summary counts.
+/// Strictly read-only (never persists `is_game` back to `junction-config.json`)
+/// and fails with an error if `junction-config.json` exists but is damaged.
+pub fn try_list_report() -> Result<ListReport, String> {
+    let cfg = config::try_load_config()?;
+    let folders = list_folders_from_cfg(&cfg);
+    let counts = summarize_folders(&folders);
+    let missing_source_count = folders
+        .iter()
+        .filter(|f| f.source_exists == Some(false))
+        .count();
+    Ok(ListReport {
+        folder_count: counts.folder_count,
+        backed_up_count: counts.backed_up_count,
+        no_backup_count: counts.no_backup_count,
+        waiting_count: counts.waiting_count,
+        missing_source_count,
+        folders,
+    })
+}
+
+/// List all tracked folders with full live metadata (read-only, never saves `is_game`).
+pub fn list_folders() -> Vec<FolderInfo> {
+    let cfg = config::load_config();
+    list_folders_from_cfg(&cfg)
 }
 
 pub fn health_check() -> HealthCheckReport {
@@ -1402,9 +1507,16 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
 }
 
 pub fn list_versions(target: &str) -> Result<(String, Vec<VersionInfo>), String> {
-    let cfg = config::load_config();
+    let cfg = config::try_load_config()?;
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
-    let source = cfg.junctions[idx].source_path.clone();
+    let j = &cfg.junctions[idx];
+    if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
+        return Err(format!(
+            "Folder '{}' is waiting for a locked backup move — versions cannot be checked now.",
+            leaf_name(&j.source_path)
+        ));
+    }
+    let source = j.source_path.clone();
     let versions = list_versions_for_source(&source);
     Ok((source, versions))
 }
@@ -1458,6 +1570,28 @@ pub fn restore_version(target: &str, version_id: &str) -> Result<String, String>
 }
 
 // ==================== SCAN & REPAIR ====================
+
+pub fn try_scan_games() -> Result<Vec<FoundSaveInfo>, String> {
+    let cfg = config::try_load_config()?;
+    let existing: Vec<String> = cfg
+        .junctions
+        .iter()
+        .map(|j| j.source_path.clone())
+        .collect();
+    Ok(gamescan::find_game_saves(&existing)
+        .into_iter()
+        .map(|f| FoundSaveInfo {
+            name: f
+                .protect
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            protect_path: f.protect.to_string_lossy().to_string(),
+            found_path: f.found.to_string_lossy().to_string(),
+            reason: f.reason,
+        })
+        .collect())
+}
 
 pub fn scan_games() -> Vec<FoundSaveInfo> {
     let existing: Vec<String> = config::load_config()
@@ -1547,6 +1681,17 @@ pub fn read_log(tail_lines: usize) -> Vec<String> {
         }
         Err(_) => vec![],
     }
+}
+
+pub fn try_get_config() -> Result<ConfigView, String> {
+    let cfg = config::try_load_config()?;
+    Ok(ConfigView {
+        sync_interval_minutes: cfg.sync_interval_minutes,
+        max_versions: cfg.max_versions,
+        excluded_names: cfg.excluded_names,
+        folder_count: cfg.junctions.len(),
+        right_click_enabled: is_rightclick_enabled(),
+    })
 }
 
 pub fn get_config() -> ConfigView {
@@ -3267,7 +3412,8 @@ mod tests {
         // ops::status & ops::list_folders expose waiting data from minute 1
         let st_under = status();
         assert_eq!(st_under.folder_count, 2);
-        assert_eq!(st_under.protected_count, 1);
+        assert_eq!(st_under.backed_up_count, 1);
+        assert_eq!(st_under.no_backup_count, 0);
         assert_eq!(st_under.waiting_count, 1);
         assert_eq!(st_under.overdue_waiting_count, 0);
         assert_eq!(st_under.waiting_folders[0].name, "WaitingSaves");
@@ -3276,6 +3422,10 @@ mod tests {
         assert!(w_entry.waiting_for_move);
         assert_eq!(w_entry.waiting_since, Some(t0));
         assert_eq!(w_entry.waiting_secs, Some(23 * 3600));
+        assert_eq!(w_entry.source_exists, None);
+        assert_eq!(w_entry.has_backup, None);
+        assert_eq!(w_entry.backup_size_bytes, None);
+        assert_eq!(w_entry.version_count, None);
 
         // Over 24h (24h): light turns RED and names count + cloud drive lock.
         config::set_test_now_secs(Some(t0 + 24 * 3600));
