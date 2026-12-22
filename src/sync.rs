@@ -1378,14 +1378,14 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    // Never create a new-key backup dir while a 1.7.5 short-path migration is
-    // still blocked (would permanently prevent the old backup from moving).
-    if !config::ensure_short_path_migrated(source) {
+    // Never read from a stale path or create a new-key backup dir while a folder
+    // is waiting for a locked backup move (short-path or drive-letter heal).
+    if let Some(pm) = config::pending_move_for_source(source) {
         crate::synclog::write(&format!(
-            "  [SKIP] {}  -  short-path backup migration blocked (locked), will retry next sync",
-            leaf
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping sync",
+            leaf, pm.old_key, pm.new_key
         ));
-        return (false, "short-path backup migration blocked by lock — will retry next sync".into());
+        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
     }
 
     // Backup paths
@@ -1658,10 +1658,10 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
         let leaf = std::path::Path::new(path).file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if config::has_pending_short_migration(path) {
+        if config::pending_move_for_source(path).is_some() {
             failures.push((
                 path.clone(),
-                "short-path backup migration blocked by lock — retry when unlocked".into(),
+                "backup move is waiting on a file lock — retry when unlocked".into(),
             ));
             continue;
         }
@@ -1728,16 +1728,26 @@ pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
         Some(l) => l,
         None => return (false, "another LRGEX operation is running — try again in a moment".into()),
     };
+    if let Some(pm) = config::pending_move_for_source(source) {
+        let leaf = Path::new(source).file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        crate::synclog::write(&format!(
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping version restore",
+            leaf, pm.old_key, pm.new_key
+        ));
+        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
+    }
     let leaf = Path::new(source).file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    if !config::ensure_short_path_migrated(source) {
+    if let Some(pm) = config::pending_move_for_source(source) {
         crate::synclog::write(&format!(
-            "  [SKIP] {}  -  short-path backup migration blocked (locked), will retry when unlocked",
-            leaf
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping restore",
+            leaf, pm.old_key, pm.new_key
         ));
-        return (false, "short-path backup migration blocked by lock — will retry when unlocked".into());
+        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
     }
 
     // C2: migrate BEFORE resolving keyed paths — a fresh reinstall may run
@@ -1797,6 +1807,16 @@ pub fn restore_snapshot(snapshot_dir: &Path, source: &str) -> (bool, String) {
         Some(l) => l,
         None => return (false, "another LRGEX operation is running — try again in a moment".into()),
     };
+    if let Some(pm) = config::pending_move_for_source(source) {
+        let leaf = Path::new(source).file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        crate::synclog::write(&format!(
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping version restore",
+            leaf, pm.old_key, pm.new_key
+        ));
+        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
+    }
     // Look for .tar.zst file in the snapshot directory
     if let Ok(entries) = std::fs::read_dir(snapshot_dir) {
         for entry in entries.flatten() {

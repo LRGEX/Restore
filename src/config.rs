@@ -233,19 +233,22 @@ pub fn save_config(cfg: &Config) -> bool {
     let path = config_path();
     let mut cfg = cfg.clone();
     for j in &mut cfg.junctions {
-        // v1.7: record the volume GUID from the EXPANDED path before contracting.
-        // Only overwrite on SUCCESS — a temporarily-unplugged drive must not
-        // wipe the stored GUID (it's needed exactly when the drive returns
-        // with a different letter).
-        let expanded = crate::pathutil::expand(&j.source_path);
-        if let Some(letter) = drive_letter(&expanded) {
-            if let Some(g) = volume_guid(&letter) {
-                j.volume_id = Some(g);
-            }
-        }
-        if has_pending_short_migration(&j.source_path) {
+        // While a folder is waiting for a locked backup move (short-path or
+        // drive-letter heal), keep BOTH its stored volume_id AND its raw path
+        // untouched so neither GUID nor short path is overwritten before retry.
+        if pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
             j.source_path = crate::pathutil::contract_raw(&j.source_path);
         } else {
+            // v1.7: record the volume GUID from the EXPANDED path before contracting.
+            // Only overwrite on SUCCESS — a temporarily-unplugged drive must not
+            // wipe the stored GUID (it's needed exactly when the drive returns
+            // with a different letter).
+            let expanded = crate::pathutil::expand(&j.source_path);
+            if let Some(letter) = drive_letter(&expanded) {
+                if let Some(g) = volume_guid(&letter) {
+                    j.volume_id = Some(g);
+                }
+            }
             j.source_path = crate::pathutil::contract(&j.source_path);
         }
     }
@@ -376,12 +379,10 @@ fn load_config_from(path: &Path) -> Config {
         for (i, j) in contracted.junctions.iter_mut().enumerate() {
             if let Some(ref raw_short) = deferred_short_raw[i] {
                 j.source_path = raw_short.clone();
+            } else if pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
+                j.source_path = crate::pathutil::contract_raw(&j.source_path);
             } else {
-                if has_pending_short_migration(&j.source_path) {
-            j.source_path = crate::pathutil::contract_raw(&j.source_path);
-        } else {
-            j.source_path = crate::pathutil::contract(&j.source_path);
-        }
+                j.source_path = crate::pathutil::contract(&j.source_path);
             }
         }
         if let Ok(new_raw) = serde_json::to_string_pretty(&contracted) {
@@ -531,52 +532,82 @@ pub fn legacy_short_pair_key(raw_path: &str) -> String {
     format!("{}_{}", safe_filename(&leaf), fnv1a_hex(&contracted))
 }
 
-/// True when `source` contains an 8.3 short path whose pre-1.8.0 backup or
-/// `_versions` directory still resides under `legacy_short_pair_key(source)`
-/// and has not yet moved to `pair_key(source)`.
-pub fn has_pending_short_migration(source: &str) -> bool {
-    if !source.contains('~') {
-        return false;
-    }
-    let expanded = crate::pathutil::expand(source);
-    let long = crate::pathutil::expand_short_path(&expanded);
-    if long == expanded {
-        return false;
-    }
-    let old_key = legacy_short_pair_key(&expanded);
-    let new_key = pair_key(&long);
-    if old_key == new_key {
-        return false;
-    }
-    let old_b = script_dir().join("backup").join(&old_key);
-    let new_b = script_dir().join("backup").join(&new_key);
-    let old_v = trash_base().join(&old_key);
-    let new_v = trash_base().join(&new_key);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingMoveKind {
+    ShortPath,
+    DriveHeal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMove {
+    pub kind: PendingMoveKind,
+    pub old_key: String,
+    pub new_key: String,
+    pub new_path: String,
+}
+
+fn has_unmoved_store(old_key: &str, new_key: &str) -> bool {
+    let old_b = script_dir().join("backup").join(old_key);
+    let new_b = script_dir().join("backup").join(new_key);
+    let old_v = trash_base().join(old_key);
+    let new_v = trash_base().join(new_key);
     (old_b.is_dir() && !new_b.exists()) || (old_v.is_dir() && !new_v.exists())
 }
 
-/// If `source` has a pending 1.7.5 short-path migration, retry moving its backup
-/// and `_versions` using the shared `migrate_pair_dir` mechanism.
-/// Returns `true` when safe to operate on `pair_key(source)` (nothing pending or
-/// migration succeeded), or `false` if still blocked (callers must skip without
-/// creating or using the new-key directory).
-pub fn ensure_short_path_migrated(source: &str) -> bool {
-    if !has_pending_short_migration(source) {
-        return true;
-    }
+/// ONE shared check for whether a folder is waiting on a locked backup move
+/// (either a 1.7.5 8.3 short-path move OR a drive-letter heal move).
+/// Pure/read-only (never logs or mutates disk).
+pub fn pending_move_for_junction(source: &str, volume_id: Option<&str>) -> Option<PendingMove> {
     let expanded = crate::pathutil::expand(source);
-    let long = crate::pathutil::expand_short_path(&expanded);
-    let old_key = legacy_short_pair_key(&expanded);
-    let new_key = pair_key(&long);
-    if migrate_pair_dir(&old_key, &new_key) {
-        crate::synclog::write(&format!(
-            "  [MIGRATE-SHORT] {} -> {} (key {} -> {})",
-            expanded, long, old_key, new_key
-        ));
-        true
-    } else {
-        false
+
+    // 1. Short-path move (1.7.5 short path -> expanded long path)
+    if expanded.contains('~') {
+        let long = crate::pathutil::expand_short_path(&expanded);
+        if long != expanded {
+            let old_key = legacy_short_pair_key(&expanded);
+            let new_key = pair_key(&long);
+            if old_key != new_key && has_unmoved_store(&old_key, &new_key) {
+                return Some(PendingMove {
+                    kind: PendingMoveKind::ShortPath,
+                    old_key,
+                    new_key,
+                    new_path: long,
+                });
+            }
+        }
     }
+
+    // 2. Drive-letter heal move (stored GUID moved to another letter, or legacy unique match)
+    if let Some(healed) = heal_drive_letter_inner(&expanded, volume_id, false) {
+        let old_key = pair_key(&expanded);
+        let new_key = pair_key(&healed);
+        if old_key != new_key && has_unmoved_store(&old_key, &new_key) {
+            return Some(PendingMove {
+                kind: PendingMoveKind::DriveHeal,
+                old_key,
+                new_key,
+                new_path: healed,
+            });
+        }
+    }
+
+    None
+}
+
+/// Look up whether `source` is waiting on a locked backup move, consulting the
+/// raw on-disk config (without triggering recursive `load_config()`) for its
+/// stored path and `volume_id`.
+pub fn pending_move_for_source(source: &str) -> Option<PendingMove> {
+    if let Some((cfg, _)) = parse_config_file(&config_path()) {
+        if let Some(j) = cfg
+            .junctions
+            .iter()
+            .find(|j| same_path(&j.source_path, source))
+        {
+            return pending_move_for_junction(&j.source_path, j.volume_id.as_deref());
+        }
+    }
+    pending_move_for_junction(source, None)
 }
 
 /// Collision-proof + reinstall-stable storage key for a junction source path.
@@ -716,11 +747,35 @@ pub fn legacy_raw_folder(source: &str) -> Option<PathBuf> {
     if p.is_dir() { Some(p) } else { None }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_VOLUME_GUIDS: std::cell::RefCell<Option<std::collections::HashMap<String, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only thread-local volume GUID override (zero code in release builds).
+#[cfg(test)]
+pub fn set_test_volume_guids(map: Option<std::collections::HashMap<String, String>>) {
+    TEST_VOLUME_GUIDS.with(|cell| {
+        *cell.borrow_mut() = map;
+    });
+}
+
 /// Stable volume identity of a drive root — the partition's GUID survives
 /// drive-LETTER reshuffles (format C: → E: becomes D:), because the data
 /// partition itself is untouched. Returns "{GUID}" form, or None.
 #[cfg(target_os = "windows")]
 pub fn volume_guid(letter_root: &str) -> Option<String> {
+    #[cfg(test)]
+    {
+        let key = letter_root.trim_end_matches('\\').to_ascii_uppercase();
+        let overridden = TEST_VOLUME_GUIDS.with(|cell| {
+            cell.borrow().as_ref().map(|m| m.get(&key).cloned())
+        });
+        if let Some(val) = overridden {
+            return val;
+        }
+    }
     use windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW;
     use std::os::windows::ffi::OsStrExt;
     let root = format!("{}\\", letter_root.trim_end_matches('\\')); // API needs trailing backslash
@@ -769,6 +824,10 @@ fn find_guid_letter(guid: &str, lookup: impl Fn(&str) -> Option<String>) -> Opti
 ///      scan other drives for the SAME relative path — accept only if exactly one match.
 ///   3. Nothing found → leave untouched, log clearly (GUI Repair tool handles it).
 fn heal_drive_letter(source: &str, stored_guid: Option<&str>) -> Option<String> {
+    heal_drive_letter_inner(source, stored_guid, true)
+}
+
+fn heal_drive_letter_inner(source: &str, stored_guid: Option<&str>, log: bool) -> Option<String> {
     let letter = drive_letter(source)?; // only drive-letter paths
     if source.len() < 4 { return None; } // bare "E:" — nothing relative to keep
     let rel = &source[3..]; // after "X:\"
@@ -786,8 +845,10 @@ fn heal_drive_letter(source: &str, stored_guid: Option<&str>) -> Option<String> 
         if let Some(new_letter) = find_guid_letter(g, volume_guid) {
             return Some(format!("{}\\{}", new_letter, rel));
         }
-        crate::synclog::write(&format!(
-            "  [HEAL-DRIVE-FAIL] volume {} of '{}' not found on any drive", g, source));
+        if log {
+            crate::synclog::write(&format!(
+                "  [HEAL-DRIVE-FAIL] volume {} of '{}' not found on any drive", g, source));
+        }
         return None;
     }
 
@@ -803,11 +864,13 @@ fn heal_drive_letter(source: &str, stored_guid: Option<&str>) -> Option<String> 
         }
     }
     if hits.len() == 1 {
-        crate::synclog::write(&format!(
-            "  [HEAL-DRIVE-LEGACY] unique relative-path match: {} → {}", source, hits[0]));
+        if log {
+            crate::synclog::write(&format!(
+                "  [HEAL-DRIVE-LEGACY] unique relative-path match: {} → {}", source, hits[0]));
+        }
         return Some(hits[0].clone());
     }
-    if hits.len() > 1 {
+    if hits.len() > 1 && log {
         crate::synclog::write(&format!(
             "  [HEAL-DRIVE-FAIL] '{}' ambiguous — matches multiple drives; use Repair Paths", source));
     }
