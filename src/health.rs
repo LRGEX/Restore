@@ -96,9 +96,17 @@ fn friendly_time(ts: &str) -> String {
     ts.to_string()
 }
 
+/// After this many seconds of waiting on a locked backup move, the health light
+/// turns RED so the user knows those folders are not being backed up.
+pub const WAITING_WARN_SECS: u64 = 24 * 3600;
+
 pub fn get_health() -> HealthResult {
+    evaluate_health(task_exists(), task_running())
+}
+
+pub(crate) fn evaluate_health(task_registered: bool, task_is_running: bool) -> HealthResult {
     // 1. Task not registered = RED (sync will not run automatically)
-    if !task_exists() {
+    if !task_registered {
         return HealthResult {
             status: "RED".into(),
             label: "Protection off • will resume on next launch".into(),
@@ -107,7 +115,7 @@ pub fn get_health() -> HealthResult {
     }
 
     // 2. Task running right now = AMBER
-    if task_running() {
+    if task_is_running {
         return HealthResult {
             status: "AMBER".into(),
             label: "Protecting your folders…".into(),
@@ -115,8 +123,11 @@ pub fn get_health() -> HealthResult {
         };
     }
 
+    let cfg = crate::config::load_config();
+    let total = cfg.junctions.len();
+
     // 2.5. No folders added yet = truthful ready state (never fake "preparing first backup")
-    if crate::config::load_config().junctions.is_empty() {
+    if total == 0 {
         return HealthResult {
             status: "GREEN".into(),
             label: "Ready — add a folder to start backing up".into(),
@@ -124,37 +135,104 @@ pub fn get_health() -> HealthResult {
         };
     }
 
-    // 3. Read last sync status
-    match std::fs::read_to_string(status_path()) {
-        Ok(data) => {
-            if let Ok(s) = serde_json::from_str::<SyncStatus>(&data) {
-                if s.fail > 0 {
-                    return HealthResult {
-                        status: "RED".into(),
-                        label: format!("⚠ Needs attention • {} {} failed", s.fail, if s.fail == 1 { "folder" } else { "folders" }).into(),
-                        reason: String::new(),
-                    };
-                }
-                if s.restored > 0 {
-                    return HealthResult {
-                        status: "GREEN".into(),
-                        label: format!("✔ Restored {} {} • auto-restored: {}", s.restored, if s.restored == 1 { "folder" } else { "folders" }, s.restored_names).into(),
-                        reason: String::new(),
-                    };
-                }
-                // BUG-A fix: "N folders protected" must count the CONFIG's
-                // junctions (live truth), never the last sync's per-pair result —
-                // manual operations wrote ok=1 and lied "1 folder protected"
-                // until the next full cycle.
-                let count = crate::config::load_config().junctions.len().max(s.ok as usize);
-                return HealthResult {
-                    status: "GREEN".into(),
-                    label: format!("✔ {} {} protected • {}", count, if count == 1 { "folder" } else { "folders" }, friendly_time(&s.last_sync)).into(),
-                    reason: String::new(),
-                };
+    // Count folders currently waiting on a locked backup move using the ONE shared check.
+    let now = crate::config::now_unix_secs();
+    let mut waiting_count = 0usize;
+    let mut overdue_count = 0usize;
+    for j in &cfg.junctions {
+        if crate::config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
+            waiting_count += 1;
+            let elapsed = j.waiting_since.map(|ts| now.saturating_sub(ts)).unwrap_or(0);
+            if elapsed >= WAITING_WARN_SECS {
+                overdue_count += 1;
             }
         }
-        Err(_) => {}
+    }
+    let protected_count = total.saturating_sub(waiting_count);
+
+    // 3. Read last sync status
+    let last_status = std::fs::read_to_string(status_path())
+        .ok()
+        .and_then(|data| serde_json::from_str::<SyncStatus>(&data).ok());
+
+    let fail_count = last_status.as_ref().map(|s| s.fail).unwrap_or(0);
+
+    // 3a. Any folder waiting >= 24h OR a real failed sync = RED (never hidden by good syncs on other folders)
+    if fail_count > 0 && overdue_count > 0 {
+        return HealthResult {
+            status: "RED".into(),
+            label: format!(
+                "⚠ Needs attention • {} {} failed, {} not backed up — cloud drive is locking the backup",
+                fail_count,
+                if fail_count == 1 { "folder" } else { "folders" },
+                overdue_count,
+            ),
+            reason: String::new(),
+        };
+    }
+    if overdue_count > 0 {
+        return HealthResult {
+            status: "RED".into(),
+            label: format!(
+                "⚠ Needs attention • {} {} not backed up — cloud drive is locking the backup",
+                overdue_count,
+                if overdue_count == 1 { "folder" } else { "folders" },
+            ),
+            reason: String::new(),
+        };
+    }
+    if fail_count > 0 {
+        return HealthResult {
+            status: "RED".into(),
+            label: format!(
+                "⚠ Needs attention • {} {} failed",
+                fail_count,
+                if fail_count == 1 { "folder" } else { "folders" }
+            ),
+            reason: String::new(),
+        };
+    }
+
+    // 3b. Every folder is waiting (< 24h): never say folders are protected, keep non-alarming AMBER.
+    if waiting_count > 0 && protected_count == 0 {
+        return HealthResult {
+            status: "AMBER".into(),
+            label: "Waiting — cloud drive is locking the backup".into(),
+            reason: String::new(),
+        };
+    }
+
+    if let Some(s) = last_status {
+        if s.restored > 0 {
+            return HealthResult {
+                status: "GREEN".into(),
+                label: format!(
+                    "✔ Restored {} {} • auto-restored: {}",
+                    s.restored,
+                    if s.restored == 1 { "folder" } else { "folders" },
+                    s.restored_names
+                ),
+                reason: String::new(),
+            };
+        }
+        // BUG-A fix: "N folders protected" counts live protected junctions,
+        // NEVER counting folders waiting on a locked backup move.
+        // When nothing is waiting, preserve exact 1.7.5 count formula.
+        let count = if waiting_count > 0 {
+            protected_count
+        } else {
+            total.max(s.ok as usize)
+        };
+        return HealthResult {
+            status: "GREEN".into(),
+            label: format!(
+                "✔ {} {} protected • {}",
+                count,
+                if count == 1 { "folder" } else { "folders" },
+                friendly_time(&s.last_sync)
+            ),
+            reason: String::new(),
+        };
     }
 
     // 4. Task registered but hasn't run yet = AMBER (not green!)

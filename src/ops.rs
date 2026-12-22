@@ -57,12 +57,25 @@ impl fmt::Display for ResolveError {
 // ==================== TYPED REPORTS (Serialize for --json) ====================
 
 #[derive(Debug, Clone, Serialize)]
+pub struct WaitingFolderInfo {
+    pub name: String,
+    pub path: String,
+    pub waiting_since: u64,
+    pub waiting_secs: u64,
+    pub overdue: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusReport {
     pub home: String,
     pub initialized: bool,
     pub health_status: String,
     pub health_label: String,
     pub folder_count: usize,
+    pub protected_count: usize,
+    pub waiting_count: usize,
+    pub overdue_waiting_count: usize,
+    pub waiting_folders: Vec<WaitingFolderInfo>,
     pub task_registered: bool,
     pub right_click_enabled: bool,
     pub sync_interval_minutes: i32,
@@ -84,6 +97,9 @@ pub struct FolderInfo {
     pub backup_size_bytes: u64,
     pub backup_age_secs: Option<u64>,
     pub version_count: usize,
+    pub waiting_for_move: bool,
+    pub waiting_since: Option<u64>,
+    pub waiting_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,12 +111,16 @@ pub struct HealthCheckItem {
     pub age_hours: Option<u64>,
     pub source_exists: bool,
     pub stale: bool,
+    pub waiting_for_move: bool,
+    pub waiting_hours: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthCheckReport {
     pub total: usize,
     pub backed_up: usize,
+    pub waiting_count: usize,
+    pub overdue_waiting_count: usize,
     pub sync_stale: bool,
     pub items: Vec<HealthCheckItem>,
 }
@@ -397,6 +417,30 @@ pub fn status() -> StatusReport {
     let task_registered = health::task_exists();
     let right_click_enabled = is_rightclick_enabled();
 
+    let now = config::now_unix_secs();
+    let mut waiting_folders = Vec::new();
+    let mut overdue_waiting_count = 0usize;
+    for j in &cfg.junctions {
+        if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
+            let since = j.waiting_since.unwrap_or(now);
+            let secs = now.saturating_sub(since);
+            let overdue = secs >= health::WAITING_WARN_SECS;
+            if overdue {
+                overdue_waiting_count += 1;
+            }
+            waiting_folders.push(WaitingFolderInfo {
+                name: leaf_name(&j.source_path),
+                path: j.source_path.clone(),
+                waiting_since: since,
+                waiting_secs: secs,
+                overdue,
+            });
+        }
+    }
+    let folder_count = cfg.junctions.len();
+    let waiting_count = waiting_folders.len();
+    let protected_count = folder_count.saturating_sub(waiting_count);
+
     let (last_sync, last_ok, last_fail) = std::fs::read_to_string(health::status_path())
         .ok()
         .and_then(|data| serde_json::from_str::<health::SyncStatus>(&data).ok())
@@ -408,7 +452,11 @@ pub fn status() -> StatusReport {
         initialized,
         health_status: h.status,
         health_label: h.label,
-        folder_count: cfg.junctions.len(),
+        folder_count,
+        protected_count,
+        waiting_count,
+        overdue_waiting_count,
+        waiting_folders,
         task_registered,
         right_click_enabled,
         sync_interval_minutes: cfg.sync_interval_minutes,
@@ -420,8 +468,8 @@ pub fn status() -> StatusReport {
 }
 
 /// Fast folder list for GUI UI-thread refresh: reads config + caches newly
-/// detected `is_game = true` flags WITHOUT hitting OneDrive for backup `stat`
-/// or `_versions` `read_dir` calls.
+/// detected `is_game = true` flags WITHOUT hitting the cloud drive for backup
+/// `stat` or `_versions` `read_dir` calls.
 pub fn list_folders_basic() -> Vec<FolderInfo> {
     let mut cfg = config::load_config();
     let mut cfg_changed = false;
@@ -432,6 +480,10 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
         .map(|j| {
             let is_game = if j.is_game {
                 true
+            } else if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
+                .is_some()
+            {
+                gamescan::is_game_path(&j.source_path)
             } else {
                 let detected =
                     gamescan::is_game_path(&j.source_path) || sync::is_game_folder(&j.source_path);
@@ -452,6 +504,9 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
                 backup_size_bytes: 0,
                 backup_age_secs: None,
                 version_count: 0,
+                waiting_for_move: false,
+                waiting_since: j.waiting_since,
+                waiting_secs: None,
             }
         })
         .collect();
@@ -463,10 +518,25 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
 }
 
 /// List all protected folders with full live metadata (exists, backup size/age,
-/// version count). Used by CLI `list` (and any caller needing backup details).
+/// version count, waiting state). Used by CLI `list` (and any caller needing backup details).
 pub fn list_folders() -> Vec<FolderInfo> {
     let mut out = list_folders_basic();
-    for f in &mut out {
+    let cfg = config::load_config();
+    let now = config::now_unix_secs();
+    for (idx, f) in out.iter_mut().enumerate() {
+        let j_opt = cfg.junctions.get(idx);
+        let volume_id = j_opt.and_then(|j| j.volume_id.as_deref());
+        let waiting = config::pending_move_for_junction(&f.path, volume_id).is_some();
+        if waiting {
+            let since = j_opt.and_then(|j| j.waiting_since).or(f.waiting_since).unwrap_or(now);
+            f.waiting_for_move = true;
+            f.waiting_since = Some(since);
+            f.waiting_secs = Some(now.saturating_sub(since));
+            continue;
+        }
+        f.waiting_for_move = false;
+        f.waiting_since = None;
+        f.waiting_secs = None;
         f.source_exists = Path::new(&f.path).exists();
         let backup_file = config::backup_file_for(&f.path);
         if let Ok(meta) = std::fs::metadata(&backup_file) {
@@ -486,6 +556,7 @@ pub fn list_folders() -> Vec<FolderInfo> {
 pub fn health_check() -> HealthCheckReport {
     let cfg = config::load_config();
     let total = cfg.junctions.len();
+    let now = config::now_unix_secs();
     let sync_age_hours: i32 = std::fs::metadata(health::status_path())
         .ok()
         .and_then(|m| m.modified().ok())
@@ -496,8 +567,29 @@ pub fn health_check() -> HealthCheckReport {
 
     let mut items = Vec::with_capacity(total);
     let mut backed_up = 0usize;
+    let mut waiting_count = 0usize;
+    let mut overdue_waiting_count = 0usize;
     for j in &cfg.junctions {
         let name = leaf_name(&j.source_path);
+        if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
+            waiting_count += 1;
+            let secs = j.waiting_since.map(|ts| now.saturating_sub(ts)).unwrap_or(0);
+            if secs >= health::WAITING_WARN_SECS {
+                overdue_waiting_count += 1;
+            }
+            items.push(HealthCheckItem {
+                name,
+                path: j.source_path.clone(),
+                has_backup: false,
+                size_bytes: 0,
+                age_hours: None,
+                source_exists: false,
+                stale: false,
+                waiting_for_move: true,
+                waiting_hours: Some(secs / 3600),
+            });
+            continue;
+        }
         let backup = config::backup_file_for(&j.source_path);
         let source_exists = Path::new(&j.source_path).exists();
         if let Ok(meta) = std::fs::metadata(&backup) {
@@ -515,6 +607,8 @@ pub fn health_check() -> HealthCheckReport {
                 age_hours,
                 source_exists,
                 stale: sync_stale,
+                waiting_for_move: false,
+                waiting_hours: None,
             });
         } else {
             items.push(HealthCheckItem {
@@ -525,6 +619,8 @@ pub fn health_check() -> HealthCheckReport {
                 age_hours: None,
                 source_exists,
                 stale: false,
+                waiting_for_move: false,
+                waiting_hours: None,
             });
         }
     }
@@ -532,6 +628,8 @@ pub fn health_check() -> HealthCheckReport {
     HealthCheckReport {
         total,
         backed_up,
+        waiting_count,
+        overdue_waiting_count,
         sync_stale,
         items,
     }
@@ -578,6 +676,7 @@ pub fn add_folder_config(
         created: synclog::timestamp(),
         is_game,
         volume_id: None,
+        waiting_since: None,
     });
     if !config::save_config(&cfg) {
         return Err(
@@ -688,6 +787,7 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
         created: synclog::timestamp(),
         is_game: false,
         volume_id: None,
+        waiting_since: None,
     });
     if !config::save_config(&cfg) {
         return Err(
@@ -1427,6 +1527,7 @@ pub fn repair_folder_with_timeout(
     synclog::write(&format!("  [REPAIR] {} -> {}", old_path, new_path));
     cfg.junctions[idx].source_path = new_path.clone();
     cfg.junctions[idx].volume_id = None; // save_config will re-populate fresh volume GUID
+    cfg.junctions[idx].waiting_since = None;
     if !config::save_config(&cfg) {
         return Err("Could not save the config — repair NOT saved.".into());
     }
@@ -1755,6 +1856,7 @@ mod tests {
 
     impl Drop for TempHome {
         fn drop(&mut self) {
+            config::set_test_now_secs(None);
             config::set_test_volume_guids(None);
             config::set_test_home_override(None);
             let _ = std::fs::remove_dir_all(&self.root);
@@ -1771,6 +1873,7 @@ mod tests {
                     created: "2026-01-01 12:00:00 PM".into(),
                     is_game: false,
                     volume_id: None,
+                    waiting_since: None,
                 })
                 .collect(),
             ..Config::default()
@@ -3024,5 +3127,391 @@ mod tests {
             "normal reformat on same letter must update VolumeId: {}",
             raw
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_waiting_since_persists_across_restart_save_retry_and_handles_backward_clock() {
+        let th = TempHome::new("waiting_since_persist");
+        let t0: u64 = 1_700_000_000;
+        config::set_test_now_secs(Some(t0));
+
+        let game_dir = th.sources.join("WaitingSinceShortGame").join("Saves");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let long_str = pathutil::expand_short_path(&game_dir.to_string_lossy());
+        let short_str = win32_short_path(&long_str);
+        assert_ne!(short_str.to_lowercase(), long_str.to_lowercase());
+
+        let old_key = config::legacy_short_pair_key(&short_str);
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::write(&old_arch, b"archive-bytes").unwrap();
+
+        let raw_cfg = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": short_str,
+                "AutoRestore": true,
+                "Created": "2026-01-01 12:00:00 PM",
+                "IsGame": false
+            }],
+            "SyncIntervalMinutes": 1440,
+            "ExcludedNames": [],
+            "MaxVersions": 2
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&raw_cfg).unwrap()).unwrap();
+
+        // First failed move records waiting_since = t0 on disk.
+        let lock_handle = std::fs::File::open(&old_arch).unwrap();
+        let cfg1 = config::load_config();
+        assert_eq!(cfg1.junctions[0].waiting_since, Some(t0));
+
+        // 1 hour later: simulated restart (load_config), settings save, and sync must NOT reset t0.
+        config::set_test_now_secs(Some(t0 + 3600));
+        let cfg2 = config::load_config();
+        assert_eq!(cfg2.junctions[0].waiting_since, Some(t0));
+        assert_eq!(set_max_versions(6).unwrap(), 6);
+        let _ = sync_all(true);
+        let cfg3 = config::load_config();
+        assert_eq!(cfg3.junctions[0].waiting_since, Some(t0), "waiting_since must not reset");
+
+        // Clock goes backwards far below t0 -> must clamp to the new `now` so 24h warning isn't hidden forever.
+        let t_back = t0 - 500_000;
+        config::set_test_now_secs(Some(t_back));
+        let cfg_back = config::load_config();
+        assert_eq!(cfg_back.junctions[0].waiting_since, Some(t_back));
+
+        // 24h after t_back -> warning fires RED cleanly.
+        config::set_test_now_secs(Some(t_back + health::WAITING_WARN_SECS));
+        let h = health::evaluate_health(true, false);
+        assert_eq!(h.status, "RED");
+        assert!(h.label.contains("cloud drive is locking the backup"), "label: {}", h.label);
+
+        drop(lock_handle);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_waiting_health_under_and_over_24h_and_other_good_syncs_stay_red() {
+        let th = TempHome::new("waiting_24h_health");
+        let t0: u64 = 1_700_000_000;
+        config::set_test_now_secs(Some(t0));
+
+        let good_dir = th.sources.join("GoodProtectedFolder");
+        let extra_dir = th.sources.join("BrowseAddedFolder");
+        let findgame_dir = th.sources.join("FoundGameFolder");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::create_dir_all(&findgame_dir).unwrap();
+        std::fs::write(good_dir.join("ok.dat"), b"good").unwrap();
+        std::fs::write(extra_dir.join("extra.dat"), b"extra").unwrap();
+        std::fs::write(findgame_dir.join("slot.sav"), b"game").unwrap();
+
+        let good_path = pathutil::expand_short_path(&good_dir.to_string_lossy());
+        let old_letter = good_path[..2].to_ascii_uppercase();
+        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+
+        // Normal drive has its own GUID; waiting folder's old letter has another disk's GUID,
+        // while its original disk moved to `new_letter`.
+        let mut guids = std::collections::HashMap::new();
+        guids.insert(old_letter.clone(), "{CURRENT-MAIN-DISK}".to_string());
+        guids.insert(new_letter.to_string(), "{MOVED-DISK-GUID}".to_string());
+        config::set_test_volume_guids(Some(guids));
+
+        let waiting_old = format!("{}\\LRGEX-Wait24h\\WaitingSaves", old_letter);
+        let old_key = config::pair_key(&waiting_old);
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::write(&old_arch, b"waiting-archive").unwrap();
+
+        let seeded = serde_json::json!({
+            "Junctions": [
+                {
+                    "SourcePath": good_path,
+                    "AutoRestore": true,
+                    "Created": "test",
+                    "IsGame": false,
+                    "VolumeId": "{CURRENT-MAIN-DISK}"
+                },
+                {
+                    "SourcePath": waiting_old,
+                    "AutoRestore": true,
+                    "Created": "test",
+                    "IsGame": false,
+                    "VolumeId": "{MOVED-DISK-GUID}"
+                }
+            ],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+
+        // Lock waiting backup, seed a normal sync status (even ok=2!) so we prove waiting is never counted.
+        let lock_handle = std::fs::File::open(&old_arch).unwrap();
+        let _ = config::load_config();
+        let _ = sync_one(&good_path, true).expect("sync good folder");
+        health::write_status(2, 0, 0, &[]);
+
+        // Under 24h (23h): light stays GREEN, protected count is 1 (never 2!).
+        config::set_test_now_secs(Some(t0 + 23 * 3600));
+        let h_under = health::evaluate_health(true, false);
+        assert_eq!(h_under.status, "GREEN");
+        assert!(
+            h_under.label.contains("1 folder protected"),
+            "waiting folder must never be counted as protected: {}",
+            h_under.label
+        );
+        // ops::status & ops::list_folders expose waiting data from minute 1
+        let st_under = status();
+        assert_eq!(st_under.folder_count, 2);
+        assert_eq!(st_under.protected_count, 1);
+        assert_eq!(st_under.waiting_count, 1);
+        assert_eq!(st_under.overdue_waiting_count, 0);
+        assert_eq!(st_under.waiting_folders[0].name, "WaitingSaves");
+        let listed = list_folders();
+        let w_entry = listed.iter().find(|f| f.name == "WaitingSaves").unwrap();
+        assert!(w_entry.waiting_for_move);
+        assert_eq!(w_entry.waiting_since, Some(t0));
+        assert_eq!(w_entry.waiting_secs, Some(23 * 3600));
+
+        // Over 24h (24h): light turns RED and names count + cloud drive lock.
+        config::set_test_now_secs(Some(t0 + 24 * 3600));
+        let h_over = health::evaluate_health(true, false);
+        assert_eq!(h_over.status, "RED");
+        assert!(
+            h_over.label.contains("1 folder not backed up") && h_over.label.contains("cloud drive is locking the backup"),
+            "unexpected 24h label: {}",
+            h_over.label
+        );
+
+        // Backup Health Check names the waiting folder and excludes it from backed_up count.
+        let hc = health_check();
+        assert_eq!(hc.total, 2);
+        assert_eq!(hc.backed_up, 1);
+        assert_eq!(hc.waiting_count, 1);
+        assert_eq!(hc.overdue_waiting_count, 1);
+        let hc_wait = hc.items.iter().find(|i| i.name == "WaitingSaves").unwrap();
+        assert!(hc_wait.waiting_for_move);
+        assert_eq!(hc_wait.waiting_hours, Some(24));
+
+        // Good sync of another folder, Backup Folder, Browse add, and Find Games MUST NOT turn it GREEN!
+        let _ = sync_all(true);
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        let _ = sync_one(&good_path, true).unwrap();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        let _ = add_folder(&extra_dir.to_string_lossy(), true, false, true).unwrap();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        let fg = add_folder_config(&findgame_dir.to_string_lossy(), true, true).unwrap();
+        let _ = sync_one_pair(&fg.path, true, false).unwrap();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+
+        // Real failed sync + overdue waiting both stay RED and report both.
+        health::write_status(1, 1, 0, &[]);
+        let h_both = health::evaluate_health(true, false);
+        assert_eq!(h_both.status, "RED");
+        assert!(h_both.label.contains("1 folder failed"));
+        assert!(h_both.label.contains("1 not backed up"));
+
+        drop(lock_handle);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_all_folders_waiting_never_claims_protected_and_clears_on_unlock_remove_repair() {
+        let th = TempHome::new("all_waiting_and_clear");
+        let t0: u64 = 1_700_100_000;
+        config::set_test_now_secs(Some(t0));
+
+        let base_dir = th.sources.join("BaseDriveCheck");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let base_str = pathutil::expand_short_path(&base_dir.to_string_lossy());
+        let old_letter = base_str[..2].to_ascii_uppercase();
+        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+
+        let mut guids = std::collections::HashMap::new();
+        guids.insert(old_letter.clone(), "{OTHER-DISK}".to_string());
+        guids.insert(new_letter.to_string(), "{ORIG-DISK}".to_string());
+        config::set_test_volume_guids(Some(guids));
+
+        let wait_a = format!("{}\\LRGEX-AllWait\\FolderA", old_letter);
+        let wait_b = format!("{}\\LRGEX-AllWait\\FolderB", old_letter);
+        let key_a = config::pair_key(&wait_a);
+        let key_b = config::pair_key(&wait_b);
+        let bdir_a = th.home.join("backup").join(&key_a);
+        let bdir_b = th.home.join("backup").join(&key_b);
+        let arch_a = bdir_a.join(format!("{}.tar.zst", key_a));
+        let arch_b = bdir_b.join(format!("{}.tar.zst", key_b));
+        std::fs::create_dir_all(&bdir_a).unwrap();
+        std::fs::create_dir_all(&bdir_b).unwrap();
+        std::fs::write(&arch_a, b"a").unwrap();
+        std::fs::write(&arch_b, b"b").unwrap();
+
+        let seeded = serde_json::json!({
+            "Junctions": [
+                { "SourcePath": wait_a, "AutoRestore": true, "Created": "t", "IsGame": false, "VolumeId": "{ORIG-DISK}" },
+                { "SourcePath": wait_b, "AutoRestore": true, "Created": "t", "IsGame": false, "VolumeId": "{ORIG-DISK}" }
+            ],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+        health::write_status(2, 0, 0, &[]);
+
+        let lock_a = std::fs::File::open(&arch_a).unwrap();
+        let lock_b = std::fs::File::open(&arch_b).unwrap();
+        let _ = config::load_config();
+
+        // All folders waiting (< 24h): never say folders are protected!
+        config::set_test_now_secs(Some(t0 + 600));
+        let h_all_under = health::evaluate_health(true, false);
+        assert_eq!(h_all_under.status, "AMBER");
+        assert!(
+            !h_all_under.label.to_lowercase().contains("protected"),
+            "must never claim folders are protected when all are waiting: {}",
+            h_all_under.label
+        );
+
+        // 1) Clear on UNLOCK: unlock FolderA while FolderB is still locked -> protected count is 1 (never 2!)
+        drop(lock_a);
+        let cfg_partial = config::load_config();
+        assert_eq!(cfg_partial.junctions[0].waiting_since, None);
+        assert_eq!(status().waiting_count, 1);
+        let h_partial = health::evaluate_health(true, false);
+        assert_eq!(h_partial.status, "GREEN");
+        assert!(h_partial.label.contains("1 folder protected"), "got: {}", h_partial.label);
+
+        // 2) Clear on REMOVE: remove FolderB while locked (config-only remove)
+        let _ = remove_folder(&wait_b, false).expect("remove waiting folder");
+        drop(lock_b);
+        assert_eq!(status().waiting_count, 0);
+        let cfg_after_rem = config::load_config();
+        assert_eq!(cfg_after_rem.junctions.len(), 1);
+        assert_eq!(cfg_after_rem.junctions[0].waiting_since, None);
+        assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+
+        // 3) Clear on REPAIR: seed a waiting folder, unlock, repair to new local dir -> waiting_since cleared!
+        let repair_dest = th.sources.join("RepairedDest");
+        std::fs::create_dir_all(&repair_dest).unwrap();
+        let wait_c = format!("{}\\LRGEX-AllWait\\FolderC", old_letter);
+        let key_c = config::pair_key(&wait_c);
+        let bdir_c = th.home.join("backup").join(&key_c);
+        let arch_c = bdir_c.join(format!("{}.tar.zst", key_c));
+        std::fs::create_dir_all(&bdir_c).unwrap();
+        std::fs::write(&arch_c, b"c").unwrap();
+        let seeded_c = serde_json::json!({
+            "Junctions": [
+                { "SourcePath": wait_c, "AutoRestore": true, "Created": "t", "IsGame": false, "VolumeId": "{ORIG-DISK}", "WaitingSince": t0 }
+            ],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded_c).unwrap()).unwrap();
+        // Switch GUID map so FolderC is NOT auto-healed on repair_folder's load_config (simulate missing disk)
+        let mut guids2 = std::collections::HashMap::new();
+        guids2.insert(old_letter.clone(), "{OTHER-DISK}".to_string());
+        config::set_test_volume_guids(Some(guids2));
+        let _ = repair_folder("FolderC", &repair_dest.to_string_lossy()).expect("repair waiting folder");
+        let cfg_repaired = config::load_config();
+        assert_eq!(cfg_repaired.junctions[0].waiting_since, None);
+        assert!(!std::fs::read_to_string(config::config_path()).unwrap().contains("WaitingSince"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_migrate_save_ids_and_run_migration_check_skip_waiting_folder() {
+        let th = TempHome::new("mig_skip_waiting");
+        let wrong_dir = th.sources.join("WrongDiskSaveIdGame");
+        let id_old = wrong_dir.join("11111111").join("savedata");
+        let id_new = wrong_dir.join("22222222");
+        std::fs::create_dir_all(&id_old).unwrap();
+        std::fs::create_dir_all(&id_new).unwrap();
+        std::fs::write(id_old.join("slot.sav"), b"wrong-disk-save").unwrap();
+
+        let wrong_path = pathutil::expand_short_path(&wrong_dir.to_string_lossy());
+        let old_letter = wrong_path[..2].to_ascii_uppercase();
+        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+
+        let mut guids = std::collections::HashMap::new();
+        guids.insert(old_letter, "{WRONG-DISK}".to_string());
+        guids.insert(new_letter.to_string(), "{RIGHT-DISK}".to_string());
+        config::set_test_volume_guids(Some(guids));
+
+        let old_key = config::pair_key(&wrong_path);
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::write(&old_arch, b"archive").unwrap();
+
+        let seeded = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": wrong_path,
+                "AutoRestore": true,
+                "Created": "t",
+                "IsGame": true,
+                "VolumeId": "{RIGHT-DISK}"
+            }],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+
+        let _lock = std::fs::File::open(&old_arch).unwrap();
+        sync::set_migration_pending();
+
+        // Both direct migrate_save_ids and run_migration_check must skip without touching wrong_dir!
+        let m1 = sync::migrate_save_ids(&wrong_dir);
+        let m2 = sync::run_migration_check();
+        assert!(m1.is_empty(), "migrate_save_ids must skip waiting folder: {:?}", m1);
+        assert!(m2.is_empty(), "run_migration_check must skip waiting folder: {:?}", m2);
+        assert!(
+            !id_new.join("savedata").exists(),
+            "save-ID merge must never touch wrong disk while folder is waiting"
+        );
+    }
+
+    #[test]
+    fn test_no_folder_waiting_matches_exact_v175_health_texts() {
+        let th = TempHome::new("v175_health_parity");
+
+        // 0 folders -> exact 1.7.5 ready text
+        let h0 = health::evaluate_health(true, false);
+        assert_eq!(h0.status, "GREEN");
+        assert_eq!(h0.label, "Ready — add a folder to start backing up");
+
+        // Add 2 normal folders
+        let d1 = th.sources.join("NormalA");
+        let d2 = th.sources.join("NormalB");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let _ = add_folder_config(&d1.to_string_lossy(), true, false).unwrap();
+        let _ = add_folder_config(&d2.to_string_lossy(), true, false).unwrap();
+
+        // Before first sync -> exact 1.7.5 AMBER text
+        let h_start = health::evaluate_health(true, false);
+        assert_eq!(h_start.status, "AMBER");
+        assert_eq!(h_start.label, "Starting up — preparing your first backup");
+
+        // Healthy sync -> exact 1.7.5 GREEN text
+        health::write_status(2, 0, 0, &[]);
+        let h_ok = health::evaluate_health(true, false);
+        assert_eq!(h_ok.status, "GREEN");
+        assert!(h_ok.label.starts_with("✔ 2 folders protected • "), "got: {}", h_ok.label);
+
+        // Failed sync -> exact 1.7.5 RED text
+        health::write_status(1, 1, 0, &[]);
+        let h_fail = health::evaluate_health(true, false);
+        assert_eq!(h_fail.status, "RED");
+        assert_eq!(h_fail.label, "⚠ Needs attention • 1 folder failed");
+
+        // Restored -> exact 1.7.5 GREEN text
+        health::write_status(1, 0, 1, &["NormalA".to_string()]);
+        let h_rest = health::evaluate_health(true, false);
+        assert_eq!(h_rest.status, "GREEN");
+        assert_eq!(h_rest.label, "✔ Restored 1 folder • auto-restored: NormalA");
     }
 }
