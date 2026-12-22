@@ -1486,8 +1486,28 @@ pub fn detect_existing_home(picked: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Initialize (or reconnect) a cloud backup home directory.
-/// Single setup codepath shared by both GUI `setup_home()` and CLI `init`.
+/// Remove a stray `.lrgex` directory from the original exe location (e.g.
+/// Desktop/Downloads) ONLY when it is NOT the target home (case-insensitive via
+/// `config::same_path`) and does NOT contain a real home (`home` marker or
+/// `junction-config.json`). Returns `true` if removed.
+pub fn cleanup_stray_lrgex(orig_lrgex: &Path, target_lrgex: &Path) -> bool {
+    if !orig_lrgex.is_dir() {
+        return false;
+    }
+    if config::same_path(
+        &orig_lrgex.to_string_lossy(),
+        &target_lrgex.to_string_lossy(),
+    ) {
+        return false;
+    }
+    if orig_lrgex.join("home").exists() || orig_lrgex.join("junction-config.json").exists() {
+        return false;
+    }
+    std::fs::remove_dir_all(orig_lrgex).is_ok()
+}
+
+/// Initialize (or reconnect) a cloud backup home directory for the CLI.
+/// Note: GUI first-run setup (`gui::setup_home`) remains separate and untouched.
 pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String> {
     let norm_picked = normalize_user_path(&picked.to_string_lossy());
     if norm_picked.as_os_str().is_empty() {
@@ -1547,11 +1567,10 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
     let allow_hooks = opts.write_system_hooks && std::env::var_os("LRGEX_RESTORE_HOME").is_none();
     if allow_hooks {
         config::set_canonical_home(&home);
-        // Clean up any stray .lrgex created in the original exe location (e.g. Desktop/Downloads).
+        // Clean up any stray .lrgex created in the original exe location (e.g. Desktop/Downloads),
+        // never deleting the target home (case-insensitive) or any real home with marker/config.
         let orig_lrgex = config::exe_dir().join(".lrgex");
-        if orig_lrgex != lrgex_dir && orig_lrgex.is_dir() {
-            let _ = std::fs::remove_dir_all(&orig_lrgex);
-        }
+        let _ = cleanup_stray_lrgex(&orig_lrgex, &lrgex_dir);
         config::set_home_override(Some(home.clone()));
     } else {
         #[cfg(test)]
@@ -2140,5 +2159,232 @@ mod tests {
         assert_eq!(cfg.junctions.len(), 1);
         assert!(cfg.junctions[0].auto_restore);
         assert!(!cfg.junctions[0].is_game);
+    }
+
+    #[cfg(windows)]
+    fn win32_short_path(path: &str) -> String {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let wide: Vec<u16> = std::ffi::OsStr::new(path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buf = vec![0u16; 512];
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(len > 0, "GetShortPathNameW failed for {}", path);
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_v175_short_path_backup_migrates_for_restore_and_versions() {
+        let th = TempHome::new("v175_short_mig");
+        let game_dir = th.sources.join("LongGameDirectory175").join("Saves");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let long_str = pathutil::expand_short_path(&game_dir.to_string_lossy());
+        let short_str = win32_short_path(&long_str);
+        assert_ne!(
+            short_str.to_lowercase(),
+            long_str.to_lowercase(),
+            "test requires a volume with 8.3 short names enabled"
+        );
+
+        let old_key = config::legacy_short_pair_key(&short_str);
+        let new_key = config::pair_key(&long_str);
+        assert_ne!(old_key, new_key, "1.7.5 short key and 1.8.0 long key must differ");
+
+        // Build a 1.7.5-style backup archive (latest) and a snapshot version (older) under old_key.
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let old_vdir = th.home.join("_versions").join(&old_key).join("20260101_120000");
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::create_dir_all(&old_vdir).unwrap();
+
+        std::fs::write(game_dir.join("slot.sav"), b"older-175-version").unwrap();
+        let (ok_v, _) = sync::compress_folder(
+            &game_dir,
+            &old_vdir.join(format!("{}.tar.zst", old_key)),
+            &[],
+            None,
+        );
+        assert!(ok_v, "compress snapshot archive");
+
+        std::fs::write(game_dir.join("slot.sav"), b"latest-175-backup").unwrap();
+        let (ok_b, _) = sync::compress_folder(
+            &game_dir,
+            &old_bdir.join(format!("{}.tar.zst", old_key)),
+            &[],
+            None,
+        );
+        assert!(ok_b, "compress latest archive");
+        std::fs::write(old_bdir.join(format!("{}.tar.zst.size", old_key)), "17:1").unwrap();
+
+        // Write a 1.7.5-style junction-config.json storing the raw 8.3 short path.
+        let raw_cfg = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": short_str,
+                "AutoRestore": true,
+                "Created": "2026-01-01 12:00:00 PM",
+                "IsGame": true
+            }],
+            "SyncIntervalMinutes": 1440,
+            "ExcludedNames": [],
+            "MaxVersions": 2
+        });
+        std::fs::write(
+            config::config_path(),
+            serde_json::to_string_pretty(&raw_cfg).unwrap(),
+        )
+        .unwrap();
+
+        // Delete local save file, then restore + list/restore versions using the migrated backup.
+        std::fs::remove_file(game_dir.join("slot.sav")).unwrap();
+
+        let rest = restore(Some(&long_str), false).expect("restore after 1.7.5 short-path migration");
+        assert!(!rest.aborted, "precheck skipped: {:?}", rest.precheck_skipped);
+        assert_eq!(rest.ok_count, 1);
+        assert_eq!(std::fs::read(game_dir.join("slot.sav")).unwrap(), b"latest-175-backup");
+
+        let (_, versions) = list_versions(&long_str).expect("list migrated versions");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].id, "20260101_120000");
+
+        let msg = restore_version(&long_str, "20260101_120000").expect("restore migrated version");
+        assert!(msg.contains("20260101_120000"));
+        assert_eq!(std::fs::read(game_dir.join("slot.sav")).unwrap(), b"older-175-version");
+
+        // Old-key dirs are gone and new-key backup + sidecar + versions are in place.
+        assert!(!old_bdir.exists());
+        assert!(!th.home.join("_versions").join(&old_key).exists());
+        assert!(config::backup_file_for(&long_str).exists());
+        assert!(config::sidecar_for(&long_str).exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_v175_short_path_migration_retries_on_lock_and_never_overwrites_new_key() {
+        let th = TempHome::new("v175_short_lock");
+        let game_dir = th.sources.join("LockedShortGameFolder").join("Saves");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let long_str = pathutil::expand_short_path(&game_dir.to_string_lossy());
+        let short_str = win32_short_path(&long_str);
+        assert_ne!(short_str.to_lowercase(), long_str.to_lowercase());
+
+        let old_key = config::legacy_short_pair_key(&short_str);
+        let new_key = config::pair_key(&long_str);
+        assert_ne!(old_key, new_key);
+
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
+        let old_side = old_bdir.join(format!("{}.tar.zst.size", old_key));
+        let old_vdir = th.home.join("_versions").join(&old_key).join("20260102_090000");
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::create_dir_all(&old_vdir).unwrap();
+        std::fs::write(&old_arch, b"old-archive-bytes").unwrap();
+        std::fs::write(&old_side, b"17:1").unwrap();
+        std::fs::write(old_vdir.join("snap.tar.zst"), b"old-snap").unwrap();
+
+        let write_short_cfg = || {
+            let raw_cfg = serde_json::json!({
+                "Junctions": [{
+                    "SourcePath": short_str,
+                    "AutoRestore": true,
+                    "Created": "2026-01-01 12:00:00 PM",
+                    "IsGame": false
+                }],
+                "SyncIntervalMinutes": 1440,
+                "ExcludedNames": [],
+                "MaxVersions": 2
+            });
+            std::fs::write(
+                config::config_path(),
+                serde_json::to_string_pretty(&raw_cfg).unwrap(),
+            )
+            .unwrap();
+        };
+        write_short_cfg();
+
+        // Hold an open handle inside old_bdir so Windows refuses std::fs::rename (OneDrive lock simulation).
+        let lock_handle = std::fs::File::open(&old_arch).expect("open handle to block dir rename");
+        let _cfg_during_lock = config::load_config();
+        assert!(old_arch.exists(), "failed move must keep old backup intact");
+        assert!(old_side.exists(), "failed move must keep old sidecar intact");
+        assert!(old_vdir.exists(), "failed move must keep old versions intact");
+        let on_disk_raw = std::fs::read_to_string(config::config_path()).unwrap();
+        assert!(
+            on_disk_raw.contains('~'),
+            "config must keep short path on disk when move fails so next load retries: {}",
+            on_disk_raw
+        );
+
+        // Release the lock — next load_config() must retry and succeed.
+        drop(lock_handle);
+        let _cfg_after_unlock = config::load_config();
+        assert!(!old_bdir.exists(), "old backup dir should move after unlock");
+        assert_eq!(
+            std::fs::read(config::backup_file_for(&long_str)).unwrap(),
+            b"old-archive-bytes"
+        );
+        assert_eq!(std::fs::read(config::sidecar_for(&long_str)).unwrap(), b"17:1");
+        assert!(config::trash_path_for(&long_str).join("20260102_090000").exists());
+
+        // Never overwrite an existing new-key backup: recreate old_bdir + short config
+        // while new_key already holds sentinel data, and prove new_key is untouched.
+        std::fs::write(config::backup_file_for(&long_str), b"existing-new-key-backup").unwrap();
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::write(&old_arch, b"stale-old-key-backup").unwrap();
+        write_short_cfg();
+
+        let _ = config::load_config();
+        assert_eq!(
+            std::fs::read(config::backup_file_for(&long_str)).unwrap(),
+            b"existing-new-key-backup",
+            "migration must NEVER overwrite an existing new-key backup"
+        );
+    }
+
+    #[test]
+    fn test_cleanup_stray_lrgex_protects_case_variants_and_real_homes() {
+        let th = TempHome::new("stray_cleanup");
+
+        // 1. Different letter case of the SAME target .lrgex must NEVER be deleted.
+        let same_home = th.sources.join("MyCloudHome").join(".lrgex");
+        std::fs::create_dir_all(&same_home).unwrap();
+        std::fs::write(same_home.join("sync.log"), "keep").unwrap();
+        let lower_variant = PathBuf::from(same_home.to_string_lossy().to_lowercase());
+        let upper_variant = PathBuf::from(same_home.to_string_lossy().to_uppercase());
+        assert!(
+            !cleanup_stray_lrgex(&lower_variant, &upper_variant),
+            "case-variant of target home must never be deleted"
+        );
+        assert!(same_home.join("sync.log").exists());
+
+        // 2. Running from an EXISTING real home (has `home` marker) targeting another dir must NOT delete it.
+        let other_target = th.sources.join("NewHome").join(".lrgex");
+        let real_home_marker = th.sources.join("ExistingHomeA").join(".lrgex");
+        std::fs::create_dir_all(&real_home_marker).unwrap();
+        std::fs::write(real_home_marker.join("home"), "LRGEX Restore Home").unwrap();
+        assert!(
+            !cleanup_stray_lrgex(&real_home_marker, &other_target),
+            "existing home with `home` marker must never be deleted"
+        );
+        assert!(real_home_marker.join("home").exists());
+
+        // 3. Running from an existing home with `junction-config.json` (even without `home` marker) must NOT delete it.
+        let real_home_cfg = th.sources.join("ExistingHomeB").join(".lrgex");
+        std::fs::create_dir_all(&real_home_cfg).unwrap();
+        std::fs::write(real_home_cfg.join("junction-config.json"), "{}").unwrap();
+        assert!(
+            !cleanup_stray_lrgex(&real_home_cfg, &other_target),
+            "existing home with junction-config.json must never be deleted"
+        );
+        assert!(real_home_cfg.join("junction-config.json").exists());
+
+        // 4. Genuine stray .lrgex (no home marker, no junction-config.json, different dir) IS cleaned up.
+        let stray = th.sources.join("DesktopStray").join(".lrgex");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("sync.log"), "stray").unwrap();
+        assert!(cleanup_stray_lrgex(&stray, &other_target));
+        assert!(!stray.exists());
     }
 }

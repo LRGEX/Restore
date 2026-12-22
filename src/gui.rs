@@ -1552,8 +1552,14 @@ pub fn run() {
                         },
                         Err(err) => {
                             failed += 1;
+                            let leaf = ops::leaf_name(p);
+                            let msg = if err.contains("Could not save") {
+                                format!("Could not save config — '{}' NOT added", leaf)
+                            } else {
+                                err
+                            };
                             let _ = w2.upgrade_in_event_loop(move |a| {
-                                a.set_status_text(err.into());
+                                a.set_status_text(msg.into());
                             });
                         }
                     }

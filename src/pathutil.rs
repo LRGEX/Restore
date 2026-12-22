@@ -223,13 +223,10 @@ pub fn expand(path: &str) -> String {
 
 // ==================== CONTRACT (absolute → portable) ====================
 
-/// Contract an absolute path to a portable form using env vars / known folders.
-/// Longest-prefix-first, boundary-aware (\ or end-of-string).
-/// Only contracts paths under the CURRENT user's profile / known folders.
-/// UNC paths, SUBST drives, custom paths → left unchanged.
-pub fn contract(path: &str) -> String {
-    let long_path = expand_short_path(path);
-    let path = long_path.as_str();
+/// Contract an absolute path to a portable form using env vars / known folders,
+/// WITHOUT expanding 8.3 short path segments (exact 1.7.5 behavior; used when
+/// computing legacy 1.7.5 pair keys for short-path backup migration).
+pub fn contract_raw(path: &str) -> String {
     let normalized_path = normalize(path);
 
     // Build list of (token, normalized_actual_path) pairs
@@ -271,6 +268,14 @@ pub fn contract(path: &str) -> String {
 
     // No match — return as-is (UNC, SUBST, custom drive, etc.)
     path.to_string()
+}
+
+/// Contract an absolute path to a portable form using env vars / known folders.
+/// Expands Windows 8.3 short paths first so short paths like `RUNNER~1` or
+/// `PROGRA~2` contract cleanly to their portable tokens.
+pub fn contract(path: &str) -> String {
+    let long_path = expand_short_path(path);
+    contract_raw(&long_path)
 }
 
 
