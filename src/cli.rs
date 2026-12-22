@@ -1,4 +1,4 @@
-//! Command-line frontend for LRGEX Restore (Steps 4 & 5a: read + change commands).
+//! Command-line frontend for LRGEX Restore (Steps 4, 5a, 5b: read, change, restore).
 //!
 //! Pure CLI layer: parses arguments, handles confirmations and live stderr
 //! progress, resolves the home directory without creating files when
@@ -393,6 +393,26 @@ struct JsonConfigFile {
     exit_code: i32,
 }
 
+#[derive(Serialize)]
+struct JsonRestore {
+    aborted: bool,
+    precheck_skipped: Vec<ops::RestoreSkip>,
+    results: Vec<ops::RestorePairResult>,
+    ok_count: usize,
+    skipped_count: usize,
+    fail_count: usize,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonVersionRestore {
+    name: String,
+    path: String,
+    version_id: String,
+    message: String,
+    exit_code: i32,
+}
+
 fn emit_json<T: Serialize>(value: &T) {
     if let Ok(text) = serde_json::to_string_pretty(value) {
         write_stdout(&format!("{}\n", text));
@@ -553,8 +573,47 @@ pub fn run(args: &[String]) -> i32 {
             }
             cmd_list(json, quiet)
         }
-        "versions" => {
+        "restore" => {
+            let mut all = false;
             let mut pos = Vec::new();
+            let mut dd = false;
+            for &t in rest {
+                if !dd && t == "--" {
+                    dd = true;
+                    continue;
+                }
+                if !dd && t == "--all" {
+                    all = true;
+                } else if !dd && t.starts_with('-') {
+                    return emit_error(
+                        &format!(
+                            "Unknown option '{}' for 'restore'. Usage: lr restore <target> | --all [--yes] [--json]",
+                            t
+                        ),
+                        EXIT_USAGE,
+                        json,
+                    );
+                } else {
+                    pos.push(t);
+                }
+            }
+            if (all && !pos.is_empty()) || (!all && pos.len() != 1) {
+                return emit_error(
+                    "Usage: lr restore <target> | --all [--yes] [--json]",
+                    EXIT_USAGE,
+                    json,
+                );
+            }
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_restore(pos.first().copied(), all, yes, json, quiet)
+        }
+        "versions" => {
+            // Note: a customer may have a protected folder literally named `restore`.
+            // - `lr versions restore` (1 arg) or `lr versions -- restore` lists versions of folder `restore`.
+            // - `lr versions restore <target> <id>` (3 args, `restore` before `--`) restores one version.
+            let mut pos: Vec<(&str, bool)> = Vec::new();
             let mut dd = false;
             for &t in rest {
                 if !dd && t == "--" {
@@ -563,20 +622,40 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 if !dd && t.starts_with('-') {
                     return emit_error(
-                        &format!("Unknown option '{}' for 'versions'. Usage: lr versions <target> [--json]", t),
+                        &format!(
+                            "Unknown option '{}' for 'versions'. Usage: lr versions <target> | lr versions restore <target> <id> [--yes] [--json]",
+                            t
+                        ),
                         EXIT_USAGE,
                         json,
                     );
                 }
-                pos.push(t);
+                pos.push((t, dd));
             }
-            if pos.len() != 1 {
-                return emit_error("Usage: lr versions <target> [--json]", EXIT_USAGE, json);
+            if pos.len() == 1 {
+                if let Err(code) = require_home(json) {
+                    return code;
+                }
+                return cmd_versions(pos[0].0, json);
             }
-            if let Err(code) = require_home(json) {
-                return code;
+            if pos.len() >= 2 && pos[0].0 == "restore" && !pos[0].1 {
+                if pos.len() != 3 {
+                    return emit_error(
+                        "Usage: lr versions restore <target> <id> [--yes] [--json]",
+                        EXIT_USAGE,
+                        json,
+                    );
+                }
+                if let Err(code) = require_home(json) {
+                    return code;
+                }
+                return cmd_versions_restore(pos[1].0, pos[2].0, yes, json);
             }
-            cmd_versions(pos[0], json)
+            emit_error(
+                "Usage: lr versions <target> | lr versions restore <target> <id> [--yes] [--json]",
+                EXIT_USAGE,
+                json,
+            )
         }
         "log" => {
             let mut tail: usize = 30;
@@ -1101,9 +1180,14 @@ fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
             summary: "Back up all protected folders, or one folder",
         },
         JsonHelpCommand {
+            name: "restore",
+            usage: "lr restore <target> | --all",
+            summary: "Restore the latest backup for one folder or all folders",
+        },
+        JsonHelpCommand {
             name: "versions",
-            usage: "lr versions <target> [--json]",
-            summary: "List saved snapshot versions for a configured folder",
+            usage: "lr versions <target> | restore <target> <id>",
+            summary: "List saved snapshot versions or restore one version",
         },
         JsonHelpCommand {
             name: "scan",
@@ -1916,6 +2000,194 @@ fn cmd_config_import(file: &str, yes: bool, json: bool) -> i32 {
                 });
             } else {
                 write_stdout(&format!("Imported {} folder(s) from {}.\n", count, file));
+            }
+            EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+/// Ask for confirmation before overwriting one or more non-empty destination
+/// folders during `restore` or `versions restore`. Lists every non-empty folder
+/// with its full path and explains honestly that files not in the backup will be
+/// permanently lost. Exits 2 without touching anything when `--yes` is missing
+/// in `--json` mode or without an interactive terminal.
+fn confirm_restore_overwrite(non_empty: &[String], yes: bool, json: bool) -> Result<(), i32> {
+    if non_empty.is_empty() || yes {
+        return Ok(());
+    }
+    let folder_list = non_empty
+        .iter()
+        .map(|p| format!("  {}", p))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let warning = format!(
+        "Restore replaces the entire folder — any files not in the backup will be permanently lost:\n{}",
+        folder_list
+    );
+    if json || !is_stdin_tty() {
+        return Err(emit_error(
+            &format!("{}\nRe-run with --yes to confirm.", warning),
+            EXIT_USAGE,
+            json,
+        ));
+    }
+    write_stderr_line(&warning);
+    write_stderr_raw("Continue? [y/N]: ");
+    let mut line = String::new();
+    let read_ok = std::io::stdin().lock().read_line(&mut line).is_ok();
+    let ans = line.trim().to_ascii_lowercase();
+    if read_ok && (ans == "y" || ans == "yes") {
+        Ok(())
+    } else {
+        write_stderr_line("Cancelled — nothing changed.");
+        Err(EXIT_ERR)
+    }
+}
+
+fn cmd_restore(target: Option<&str>, all: bool, yes: bool, json: bool, quiet: bool) -> i32 {
+    let targets = match ops::resolve_restore_targets(target, all) {
+        Ok(t) => t,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+
+    let non_empty = ops::non_empty_destinations(&targets);
+    if let Err(code) = confirm_restore_overwrite(&non_empty, yes, json) {
+        return code;
+    }
+
+    let show_progress = !quiet && !json;
+    let is_tty = show_progress && is_stderr_tty();
+    let mut last_progress_len = 0usize;
+    let report = ops::restore_targets_with_progress(&targets, |i, total, leaf| {
+        if show_progress {
+            let line = format!("Restoring {}/{}: {}...", i + 1, total, leaf);
+            if is_tty {
+                let pad = last_progress_len.saturating_sub(line.len());
+                write_stderr_raw(&format!("\r{}{}", line, " ".repeat(pad)));
+                last_progress_len = line.len();
+            } else {
+                write_stderr_line(&line);
+            }
+        }
+    });
+    if is_tty && last_progress_len > 0 {
+        write_stderr_raw(&format!("\r{}\r", " ".repeat(last_progress_len)));
+    }
+
+    let skipped_count = report.precheck_skipped.len();
+    let exit_code = if !report.aborted
+        && skipped_count == 0
+        && report.fail_count == 0
+        && report.ok_count == targets.len()
+    {
+        EXIT_OK
+    } else {
+        EXIT_ERR
+    };
+
+    if json {
+        emit_json(&JsonRestore {
+            aborted: report.aborted,
+            precheck_skipped: report.precheck_skipped,
+            results: report.results,
+            ok_count: report.ok_count,
+            skipped_count,
+            fail_count: report.fail_count,
+            exit_code,
+        });
+        return exit_code;
+    }
+
+    let mut out = String::new();
+    for s in &report.precheck_skipped {
+        out.push_str(&format!(
+            "  [SKIPPED]  {} — {} ({})\n",
+            s.name, s.reason, s.path
+        ));
+    }
+    for r in &report.results {
+        if r.ok {
+            let detail = if r.message.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", r.message)
+            };
+            out.push_str(&format!("  [OK]       {}{} ({})\n", r.name, detail, r.path));
+        } else {
+            let detail = if r.message.is_empty() {
+                "restore failed".to_string()
+            } else {
+                r.message.clone()
+            };
+            out.push_str(&format!(
+                "  [FAILED]   {} — {} ({})\n",
+                r.name, detail, r.path
+            ));
+        }
+    }
+    if report.aborted {
+        out.push_str(&format!(
+            "Restore aborted: {} restored, {} skipped, {} failed.\n",
+            report.ok_count, skipped_count, report.fail_count
+        ));
+    } else {
+        out.push_str(&format!(
+            "Restore finished: {} restored, {} skipped, {} failed.\n",
+            report.ok_count, skipped_count, report.fail_count
+        ));
+    }
+    write_stdout(&out);
+    exit_code
+}
+
+fn cmd_versions_restore(target: &str, version_id: &str, yes: bool, json: bool) -> i32 {
+    // Validate list readability, target resolution, waiting state, and exact version ID
+    // BEFORE asking for overwrite confirmation.
+    let (source, versions) = match ops::list_versions(target) {
+        Ok(v) => v,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+    let name = ops::leaf_name(&source);
+    if versions.is_empty() {
+        return emit_error(
+            &format!("No versions saved for '{}' yet.", name),
+            EXIT_ERR,
+            json,
+        );
+    }
+    let needle = version_id.trim();
+    if !versions.iter().any(|v| v.id == needle) {
+        let available: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
+        return emit_error(
+            &format!(
+                "Version '{}' not found for '{}'. Available: {}",
+                version_id,
+                name,
+                available.join(", ")
+            ),
+            EXIT_ERR,
+            json,
+        );
+    }
+
+    let non_empty = ops::non_empty_destinations(std::slice::from_ref(&source));
+    if let Err(code) = confirm_restore_overwrite(&non_empty, yes, json) {
+        return code;
+    }
+
+    match ops::restore_version(&source, needle) {
+        Ok(message) => {
+            if json {
+                emit_json(&JsonVersionRestore {
+                    name,
+                    path: source,
+                    version_id: needle.to_string(),
+                    message,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                write_stdout(&format!("{} ({})\n", message, source));
             }
             EXIT_OK
         }

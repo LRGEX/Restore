@@ -130,10 +130,11 @@ pub fn acquire_pair_lock(timeout_ms: u32) -> Option<PairLock> {
     use std::os::windows::ffi::OsStrExt;
     let name: Vec<u16> = std::ffi::OsStr::new("LRGEXRestoreSyncLock")
         .encode_wide().chain(std::iter::once(0)).collect();
+    let wait_ms = effective_lock_timeout_ms(timeout_ms);
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if h.is_null() { return None; }
-        let r = WaitForSingleObject(h, timeout_ms);
+        let r = WaitForSingleObject(h, wait_ms);
         if r == WAIT_OBJECT_0 || r == windows_sys::Win32::Foundation::WAIT_ABANDONED_0 {
             // WAIT_ABANDONED: previous holder died (the task's own PT2H kill) —
             // Windows grants US ownership on return. Abandonment cannot corrupt
