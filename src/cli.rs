@@ -287,6 +287,8 @@ struct JsonHelpCommand {
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    good_to_know: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     target_help: Option<&'static str>,
     examples: Vec<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -508,6 +510,7 @@ struct HelpSpec {
     description: &'static str,
     options: &'static [HelpOption],
     warning: Option<&'static str>,
+    good_to_know: Option<&'static str>,
     uses_target: bool,
     examples: &'static [&'static str],
 }
@@ -586,24 +589,25 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         options: &[
             HelpOption {
                 flag: "--direct",
-                description: "Put files in <folder> instead of an LRGEX-Restore subfolder",
+                description: "Put files directly in <folder> (no LRGEX-Restore folder)",
             },
             HelpOption {
                 flag: "--no-schedule",
-                description: "Skip automatic backups (opening the window turns it back on)",
+                description: "Skip automatic backups (opening the window turns it on)",
             },
             HelpOption {
                 flag: "--no-rightclick",
-                description: "Do not add 'Add to LRGEX Restore' to the right-click menu",
+                description: "Do not add 'Add to LRGEX Restore' to right-click menu",
             },
             HelpOption {
                 flag: "--yes, -y",
-                description: "Use defaults for a new folder, or confirm switching folders",
+                description: "Use defaults or confirm switching backup folders",
             },
         ],
         warning: Some(
             "If this PC already uses another backup folder, switching stops updating\nthe old one (your old backups stay there). Without a terminal or with\n--json, pass --yes to skip confirmation prompts.",
         ),
+        good_to_know: None,
         uses_target: false,
         examples: &[
             r#"lr init "D:\CloudDrive""#,
@@ -621,7 +625,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         options: &[
             HelpOption {
                 flag: "--no-sync",
-                description: "Add the folder to the list without backing it up right now",
+                description: "Add the folder to the list without backing it up now",
             },
             HelpOption {
                 flag: "--no-ar",
@@ -629,6 +633,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             },
         ],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &[
             r#"lr add "C:\Games\MyGame\Saves""#,
@@ -644,10 +649,11 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "Back up every protected folder, or only the one you name. By default,\nfolders whose files have not changed since the last backup are skipped.",
         options: &[HelpOption {
             flag: "--force",
-            description: "Back up even if unchanged, or allow an empty folder backup",
+            description: "Back up even if unchanged, or save an empty folder",
         }],
-        warning: Some(
-            "With --force, every run creates a new backup even when nothing changed,\nwhich saves another older version and permanently deletes the oldest\nversions above max-versions. Running --force repeatedly can push out\nyour real older versions. On an empty folder, --force also saves an\nempty backup as the latest one.",
+        warning: None,
+        good_to_know: Some(
+            "Plain 'lr sync' already backs up everything that changed, so --force is\nrarely needed. Your own files on this PC are never touched.\nWith --force, lr also backs up folders where nothing changed. Each\nforced backup takes one of your older version places, so running it many\ntimes in a row can replace older versions with copies of the same files.\nOn an empty folder, --force saves an empty backup, and the backup before\nit stays as an older version.",
         ),
         uses_target: true,
         examples: &["lr sync", r#"lr sync "Saves" --force"#],
@@ -662,7 +668,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         options: &[
             HelpOption {
                 flag: "--add",
-                description: "Show what was found, ask to confirm, then add and back up",
+                description: "Show what was found, ask to confirm, then add & back up",
             },
             HelpOption {
                 flag: "--yes, -y",
@@ -670,6 +676,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             },
         ],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &["lr scan", "lr scan --add --yes"],
     },
@@ -683,7 +690,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         options: &[
             HelpOption {
                 flag: "--delete-backup",
-                description: "Permanently delete this folder's backup and saved versions",
+                description: "Permanently delete this folder's backup & saved versions",
             },
             HelpOption {
                 flag: "--yes, -y",
@@ -693,6 +700,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         warning: Some(
             "With --delete-backup, all backup files and saved versions for this\nfolder are permanently deleted from your backup folder. Passing --yes\nskips the confirmation prompt.",
         ),
+        good_to_know: None,
         uses_target: true,
         examples: &[
             r#"lr remove "Saves""#,
@@ -713,12 +721,13 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             },
             HelpOption {
                 flag: "--yes, -y",
-                description: "Skip the overwrite prompt when a folder already has files",
+                description: "Skip the overwrite prompt when a folder has files",
             },
         ],
         warning: Some(
             "Restoring replaces the entire folder. Any local files not in the\nbackup will be permanently lost. When a folder has files, lr lists its\nfull path and asks first; --yes skips this prompt.",
         ),
+        good_to_know: None,
         uses_target: true,
         examples: &[r#"lr restore "Saves""#, "lr restore --all --yes"],
     },
@@ -727,7 +736,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         group: "Restore",
         short_usage: "versions <target>",
         usage: "lr versions <target> | lr versions restore <target> <id>",
-        summary: "List older saved versions, or restore one",
+        summary: "List older saved versions of a folder",
         description: "List older saved versions kept for a folder (showing each version's ID,\ndate, and size), or restore one older version using its exact ID.\nIf a folder is named 'restore', 'lr versions restore' lists it and\n'lr versions restore restore <id>' restores one version.\nRun 'lr help versions restore' for restore details.",
         options: &[HelpOption {
             flag: "--yes, -y",
@@ -736,6 +745,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         warning: Some(
             "'versions restore' replaces the entire folder. Any local files not in\nthat saved version will be permanently lost. Passing --yes skips the\nconfirmation prompt.",
         ),
+        good_to_know: None,
         uses_target: true,
         examples: &[
             r#"lr versions "Saves""#,
@@ -752,6 +762,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "Update a protected folder's path when you moved it to a new drive or\nlocation on this PC, and move its stored backup to match.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: true,
         examples: &[
             r#"lr repair "Saves" "D:\Games\MyGame\Saves""#,
@@ -764,7 +775,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         short_usage: "config <subcommand>",
         usage: "lr config <show|set|export|import>",
         summary: "View, change, export, or import settings",
-        description: "View or change backup settings, or export and import your folder list.\n\nSubcommands:\n  lr config show                             Show current settings\n  lr config set interval <minutes>           Backup every N min (1-44640)\n  lr config set max-versions <n>             Older versions kept (1+)\n  lr config set exclusions <a,b,c>           Names to skip (\"\" clears)\n  lr config set auto-restore <target> on|off Auto-restore for one folder\n  lr config export <file>                    Save settings and list\n  lr config import <file>                    Replace settings and list\n\nRun 'lr help config <subcommand>' (for example 'lr help config set\ninterval') for details and examples.",
+        description: "View or change backup settings, or export and import your folder list.\nRun 'lr help config <subcommand>' (for example 'lr help config set\ninterval') for full details and examples.",
         options: &[HelpOption {
             flag: "--yes, -y",
             description: "Skip the confirmation prompt when running 'config import'",
@@ -772,6 +783,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         warning: Some(
             "'config import' replaces your current settings and folder list with\nthe imported file (your backup files stay untouched). Passing --yes\nskips the confirmation prompt.\nLowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
         ),
+        good_to_know: None,
         uses_target: true,
         examples: &[
             "lr config show",
@@ -792,6 +804,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "Show overall backup health, your backup folder location, how many\nfolders are backed up, have no backup yet, or are waiting on a cloud\ndrive lock, and the last backup result.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &["lr status", "lr status --json"],
     },
@@ -804,6 +817,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "List every protected folder with its backup status, size, age, number\nof saved versions, auto-restore state, and full path.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &["lr list", "lr list --json"],
     },
@@ -816,9 +830,10 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "Print the most recent lines from sync.log inside your backup folder.\nShows the last 30 lines by default.",
         options: &[HelpOption {
             flag: "--tail N",
-            description: "Show the last N lines (whole number; --tail=N also works)",
+            description: "Show the last N lines (default 30; --tail=N also works)",
         }],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &["lr log", "lr log --tail 100"],
     },
@@ -831,6 +846,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "Show the main help screen or detailed help for any command or\nsubcommand.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &[
             "lr help",
@@ -847,6 +863,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "Print the installed LRGEX Restore version number.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &["lr version", "lr version --json"],
     },
@@ -858,15 +875,16 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Restore",
         short_usage: "versions restore <target> <id>",
         usage: "lr versions restore <target> <id>",
-        summary: "Restore one older saved version of a folder",
+        summary: "Restore one older saved version",
         description: "Restore a specific older saved version of a protected folder using an\nexact version ID shown by 'lr versions <target>'.",
         options: &[HelpOption {
             flag: "--yes, -y",
-            description: "Skip the overwrite prompt when the folder already has files",
+            description: "Skip the overwrite prompt when the folder has files",
         }],
         warning: Some(
             "Restoring an older version replaces the entire folder. Any local files\nnot in that saved version will be permanently lost. Passing --yes skips\nthe confirmation prompt.",
         ),
+        good_to_know: None,
         uses_target: true,
         examples: &[
             r#"lr versions restore "Saves" 20261222_143000"#,
@@ -882,6 +900,7 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         description: "Show your backup schedule interval, max saved versions, excluded names,\nprotected folder count, and right-click menu state.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &["lr config show", "lr config show --json"],
     },
@@ -891,11 +910,12 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         short_usage: "config set <setting> ...",
         usage: "lr config set <interval|max-versions|exclusions|auto-restore> ...",
         summary: "Change a backup setting",
-        description: "Change one setting:\n  interval <minutes>            How often automatic backups run (1-44640)\n  max-versions <n>              Older saved versions to keep (1 or more)\n  exclusions <a,b,c>            Comma-separated names to skip during backup\n  auto-restore <target> on|off  Auto-restore for one folder when missing",
+        description: "Change one setting using one of the subcommands below.",
         options: &[],
         warning: Some(
             "Lowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
         ),
+        good_to_know: None,
         uses_target: true,
         examples: &[
             "lr config set interval 60",
@@ -909,10 +929,11 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Settings",
         short_usage: "config set interval <minutes>",
         usage: "lr config set interval <minutes>",
-        summary: "Set how often automatic backups run",
+        summary: "Auto-backup every N min (1-44640)",
         description: "Set the automatic backup interval in minutes (from 1 to 44640, up to\n31 days) and update the Windows background schedule.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &[
             "lr config set interval 60",
@@ -924,12 +945,13 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Settings",
         short_usage: "config set max-versions <n>",
         usage: "lr config set max-versions <n>",
-        summary: "Set how many older saved versions to keep",
+        summary: "Older versions to keep (1 or more)",
         description: "Set how many older saved versions to keep for each protected folder\n(must be 1 or more; default is 2).",
         options: &[],
         warning: Some(
             "Lowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
         ),
+        good_to_know: None,
         uses_target: false,
         examples: &[
             "lr config set max-versions 5",
@@ -941,10 +963,11 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Settings",
         short_usage: "config set exclusions <a,b,c>",
         usage: "lr config set exclusions <a,b,c>",
-        summary: "Set file or folder names to skip during backup",
+        summary: "Names to skip (\"\" to clear)",
         description: "Set a comma-separated list of file or folder names that should be\nskipped when backing up. Pass \"\" to clear all exclusions.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &[
             r#"lr config set exclusions "cache,temp,logs""#,
@@ -956,10 +979,11 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Settings",
         short_usage: "config set auto-restore <target> on|off",
         usage: "lr config set auto-restore <target> on|off",
-        summary: "Turn auto-restore on or off for one folder",
+        summary: "Auto-restore for one folder",
         description: "Choose whether one protected folder is restored automatically when it\nis missing on this PC (pass 'on' or 'off').",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: true,
         examples: &[
             r#"lr config set auto-restore "Saves" on"#,
@@ -971,10 +995,11 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Settings",
         short_usage: "config export <file>",
         usage: "lr config export <file>",
-        summary: "Save your settings and folder list to a file",
+        summary: "Save settings and folder list",
         description: "Write a copy of your current settings and protected folder list to a\nJSON file so you can back it up or copy it to another PC.",
         options: &[],
         warning: None,
+        good_to_know: None,
         uses_target: false,
         examples: &[
             r#"lr config export "C:\Temp\backup-list.json""#,
@@ -986,15 +1011,16 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Settings",
         short_usage: "config import <file>",
         usage: "lr config import <file>",
-        summary: "Replace settings and folder list from a file",
+        summary: "Replace settings and folder list",
         description: "Load settings and a protected folder list from a saved file. Updates\nthe Windows backup schedule if the interval changed.",
         options: &[HelpOption {
             flag: "--yes, -y",
-            description: "Skip the confirmation prompt before replacing your list",
+            description: "Skip confirmation prompt before replacing your list",
         }],
         warning: Some(
             "Importing replaces your current settings and folder list with the file\ncontents (your backup files stay untouched). Passing --yes skips the\nconfirmation prompt.",
         ),
+        good_to_know: None,
         uses_target: false,
         examples: &[
             r#"lr config import "C:\Temp\backup-list.json""#,
@@ -2140,6 +2166,7 @@ fn spec_to_json(spec: &HelpSpec, include_subs: bool) -> JsonHelpCommand {
             })
             .collect(),
         warning: spec.warning,
+        good_to_know: spec.good_to_know,
         target_help: if spec.uses_target {
             Some(TARGET_HELP)
         } else {
@@ -2147,6 +2174,20 @@ fn spec_to_json(spec: &HelpSpec, include_subs: bool) -> JsonHelpCommand {
         },
         examples: spec.examples.to_vec(),
         subcommands,
+    }
+}
+
+fn push_help_entry_line(out: &mut String, label: &str, summary: &str, col_width: usize) {
+    if label.len() < col_width {
+        out.push_str(&format!("  {:<width$}{}\n", label, summary, width = col_width));
+    } else {
+        out.push_str(&format!("  {}  {}\n", label, summary));
+    }
+}
+
+fn push_help_entry_options(out: &mut String, options: &[HelpOption]) {
+    for opt in options {
+        out.push_str(&format!("    {:<16} {}\n", opt.flag, opt.description));
     }
 }
 
@@ -2163,7 +2204,30 @@ fn render_main_help() -> String {
     for &group in HELP_GROUPS {
         out.push_str(&format!("\n{}:\n", group));
         for spec in HELP_COMMANDS.iter().filter(|s| s.group == group) {
-            out.push_str(&format!("  {:<26} {}\n", spec.short_usage, spec.summary));
+            if spec.name == "config" {
+                // List every concrete config subcommand directly from HELP_SUBCOMMANDS (one source).
+                for sub in HELP_SUBCOMMANDS
+                    .iter()
+                    .filter(|s| s.name.starts_with("config ") && s.name != "config set")
+                {
+                    push_help_entry_line(&mut out, sub.short_usage, sub.summary, 30);
+                    push_help_entry_options(&mut out, sub.options);
+                }
+                continue;
+            }
+            push_help_entry_line(&mut out, spec.short_usage, spec.summary, 30);
+            if spec.name == "versions" {
+                // Show `versions restore` and its options directly under `versions`.
+                for sub in HELP_SUBCOMMANDS
+                    .iter()
+                    .filter(|s| s.name.starts_with("versions "))
+                {
+                    push_help_entry_line(&mut out, sub.short_usage, sub.summary, 30);
+                    push_help_entry_options(&mut out, sub.options);
+                }
+            } else {
+                push_help_entry_options(&mut out, spec.options);
+            }
         }
     }
     out.push_str("\nGeneral options:\n");
@@ -2187,6 +2251,20 @@ fn render_topic_help(spec: &HelpSpec) -> String {
     out.push_str(spec.description);
     out.push('\n');
 
+    // Render subcommands dynamically from HELP_SUBCOMMANDS (single source of truth).
+    if spec.name == "config" || spec.name == "config set" {
+        out.push_str("\nSubcommands:\n");
+        for sub in HELP_SUBCOMMANDS.iter().filter(|s| {
+            if spec.name == "config" {
+                s.name.starts_with("config ") && s.name != "config set"
+            } else {
+                s.name.starts_with("config set ")
+            }
+        }) {
+            push_help_entry_line(&mut out, sub.usage, sub.summary, 35);
+        }
+    }
+
     if !spec.options.is_empty() {
         out.push_str("\nOptions:\n");
         for opt in spec.options {
@@ -2197,6 +2275,13 @@ fn render_topic_help(spec: &HelpSpec) -> String {
     if let Some(warn) = spec.warning {
         out.push_str("\nWarning:\n");
         for line in warn.lines() {
+            out.push_str(&format!("  {}\n", line));
+        }
+    }
+
+    if let Some(note) = spec.good_to_know {
+        out.push_str("\nGood to know:\n");
+        for line in note.lines() {
             out.push_str(&format!("  {}\n", line));
         }
     }
@@ -3635,7 +3720,16 @@ mod tests {
             }
         }
 
-        // 4. Every option the parser accepts is explained in its command's help!
+        // 4. Every command, every concrete subcommand, and every option the parser accepts
+        //    is explained in its command's help AND on the main help page!
+        for sub in HELP_SUBCOMMANDS.iter().filter(|s| s.name != "config set") {
+            assert!(
+                main.contains(sub.short_usage),
+                "subcommand '{}' missing from main help page:\n{}",
+                sub.short_usage,
+                main
+            );
+        }
         let parser_options: &[(&str, &[&str])] = &[
             ("init", &["--direct", "--no-schedule", "--no-rightclick"]),
             ("add", &["--no-sync", "--no-ar"]),
@@ -3660,6 +3754,12 @@ mod tests {
                 assert!(
                     rendered.contains(flag),
                     "parser option '{}' missing from rendered help for '{}'",
+                    flag,
+                    cmd
+                );
+                assert!(
+                    main.contains(flag),
+                    "parser option '{}' for '{}' missing from main help page",
                     flag,
                     cmd
                 );
@@ -3693,8 +3793,8 @@ mod tests {
             );
         }
 
-        // 5b. Data-loss warnings for commands that delete older versions without a confirmation prompt.
-        for cmd in ["sync", "config set max-versions", "config set", "config"] {
+        // 5b. Data-loss warnings for lowering max-versions (no confirmation prompt -> no --yes).
+        for cmd in ["config set max-versions", "config set", "config"] {
             let spec = find_help_spec(cmd).expect("version-pruning command in help table");
             let warn = spec
                 .warning
@@ -3708,13 +3808,6 @@ mod tests {
                 cmd,
                 warn
             );
-            if cmd == "sync" {
-                assert!(
-                    warn_lc.contains("empty"),
-                    "sync warning must mention saving an empty backup on an empty folder:\n{}",
-                    warn
-                );
-            }
             if cmd != "config" {
                 assert!(
                     !rendered.contains("--yes"),
@@ -3723,6 +3816,23 @@ mod tests {
                     rendered
                 );
             }
+        }
+
+        // 5c. Calm "Good to know" note on `lr help sync` (not a scary Warning, no --yes).
+        {
+            let spec = find_help_spec("sync").expect("sync in help table");
+            let note = spec
+                .good_to_know
+                .expect("sync must have a Good to know note");
+            let rendered = render_topic_help(spec);
+            assert!(rendered.contains("Good to know:"));
+            assert!(!rendered.contains("Warning:"), "sync must use Good to know, not Warning");
+            assert!(!rendered.contains("--yes"), "sync must not mention --yes");
+            let note_lc = note.to_ascii_lowercase();
+            assert!(note_lc.contains("rarely needed"));
+            assert!(note_lc.contains("never touched"));
+            assert!(note_lc.contains("older version"));
+            assert!(note_lc.contains("empty"));
         }
 
         // 6. Single-source usage: parser error messages use the exact usage string from the table.
