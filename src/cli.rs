@@ -178,7 +178,6 @@ fn require_confirmation(prompt: &str, action_desc: &str, yes: bool, json: bool) 
 struct ProgressPrinter {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
-    is_tty: bool,
 }
 
 impl ProgressPrinter {
@@ -187,7 +186,6 @@ impl ProgressPrinter {
             return Self {
                 stop: Arc::new(AtomicBool::new(true)),
                 handle: None,
-                is_tty: false,
             };
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -235,7 +233,6 @@ impl ProgressPrinter {
         Self {
             stop,
             handle: Some(handle),
-            is_tty,
         }
     }
 }
@@ -246,7 +243,6 @@ impl Drop for ProgressPrinter {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
-        let _ = self.is_tty;
     }
 }
 
@@ -304,7 +300,7 @@ struct JsonAdd {
     already_tracked: bool,
     auto_restore: bool,
     synced: bool,
-    sync_ok: bool,
+    sync_ok: Option<bool>,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -1465,7 +1461,7 @@ fn cmd_add(raw_path: &str, sync_now: bool, auto_restore: bool, json: bool, quiet
                 already_tracked: true,
                 auto_restore: res.auto_restore,
                 synced: false,
-                sync_ok: true,
+                sync_ok: None,
                 message: res.message,
                 error: None,
                 exit_code: EXIT_OK,
@@ -1484,7 +1480,7 @@ fn cmd_add(raw_path: &str, sync_now: bool, auto_restore: bool, json: bool, quiet
                 already_tracked: false,
                 auto_restore: res.auto_restore,
                 synced: false,
-                sync_ok: true,
+                sync_ok: None,
                 message: res.message,
                 error: None,
                 exit_code: EXIT_OK,
@@ -1506,7 +1502,7 @@ fn cmd_add(raw_path: &str, sync_now: bool, auto_restore: bool, json: bool, quiet
                 already_tracked: false,
                 auto_restore: res.auto_restore,
                 synced: true,
-                sync_ok: true,
+                sync_ok: Some(true),
                 message: res.message,
                 error: None,
                 exit_code: EXIT_OK,
@@ -1527,7 +1523,7 @@ fn cmd_add(raw_path: &str, sync_now: bool, auto_restore: bool, json: bool, quiet
                 already_tracked: false,
                 auto_restore: res.auto_restore,
                 synced: false,
-                sync_ok: false,
+                sync_ok: Some(false),
                 message: res.message,
                 error: Some(err_text),
                 exit_code: EXIT_ERR,
@@ -1540,22 +1536,27 @@ fn cmd_add(raw_path: &str, sync_now: bool, auto_restore: bool, json: bool, quiet
 }
 
 fn cmd_remove(target: &str, delete_backup: bool, yes: bool, json: bool) -> i32 {
-    if delete_backup {
-        // Point 3: unreadable folder list always exits 1 without asking.
-        if let Err(msg) = config::try_load_config() {
-            return emit_error(&msg, EXIT_ERR, json);
-        }
+    let resolved_target = if delete_backup {
+        // Resolve the target FIRST: unreadable list, unknown target, or ambiguous
+        // leaf name all exit 1 before asking, and the prompt shows the exact full path.
+        let (full_path, _name) = match ops::resolve_folder_path(target) {
+            Ok(v) => v,
+            Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+        };
         if let Err(code) = require_confirmation(
-            &format!("Remove '{}' and permanently delete its backup files?", target),
+            &format!("Remove '{}' and permanently delete its backup files?", full_path),
             "delete backup files",
             yes,
             json,
         ) {
             return code;
         }
-    }
+        full_path
+    } else {
+        target.to_string()
+    };
 
-    let res = match ops::remove_folder(target, delete_backup) {
+    let res = match ops::remove_folder(&resolved_target, delete_backup) {
         Ok(r) => r,
         Err(msg) => return emit_error(&msg, EXIT_ERR, json),
     };

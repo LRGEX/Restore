@@ -221,6 +221,7 @@ fn test_every_change_command_ok_text_and_json_plus_arabic_and_spaces() {
     assert_eq!(j["name"], "ملفات الحفظ 2026");
     assert_eq!(j["auto_restore"], false);
     assert_eq!(j["synced"], false);
+    assert!(j["sync_ok"].is_null(), "add --no-sync JSON must set sync_ok to null: {}", j);
     assert_eq!(j["already_tracked"], false);
 
     // 3. sync all (text) — also backs up folder_b, and runs even if last-sync marker is fresh
@@ -523,6 +524,7 @@ fn test_add_twice_and_add_first_backup_fails() {
     assert_eq!(j["exit_code"], 0);
     assert_eq!(j["already_tracked"], true);
     assert_eq!(j["synced"], false);
+    assert!(j["sync_ok"].is_null(), "already-tracked add JSON must set sync_ok to null: {}", j);
 
     // Add where first backup fails (another op holds the global lock):
     // folder stays in list, output says NOT backed up yet, exit code is 1 (text & JSON)
@@ -681,7 +683,12 @@ fn test_sync_partial_failure_waiting_folder_and_busy_lock() {
     let out = wait_env.run(&["sync", "--quiet"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stdout_utf8(&out).contains("LockedGame"));
-    assert!(stdout_utf8(&out).contains("waiting"));
+    assert!(stdout_utf8(&out).contains("backup move is waiting on a file lock"));
+    assert!(
+        !stdout_utf8(&out).contains(&old_key),
+        "CLI output must not expose internal backup keys:\n{}",
+        stdout_utf8(&out)
+    );
 
     let out = wait_env.run(&["sync", "--json"]);
     assert_eq!(out.status.code(), Some(1));
@@ -689,11 +696,15 @@ fn test_sync_partial_failure_waiting_folder_and_busy_lock() {
     assert_eq!(j["exit_code"], 1);
     assert_eq!(j["skipped_count"], 1);
     assert_eq!(j["results"][0]["name"], "LockedGame");
-    assert!(j["results"][0]["message"].as_str().unwrap().contains("waiting"));
+    assert!(j["results"][0]["message"].as_str().unwrap().contains("backup move is waiting on a file lock"));
+    assert!(!j["results"][0]["message"].as_str().unwrap().contains(&old_key));
 
     let out = wait_env.run(&["sync", "LockedGame", "--json"]);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(parse_single_json(&out)["skipped_count"], 1);
+    let j = parse_single_json(&out);
+    assert_eq!(j["skipped_count"], 1);
+    assert!(j["results"][0]["message"].as_str().unwrap().contains("backup move is waiting on a file lock"));
+    assert!(!j["results"][0]["message"].as_str().unwrap().contains(&old_key));
 }
 
 #[test]
@@ -719,6 +730,7 @@ fn test_same_folder_name_twice_ambiguous_target_exits_1_and_changes_nothing() {
     for case in [
         &["sync", "Saves"][..],
         &["remove", "Saves"][..],
+        &["remove", "Saves", "--delete-backup"][..],
         &["repair", "Saves", &dst_s][..],
         &["config", "set", "auto-restore", "Saves", "off"][..],
     ] {
@@ -776,6 +788,15 @@ fn test_no_terminal_without_yes_exits_2_and_changes_nothing() {
     let out = env.run(&["remove", "ConfirmMe", "--delete-backup", "--json"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(parse_single_json(&out)["exit_code"], 2);
+
+    // Point (5): unknown target on remove --delete-backup exits 1 BEFORE asking (never exit 2)
+    let out = env.run(&["remove", "NoSuchFolder", "--delete-backup"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr_utf8(&out).contains("not in your protected list"));
+
+    let out = env.run(&["remove", "NoSuchFolder", "--delete-backup", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parse_single_json(&out)["exit_code"], 1);
 
     // 2. config import without --yes -> exit 2 (text & JSON), config untouched
     let out = env.run(&["config", "import", &imp_s]);
@@ -846,24 +867,81 @@ fn test_delete_backup_locked_file_and_import_bad_file() {
 
     drop(lock);
 
-    // Import of corrupt JSON & missing file -> exit 1 (text & JSON), existing config intact
+    // Import of corrupt JSON, missing file, or object without Junctions list -> exit 1 (text & JSON)
     let cfg_before = env.read_config_raw();
     let bad_file = env.root.join("corrupt.json");
     std::fs::write(&bad_file, "not valid json {{{{").unwrap();
+    let empty_obj = env.root.join("empty_obj.json");
+    std::fs::write(&empty_obj, "{}").unwrap();
+    let no_junctions = env.root.join("no_junctions.json");
+    std::fs::write(&no_junctions, r#"{"SyncIntervalMinutes": 60}"#).unwrap();
     let bad_s = bad_file.to_string_lossy().to_string();
+    let empty_s = empty_obj.to_string_lossy().to_string();
+    let no_j_s = no_junctions.to_string_lossy().to_string();
     let missing_s = env.root.join("does_not_exist.json").to_string_lossy().to_string();
 
-    for f in [&bad_s, &missing_s] {
+    for f in [&bad_s, &empty_s, &no_j_s, &missing_s] {
         let out = env.run(&["config", "import", f, "--yes"]);
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(1), "text import={}", f);
         assert!(!stderr_utf8(&out).trim().is_empty());
 
         let out = env.run(&["config", "import", f, "--yes", "--json"]);
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(1), "json import={}", f);
         assert_eq!(parse_single_json(&out)["exit_code"], 1);
     }
 
     assert_eq!(env.read_config_raw(), cfg_before, "bad import must leave existing config intact");
+
+    // Point (3): import with changed interval registers scheduled task; if that fails -> exit 1
+    let changed_interval_file = env.root.join("changed_interval.json");
+    std::fs::write(
+        &changed_interval_file,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "Junctions": [{
+                "SourcePath": src.to_string_lossy(),
+                "AutoRestore": true,
+                "Created": "2026-12-22 10:00:00 AM",
+                "IsGame": false
+            }],
+            "SyncIntervalMinutes": 120,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ci_s = changed_interval_file.to_string_lossy().to_string();
+    let out = env.run_with_env(
+        &["config", "import", &ci_s, "--yes"],
+        &[("LRGEX_TEST_TASK_REGISTER", "fail")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr_utf8(&out).contains("scheduled task"));
+
+    let changed_interval_file2 = env.root.join("changed_interval_2.json");
+    std::fs::write(
+        &changed_interval_file2,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "Junctions": [{
+                "SourcePath": src.to_string_lossy(),
+                "AutoRestore": true,
+                "Created": "2026-12-22 10:00:00 AM",
+                "IsGame": false
+            }],
+            "SyncIntervalMinutes": 180,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ci2_s = changed_interval_file2.to_string_lossy().to_string();
+    let out = env.run_with_env(
+        &["config", "import", &ci2_s, "--yes", "--json"],
+        &[("LRGEX_TEST_TASK_REGISTER", "fail")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parse_single_json(&out)["exit_code"], 1);
 }
 
 #[test]

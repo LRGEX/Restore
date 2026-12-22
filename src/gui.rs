@@ -1472,6 +1472,7 @@ pub fn run() {
                             .show();
                     }
                     Err(err) => {
+                        w.upgrade_in_event_loop(|a| { refresh_folders(&a); }).ok();
                         rfd::MessageDialog::new()
                             .set_title("Import Failed")
                             .set_description(&err)

@@ -92,6 +92,11 @@ pub fn set_test_home_override(path: Option<PathBuf>) {
     });
 }
 
+#[cfg(test)]
+pub fn has_test_home_override() -> bool {
+    TEST_HOME_OVERRIDE.with(|cell| cell.borrow().is_some())
+}
+
 pub fn script_dir() -> PathBuf {
     #[cfg(test)]
     if let Some(p) = TEST_HOME_OVERRIDE.with(|cell| cell.borrow().clone()) {

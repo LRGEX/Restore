@@ -1089,6 +1089,17 @@ pub fn delete_folder_backup(source_path: &str, timeout_ms: u32) -> Result<bool, 
     }
 }
 
+/// Resolve a user-supplied target (`path` or leaf name) against the live config
+/// without modifying anything. Fails cleanly on unreadable config, unknown target,
+/// or ambiguous leaf name so interactive prompts can show the exact full path.
+pub fn resolve_folder_path(target: &str) -> Result<(String, String), String> {
+    let cfg = config::try_load_config()?;
+    let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
+    let source_path = cfg.junctions[idx].source_path.clone();
+    let name = leaf_name(&source_path);
+    Ok((source_path, name))
+}
+
 pub fn remove_folder(target: &str, delete_backup: bool) -> Result<RemoveFolderResult, String> {
     remove_folder_with_timeout(target, delete_backup, sync::effective_lock_timeout_ms(10_000))
 }
@@ -1101,6 +1112,15 @@ pub fn remove_folder_with_timeout(
     target: &str,
     delete_backup: bool,
     lock_timeout_ms: u32,
+) -> Result<RemoveFolderResult, String> {
+    remove_folder_with_timeout_and_hook(target, delete_backup, lock_timeout_ms, || {})
+}
+
+pub(crate) fn remove_folder_with_timeout_and_hook(
+    target: &str,
+    delete_backup: bool,
+    lock_timeout_ms: u32,
+    after_backup_delete: impl FnOnce(),
 ) -> Result<RemoveFolderResult, String> {
     if !delete_backup {
         let (source_path, name, had_backup) = remove_folder_from_config(target)?;
@@ -1137,9 +1157,16 @@ pub fn remove_folder_with_timeout(
 
     let backup_deleted = remove_backup_dirs(&source_path, volume_id.as_deref())?;
     let had_backup = backup_deleted;
+    after_backup_delete();
 
     cfg.junctions.remove(idx);
     if !config::save_config(&cfg) {
+        if backup_deleted {
+            return Err(format!(
+                "Backup files for '{}' were already deleted, but the config could not be saved — the folder may still appear in the list.",
+                name
+            ));
+        }
         return Err("Could not save the config — the folder may still be in the list.".into());
     }
 
@@ -1210,16 +1237,15 @@ pub fn sync_one_pair(
     let name = leaf_name(&source);
 
     if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
-        let msg = format!(
-            "waiting for locked backup move ({} -> {})",
-            pm.old_key, pm.new_key
-        );
-        synclog::write(&format!("  [SKIP] {}  -  {}", name, msg));
+        synclog::write(&format!(
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping sync",
+            name, pm.old_key, pm.new_key
+        ));
         return Ok(SyncPairResult {
             name,
             path: source,
             outcome: "skipped".into(),
-            message: msg,
+            message: "backup move is waiting on a file lock — will retry when unlocked".into(),
         });
     }
 
@@ -1363,16 +1389,15 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
         if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
         {
             lock_skipped += 1;
-            let msg = format!(
-                "waiting for locked backup move ({} -> {})",
-                pm.old_key, pm.new_key
-            );
-            synclog::write(&format!("  [SKIP] {}  -  {}", leaf, msg));
+            synclog::write(&format!(
+                "  [SKIP] {}  -  waiting for locked backup move ({} -> {})",
+                leaf, pm.old_key, pm.new_key
+            ));
             results.push(SyncPairResult {
                 name: leaf,
                 path: j.source_path.clone(),
                 outcome: "skipped".into(),
-                message: msg,
+                message: "backup move is waiting on a file lock — will retry when unlocked".into(),
             });
             continue;
         }
@@ -1908,8 +1933,21 @@ pub fn try_get_config() -> Result<ConfigView, String> {
 
 /// Update sync interval (1..=44640 minutes, matching Task Scheduler's 31-day cap).
 /// Returns `(minutes, task_registered)`. If task registration fails, restores the
-/// previous interval in config so "interval NOT applied" is always true.
+/// previous interval in config and reports honestly if restoring config also fails.
 pub fn set_interval(minutes: i32, register_task: bool) -> Result<(i32, bool), String> {
+    set_interval_with_register(minutes, |m| {
+        if register_task {
+            sync::register_sync_task(m)
+        } else {
+            true
+        }
+    })
+}
+
+pub(crate) fn set_interval_with_register(
+    minutes: i32,
+    register_fn: impl FnOnce(i32) -> bool,
+) -> Result<(i32, bool), String> {
     if !(1..=44640).contains(&minutes) {
         return Err("Interval must be between 1 and 44640 minutes (31 days max).".into());
     }
@@ -1925,14 +1963,15 @@ pub fn set_interval(minutes: i32, register_task: bool) -> Result<(i32, bool), St
                 .into(),
         );
     }
-    let registered = if register_task {
-        sync::register_sync_task(minutes)
-    } else {
-        true
-    };
+    let registered = register_fn(minutes);
     if !registered {
         cfg.sync_interval_minutes = old_minutes;
-        let _ = config::save_config(&cfg);
+        if !config::save_config(&cfg) {
+            return Err(format!(
+                "Failed to register the scheduled task, and could not restore the previous interval ({} minute(s)) in config — config still has {} minute(s) while the schedule was NOT updated.",
+                old_minutes, minutes
+            ));
+        }
     }
     Ok((minutes, registered))
 }
@@ -1989,11 +2028,25 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
     let raw = std::fs::read_to_string(in_path)
         .map_err(|e| format!("Could not read '{}': {}", in_path.display(), e))?;
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let cfg: Config = serde_json::from_str(clean)
+    let val: serde_json::Value = serde_json::from_str(clean)
         .map_err(|_| "Could not read configuration file. Invalid format.".to_string())?;
+    let has_junctions_array = val
+        .as_object()
+        .and_then(|o| o.get("Junctions").or_else(|| o.get("junctions")))
+        .and_then(|v| v.as_array())
+        .is_some();
+    if !has_junctions_array {
+        return Err("Could not read configuration file. Invalid format.".to_string());
+    }
+    let cfg: Config = serde_json::from_value(val)
+        .map_err(|_| "Could not read configuration file. Invalid format.".to_string())?;
+
+    let prev_cfg = config::try_load_config().ok();
+    let prev_interval = prev_cfg.as_ref().map(|c| c.sync_interval_minutes);
+
     // If the current home's folder list cannot be read, preserve any damaged
     // junction-config.json / .bak under a dated filename before replacing it.
-    let archived = if config::try_load_config().is_err() {
+    let archived = if prev_cfg.is_none() {
         Some(config::archive_unreadable_config()?)
     } else {
         None
@@ -2008,6 +2061,16 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
                 .into(),
         );
     }
+
+    if prev_interval != Some(cfg.sync_interval_minutes)
+        && !sync::register_sync_task(cfg.sync_interval_minutes)
+    {
+        return Err(format!(
+            "Configuration imported ({} folder(s)), but failed to register the scheduled task for {} minute(s) — schedule NOT applied.",
+            count, cfg.sync_interval_minutes
+        ));
+    }
+
     Ok(count)
 }
 
@@ -2236,6 +2299,7 @@ mod tests {
 
     impl Drop for TempHome {
         fn drop(&mut self) {
+            sync::set_test_task_register_result(None);
             config::set_test_now_secs(None);
             config::set_test_volume_guids(None);
             config::set_test_home_override(None);
@@ -5050,5 +5114,181 @@ mod tests {
         assert!(ok.backup_deleted);
         assert!(!backup_file.exists());
         assert_eq!(config::load_config().junctions.len(), 0);
+    }
+
+    #[test]
+    fn test_import_config_refuses_missing_junctions_and_registers_changed_interval() {
+        let th = TempHome::new("import_validate_interval");
+        let dir_a = th.sources.join("Existing");
+        let dir_b = th.sources.join("Imported");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let _ = add_folder_config(&dir_a.to_string_lossy(), true, false).unwrap();
+        let _ = set_interval(60, false).unwrap();
+        let cfg_before = std::fs::read_to_string(config::config_path()).unwrap();
+
+        // 1. Empty object {} or object without Junctions array must be refused, leaving config untouched.
+        for (name, body) in [
+            ("empty.json", "{}"),
+            ("unrelated.json", r#"{"SyncIntervalMinutes": 30}"#),
+            ("bad_type.json", r#"{"Junctions": "not-an-array"}"#),
+        ] {
+            let p = th.root.join(name);
+            std::fs::write(&p, body).unwrap();
+            let err = import_config(&p).expect_err(name);
+            assert!(err.contains("Invalid format"), "file={} err={}", name, err);
+            assert_eq!(
+                std::fs::read_to_string(config::config_path()).unwrap(),
+                cfg_before,
+                "invalid import '{}' must not alter existing config",
+                name
+            );
+        }
+
+        // 2. Real 1.7.5 export with SAME interval succeeds even if task registration would fail.
+        let v175_same = th.root.join("v175_same.json");
+        std::fs::write(
+            &v175_same,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "Junctions": [{
+                    "SourcePath": dir_b.to_string_lossy(),
+                    "AutoRestore": true,
+                    "Created": "2026-12-20 10:00:00 AM",
+                    "IsGame": false
+                }],
+                "SyncIntervalMinutes": 60,
+                "ExcludedNames": ["tmp"],
+                "MaxVersions": 2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sync::set_test_task_register_result(Some(false));
+        assert_eq!(import_config(&v175_same).unwrap(), 1);
+
+        // 3. Import with CHANGED interval calls register_sync_task and reports error if it fails.
+        let v175_changed = th.root.join("v175_changed.json");
+        std::fs::write(
+            &v175_changed,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "Junctions": [{
+                    "SourcePath": dir_b.to_string_lossy(),
+                    "AutoRestore": true,
+                    "Created": "2026-12-20 10:00:00 AM",
+                    "IsGame": false
+                }],
+                "SyncIntervalMinutes": 120,
+                "ExcludedNames": [],
+                "MaxVersions": 3
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sync::set_test_task_register_result(Some(false));
+        let err = import_config(&v175_changed)
+            .expect_err("import with changed interval must fail when task registration fails");
+        assert!(err.contains("scheduled task") && err.contains("NOT applied"), "err={}", err);
+
+        // 4. When task registration succeeds, import succeeds cleanly.
+        sync::set_test_task_register_result(Some(true));
+        assert_eq!(import_config(&v175_changed).unwrap(), 1);
+        assert_eq!(config::load_config().sync_interval_minutes, 120);
+    }
+
+    #[test]
+    fn test_test_only_env_hooks_are_gated_behind_debug_assertions() {
+        // Point (2): ensure none of the debug test hooks can leak into release builds.
+        for (file, src, needle) in [
+            ("src/sync.rs", include_str!("sync.rs"), "\"LRGEX_TEST_LOCK_TIMEOUT_MS\""),
+            ("src/sync.rs", include_str!("sync.rs"), "\"LRGEX_TEST_TASK_REGISTER\""),
+            ("src/gamescan.rs", include_str!("gamescan.rs"), "\"LRGEX_TEST_SCAN_PROFILE\""),
+        ] {
+            let matches: Vec<usize> = src.match_indices(needle).map(|(i, _)| i).collect();
+            assert!(!matches.is_empty(), "{} missing {}", file, needle);
+            for pos in matches {
+                let window_start = pos.saturating_sub(260);
+                let before = &src[window_start..pos];
+                assert!(
+                    before.contains("#[cfg(debug_assertions)]"),
+                    "{} hook {} must be gated behind #[cfg(debug_assertions)]",
+                    file,
+                    needle
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_set_interval_reports_error_when_rollback_save_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _th = TempHome::new("interval_rollback_fail");
+        let _ = set_interval(60, false).unwrap();
+
+        let cfg_path = config::config_path();
+        let mut lock_holder: Option<std::fs::File> = None;
+
+        // Task registration fails, and while it runs junction-config.json becomes exclusively
+        // locked so restoring the previous interval (60) fails too.
+        let res = set_interval_with_register(120, |_| {
+            lock_holder = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&cfg_path)
+                    .expect("lock config exclusively"),
+            );
+            false
+        });
+        drop(lock_holder);
+
+        let err = res.expect_err("failed rollback save must return Err, not Ok((120, false))");
+        assert!(
+            err.contains("could not restore the previous interval"),
+            "must honestly report rollback save failure: {}",
+            err
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_remove_delete_backup_reports_backup_already_deleted_if_config_save_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let th = TempHome::new("remove_save_fail_after_del");
+        let src = th.sources.join("AlreadyDel");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("save.dat"), b"bytes").unwrap();
+
+        let added = add_folder(&src.to_string_lossy(), true, false, true).unwrap();
+        assert!(added.sync_ok);
+        let backup_file = config::backup_file_for(&added.path);
+        assert!(backup_file.exists());
+
+        let cfg_path = config::config_path();
+        let mut lock_holder: Option<std::fs::File> = None;
+
+        let res = remove_folder_with_timeout_and_hook("AlreadyDel", true, 30_000, || {
+            lock_holder = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&cfg_path)
+                    .expect("lock config exclusively"),
+            );
+        });
+        drop(lock_holder);
+
+        assert!(!backup_file.exists(), "backup was deleted before save failure");
+        let err = res.expect_err("must return Err when config save fails after backup delete");
+        assert!(
+            err.contains("already deleted"),
+            "error must state backup was already deleted: {}",
+            err
+        );
     }
 }
