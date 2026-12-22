@@ -646,7 +646,9 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             flag: "--force",
             description: "Back up even if unchanged, or allow an empty folder backup",
         }],
-        warning: None,
+        warning: Some(
+            "With --force, every run creates a new backup even when nothing changed,\nwhich saves another older version and permanently deletes the oldest\nversions above max-versions. Running --force repeatedly can push out\nyour real older versions. On an empty folder, --force also saves an\nempty backup as the latest one.",
+        ),
         uses_target: true,
         examples: &["lr sync", r#"lr sync "Saves" --force"#],
     },
@@ -768,7 +770,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             description: "Skip the confirmation prompt when running 'config import'",
         }],
         warning: Some(
-            "'config import' replaces your current settings and folder list with\nthe imported file (your backup files stay untouched). Passing --yes\nskips the confirmation prompt.",
+            "'config import' replaces your current settings and folder list with\nthe imported file (your backup files stay untouched). Passing --yes\nskips the confirmation prompt.\nLowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
         ),
         uses_target: true,
         examples: &[
@@ -891,7 +893,9 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         summary: "Change a backup setting",
         description: "Change one setting:\n  interval <minutes>            How often automatic backups run (1-44640)\n  max-versions <n>              Older saved versions to keep (1 or more)\n  exclusions <a,b,c>            Comma-separated names to skip during backup\n  auto-restore <target> on|off  Auto-restore for one folder when missing",
         options: &[],
-        warning: None,
+        warning: Some(
+            "Lowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
+        ),
         uses_target: true,
         examples: &[
             "lr config set interval 60",
@@ -923,7 +927,9 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         summary: "Set how many older saved versions to keep",
         description: "Set how many older saved versions to keep for each protected folder\n(must be 1 or more; default is 2).",
         options: &[],
-        warning: None,
+        warning: Some(
+            "Lowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
+        ),
         uses_target: false,
         examples: &[
             "lr config set max-versions 5",
@@ -3668,7 +3674,7 @@ mod tests {
             );
         }
 
-        // 5. Destructive / switching commands warn clearly and explain what --yes skips.
+        // 5. Destructive / switching commands that ask for confirmation warn clearly and explain --yes.
         for cmd in [
             "restore",
             "versions",
@@ -3685,6 +3691,38 @@ mod tests {
                 "help for '{}' must include Warning: and explain --yes",
                 cmd
             );
+        }
+
+        // 5b. Data-loss warnings for commands that delete older versions without a confirmation prompt.
+        for cmd in ["sync", "config set max-versions", "config set", "config"] {
+            let spec = find_help_spec(cmd).expect("version-pruning command in help table");
+            let warn = spec
+                .warning
+                .unwrap_or_else(|| panic!("help for '{}' must have a Warning section", cmd));
+            let rendered = render_topic_help(spec);
+            assert!(rendered.contains("Warning:"));
+            let warn_lc = warn.to_ascii_lowercase();
+            assert!(
+                warn_lc.contains("older") && warn_lc.contains("deletes"),
+                "warning for '{}' must say that older versions are deleted:\n{}",
+                cmd,
+                warn
+            );
+            if cmd == "sync" {
+                assert!(
+                    warn_lc.contains("empty"),
+                    "sync warning must mention saving an empty backup on an empty folder:\n{}",
+                    warn
+                );
+            }
+            if cmd != "config" {
+                assert!(
+                    !rendered.contains("--yes"),
+                    "help for '{}' must not mention --yes (no confirmation prompt):\n{}",
+                    cmd,
+                    rendered
+                );
+            }
         }
 
         // 6. Single-source usage: parser error messages use the exact usage string from the table.
