@@ -2265,17 +2265,7 @@ pub fn run() {
             if crate::sync::migration_marker_exists() {
             let w_mig = w.clone();
             std::thread::spawn(move || {
-                let migrations = crate::sync::run_migration_check();
-                if migrations.is_empty() { return; }
-                for m in &migrations {
-                    crate::synclog::write(&format!("  [MIGRATE] {}", m));
-                }
-                if let Some(msg) = migrations.iter().find(|m| !m.starts_with("REFUSED")) {
-                    let msg = msg.clone();
-                    let _ = w_mig.upgrade_in_event_loop(move |a| {
-                        a.set_health_text(msg.into());
-                    });
-                }
+                run_save_migration(&w_mig);
             });
             } // end migration_marker_exists gate
         });
@@ -2383,15 +2373,9 @@ fn run_save_migration(w: &slint::Weak<App>) {
     let migrations = crate::sync::run_migration_check();
     if migrations.is_empty() { return; }
 
-    // Log everything (including REFUSED) for debugging
-    for m in &migrations {
-        crate::synclog::write(&format!("  [MIGRATE] {}", m));
-    }
-
-    // Only show real migrations in health bar (not REFUSED — those are
-    // non-game numeric dirs like node_modules/es-abstract/2015, normal noise)
-    if let Some(msg) = migrations.iter().find(|m| !m.starts_with("REFUSED")) {
-        let msg = msg.clone();
+    // Only show completed moves in the health bar (never REFUSED or Failed).
+    if let Some(msg) = migrations.iter().find_map(crate::sync::MigrationOutcome::moved_message) {
+        let msg = msg.to_string();
         let _ = w.upgrade_in_event_loop(move |a| {
             a.set_health_text(msg.into());
         });
