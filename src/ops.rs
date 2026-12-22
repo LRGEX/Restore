@@ -4328,4 +4328,81 @@ mod tests {
             .count();
         assert_eq!(leftover_archives, 0, "rollback must leave no partial archived files behind");
     }
+
+    #[test]
+    fn test_invalid_utf8_primary_with_good_bak_repairs_and_allows_save() {
+        let th = TempHome::new("invalid_utf8_good_bak");
+        let f_a = th.sources.join("FolderA");
+        std::fs::create_dir_all(&f_a).unwrap();
+        let _ = add_folder_config(&f_a.to_string_lossy(), true, false).unwrap();
+        let _ = set_max_versions(3).unwrap(); // populates valid .bak
+
+        let cfg_path = config::config_path();
+        let bak_path = cfg_path.with_file_name("junction-config.json.bak");
+        assert!(bak_path.exists());
+
+        // Overwrite primary with invalid UTF-8 bytes — opened & read fine, so it is Damaged, NOT Locked!
+        let bad_utf8: &[u8] = &[0xFF, 0xFE, 0x00, 0x80, b'{', b'}'];
+        std::fs::write(&cfg_path, bad_utf8).unwrap();
+
+        let cfg = config::load_config();
+        assert!(!cfg.unread, "invalid UTF-8 primary with good .bak must repair from .bak");
+        assert_eq!(cfg.junctions.len(), 1);
+        assert!(cfg.junctions[0].source_path.contains("FolderA"));
+        // Primary on disk must now be valid UTF-8 JSON repaired from .bak
+        let repaired_text = std::fs::read_to_string(&cfg_path)
+            .expect("repaired junction-config.json must be valid UTF-8");
+        assert!(repaired_text.contains("FolderA"));
+
+        // Subsequent settings save must succeed (not refused as LockedOrUnopenable!)
+        assert_eq!(set_max_versions(6).expect("save after UTF-8 repair must work"), 6);
+        assert_eq!(config::load_config().max_versions, 6);
+    }
+
+    #[test]
+    fn test_invalid_utf8_primary_without_bak_is_unread_and_import_archives_it() {
+        let th = TempHome::new("invalid_utf8_no_bak");
+        let cfg_path = config::config_path();
+        let bad_utf8: &[u8] = &[0xFF, 0xFE, 0x00, 0x80, 0xC0, 0xAF];
+        std::fs::write(&cfg_path, bad_utf8).unwrap();
+
+        assert!(config::load_config().unread, "invalid UTF-8 primary with no .bak must be unread");
+        assert!(config::try_load_config().is_err());
+
+        let f_imp = th.sources.join("ImportedAfterUtf8");
+        std::fs::create_dir_all(&f_imp).unwrap();
+        let import_file = th.root.join("import.json");
+        let good_json = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": f_imp.to_string_lossy(),
+                "AutoRestore": true,
+                "Created": "2026-12-22 09:00:00 AM",
+                "IsGame": false
+            }],
+            "SyncIntervalMinutes": 180,
+            "ExcludedNames": [],
+            "MaxVersions": 4
+        });
+        std::fs::write(&import_file, serde_json::to_string_pretty(&good_json).unwrap()).unwrap();
+
+        // Import must work (not blocked by save_config treating invalid UTF-8 as LockedOrUnopenable)
+        let count = import_config(&import_file).expect("import must succeed over invalid UTF-8 primary");
+        assert_eq!(count, 1);
+        let loaded = config::load_config();
+        assert!(!loaded.unread);
+        assert_eq!(loaded.junctions.len(), 1);
+        assert_eq!(loaded.sync_interval_minutes, 180);
+
+        // Damaged invalid-UTF-8 file must be preserved verbatim under dated archive name
+        let archived = std::fs::read_dir(th.home.join(".lrgex"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .find(|n| n.starts_with("junction-config.unreadable-") && n.ends_with(".json"))
+            .expect("dated archive of invalid-UTF-8 primary must exist");
+        assert_eq!(
+            std::fs::read(th.home.join(".lrgex").join(archived)).unwrap(),
+            bad_utf8
+        );
+    }
 }

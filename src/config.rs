@@ -332,14 +332,17 @@ enum PrimaryReadState {
 }
 
 fn read_primary_config(path: &Path) -> PrimaryReadState {
-    match std::fs::read_to_string(path) {
-        Ok(raw) => {
-            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
-            match serde_json::from_str::<Config>(&clean) {
-                Ok(cfg) => PrimaryReadState::Ok(cfg, clean),
-                Err(_) => PrimaryReadState::Damaged,
+    match std::fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(raw) => {
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+                match serde_json::from_str::<Config>(&clean) {
+                    Ok(cfg) => PrimaryReadState::Ok(cfg, clean),
+                    Err(_) => PrimaryReadState::Damaged,
+                }
             }
-        }
+            Err(_) => PrimaryReadState::Damaged,
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => PrimaryReadState::Missing,
         Err(_) => PrimaryReadState::LockedOrUnopenable,
     }
