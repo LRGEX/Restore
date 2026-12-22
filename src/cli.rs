@@ -1,4 +1,4 @@
-//! Command-line frontend for LRGEX Restore (Steps 4, 5a, 5b: read, change, restore).
+//! Command-line frontend for LRGEX Restore (Steps 4, 5a, 5b, 6: read, change, restore, init).
 //!
 //! Pure CLI layer: parses arguments, handles confirmations and live stderr
 //! progress, resolves the home directory without creating files when
@@ -410,6 +410,22 @@ struct JsonVersionRestore {
     path: String,
     version_id: String,
     message: String,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonInit {
+    home: String,
+    exe_path: String,
+    reconnected: bool,
+    switched_from: Option<String>,
+    existing_folders: Option<usize>,
+    list_unreadable: bool,
+    exe_updated: bool,
+    schedule_registered: bool,
+    right_click_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     exit_code: i32,
 }
 
@@ -1124,6 +1140,45 @@ pub fn run(args: &[String]) -> i32 {
                 cmd_scan(json)
             }
         }
+        "init" => {
+            let mut direct = false;
+            let mut no_schedule = false;
+            let mut no_rightclick = false;
+            let mut pos = Vec::new();
+            let mut dd = false;
+            for &t in rest {
+                if !dd && t == "--" {
+                    dd = true;
+                    continue;
+                }
+                if !dd && t == "--direct" {
+                    direct = true;
+                } else if !dd && t == "--no-schedule" {
+                    no_schedule = true;
+                } else if !dd && t == "--no-rightclick" {
+                    no_rightclick = true;
+                } else if !dd && t.starts_with('-') {
+                    return emit_error(
+                        &format!(
+                            "Unknown option '{}' for 'init'. Usage: lr init <folder> [--direct] [--no-schedule] [--no-rightclick] [--yes] [--json]",
+                            t
+                        ),
+                        EXIT_USAGE,
+                        json,
+                    );
+                } else {
+                    pos.push(t);
+                }
+            }
+            if pos.len() != 1 {
+                return emit_error(
+                    "Usage: lr init <folder> [--direct] [--no-schedule] [--no-rightclick] [--yes] [--json]",
+                    EXIT_USAGE,
+                    json,
+                );
+            }
+            cmd_init(pos[0], direct, no_schedule, no_rightclick, yes, json)
+        }
         other => emit_error(
             &format!("Unknown command '{}'. Run 'lr help' for available commands.", other),
             EXIT_USAGE,
@@ -1208,6 +1263,11 @@ fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
             name: "config",
             usage: "lr config <show|set|export|import>",
             summary: "Show, update, export, or import configuration settings",
+        },
+        JsonHelpCommand {
+            name: "init",
+            usage: "lr init <folder> [--direct] [--no-schedule] [--no-rightclick]",
+            summary: "Initialize a new cloud backup home or reconnect an existing one",
         },
         JsonHelpCommand {
             name: "help",
@@ -2190,6 +2250,235 @@ fn cmd_versions_restore(target: &str, version_id: &str, yes: bool, json: bool) -
                 write_stdout(&format!("{} ({})\n", message, source));
             }
             EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+fn prompt_default_yes(prompt: &str) -> Result<bool, i32> {
+    write_stderr_raw(&format!("{} [Y/n]: ", prompt));
+    let mut line = String::new();
+    match std::io::stdin().lock().read_line(&mut line) {
+        Ok(0) | Err(_) => {
+            write_stderr_line("Cancelled — nothing changed.");
+            Err(EXIT_ERR)
+        }
+        Ok(_) => {
+            let ans = line.trim().to_ascii_lowercase();
+            Ok(ans.is_empty() || ans == "y" || ans == "yes")
+        }
+    }
+}
+
+fn confirm_switch_home(
+    old_home: &Path,
+    new_home: &Path,
+    yes: bool,
+    json: bool,
+) -> Result<(), i32> {
+    if yes {
+        return Ok(());
+    }
+    let warning = format!(
+        "This PC is already set up with another home:\n  Current home: {}\n  New home:     {}\nYour old backups will stay in the previous home, but they will no longer be updated.",
+        old_home.display(),
+        new_home.display()
+    );
+    if json || !is_stdin_tty() {
+        return Err(emit_error(
+            &format!("{}\nRe-run with --yes to switch homes.", warning),
+            EXIT_USAGE,
+            json,
+        ));
+    }
+    write_stderr_line(&warning);
+    write_stderr_raw("Switch to the new home? [y/N]: ");
+    let mut line = String::new();
+    let read_ok = std::io::stdin().lock().read_line(&mut line).is_ok();
+    let ans = line.trim().to_ascii_lowercase();
+    if read_ok && (ans == "y" || ans == "yes") {
+        Ok(())
+    } else {
+        write_stderr_line("Cancelled — nothing changed.");
+        Err(EXIT_ERR)
+    }
+}
+
+fn cmd_init(
+    folder: &str,
+    direct: bool,
+    no_schedule: bool,
+    no_rightclick: bool,
+    yes: bool,
+    json: bool,
+) -> i32 {
+    let mut plan = match ops::plan_init(Path::new(folder), direct) {
+        Ok(p) => p,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+
+    let mut use_direct = direct;
+    let mut register_schedule = !no_schedule;
+    let mut enable_right_click = !no_rightclick;
+
+    if plan.reconnected {
+        if let Some(ref old_home) = plan.switching_from {
+            if let Err(code) = confirm_switch_home(old_home, &plan.target_home, yes, json) {
+                return code;
+            }
+        }
+    } else if json || !is_stdin_tty() {
+        if let Some(ref old_home) = plan.switching_from {
+            if let Err(code) = confirm_switch_home(old_home, &plan.target_home, yes, json) {
+                return code;
+            }
+        }
+        let any_unanswered = !yes && (!direct || !no_schedule || !no_rightclick);
+        if any_unanswered {
+            return emit_error(
+                &format!(
+                    "Confirmation required to initialize a new home at '{}'. Re-run with --yes to confirm.",
+                    plan.target_home.display()
+                ),
+                EXIT_USAGE,
+                json,
+            );
+        }
+    } else {
+        if !direct && !yes {
+            match prompt_default_yes(&format!(
+                "Create a dedicated 'LRGEX-Restore' subfolder inside '{}'?",
+                plan.picked.display()
+            )) {
+                Ok(use_sub) => {
+                    if !use_sub {
+                        use_direct = true;
+                        plan = match ops::plan_init(Path::new(folder), true) {
+                            Ok(p) => p,
+                            Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+                        };
+                    }
+                }
+                Err(code) => return code,
+            }
+        }
+        if let Some(ref old_home) = plan.switching_from {
+            if let Err(code) = confirm_switch_home(old_home, &plan.target_home, yes, json) {
+                return code;
+            }
+        }
+        if !no_schedule && !yes {
+            match prompt_default_yes("Register automatic background backup schedule?") {
+                Ok(v) => register_schedule = v,
+                Err(code) => return code,
+            }
+        }
+        if !no_rightclick && !yes {
+            match prompt_default_yes(
+                "Add 'Add to LRGEX Restore' to the folder right-click menu?",
+            ) {
+                Ok(v) => enable_right_click = v,
+                Err(code) => return code,
+            }
+        }
+    }
+
+    let opts = ops::InitOptions {
+        direct: use_direct,
+        detect_existing: true,
+        register_schedule,
+        enable_right_click,
+        copy_exe: true,
+        write_system_hooks: true,
+    };
+
+    match ops::init_home(Path::new(folder), &opts) {
+        Ok(res) => {
+            let exit_code = if res.list_unreadable {
+                EXIT_ERR
+            } else {
+                EXIT_OK
+            };
+            let unread_error = if res.list_unreadable {
+                Some(format!(
+                    "Connected to '{}', but {} Schedule was not registered.",
+                    res.home,
+                    config::UNREAD_CONFIG_MSG
+                ))
+            } else {
+                None
+            };
+
+            if json {
+                emit_json(&JsonInit {
+                    home: res.home,
+                    exe_path: res.exe_path,
+                    reconnected: res.reconnected,
+                    switched_from: res.switched_from,
+                    existing_folders: res.existing_folders,
+                    list_unreadable: res.list_unreadable,
+                    exe_updated: res.exe_updated,
+                    schedule_registered: res.schedule_registered,
+                    right_click_enabled: res.right_click_enabled,
+                    error: unread_error,
+                    exit_code,
+                });
+                return exit_code;
+            }
+
+            let mut out = String::new();
+            if res.list_unreadable {
+                out.push_str(&format!("Connected to existing home: {}\n", res.home));
+            } else if res.reconnected {
+                let count = res.existing_folders.unwrap_or(0);
+                out.push_str(&format!(
+                    "Reconnected to existing home: {} ({} folder(s))\n",
+                    res.home, count
+                ));
+            } else {
+                out.push_str(&format!("Initialized new home: {}\n", res.home));
+            }
+            if let Some(ref old) = res.switched_from {
+                out.push_str(&format!(
+                    "Switched from: {} (old backups remain there, no longer updated)\n",
+                    old
+                ));
+            }
+            if res.list_unreadable {
+                out.push_str("Folder list: unreadable (not read yet — schedule not registered)\n");
+            }
+            out.push_str(&format!(
+                "Executable: {} ({})\n",
+                if res.exe_updated {
+                    "updated"
+                } else {
+                    "kept existing"
+                },
+                res.exe_path
+            ));
+            out.push_str(&format!(
+                "Schedule: {}\n",
+                if res.list_unreadable {
+                    "not registered (folder list unreadable)"
+                } else if res.schedule_registered {
+                    "registered"
+                } else {
+                    "skipped"
+                }
+            ));
+            out.push_str(&format!(
+                "Right-click menu: {}\n",
+                if res.right_click_enabled {
+                    "enabled"
+                } else {
+                    "skipped"
+                }
+            ));
+            write_stdout(&out);
+            if let Some(ref err) = unread_error {
+                write_stderr_line(err);
+            }
+            exit_code
         }
         Err(msg) => emit_error(&msg, EXIT_ERR, json),
     }

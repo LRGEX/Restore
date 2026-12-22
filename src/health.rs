@@ -38,6 +38,10 @@ pub fn write_status(ok: i32, fail: i32, restored: i32, names: &[String]) {
 }
 
 pub fn task_exists() -> bool {
+    #[cfg(debug_assertions)]
+    if let Some(st) = crate::config::test_os_seam::load() {
+        return st.task_registered;
+    }
     let output = std::process::Command::new("schtasks.exe")
         .args(&["/Query", "/TN", "LRGEX-Restore-Rust", "/FO", "LIST"])
         .creation_flags(0x08000000u32)
