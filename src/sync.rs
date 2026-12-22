@@ -2066,6 +2066,18 @@ fn check_game_at_depth(dir: &Path, depth: usize, visited: &mut usize) -> bool {
 }
 
 pub fn migrate_save_ids(folder: &Path) -> Vec<String> {
+    let folder_str = folder.to_string_lossy();
+    if let Some(pm) = config::pending_move_for_source(&folder_str) {
+        let leaf = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        crate::synclog::write(&format!(
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping save-ID merge",
+            leaf, pm.old_key, pm.new_key
+        ));
+        return vec![];
+    }
     let mut migrations = Vec::new();
     scan_for_id_folders(folder, &mut migrations);
     migrations
@@ -2087,6 +2099,17 @@ pub fn run_migration_check() -> Vec<String> {
     let cfg = config::load_config();
     let mut all = Vec::new();
     for j in &cfg.junctions {
+        if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
+            let leaf = Path::new(&j.source_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            crate::synclog::write(&format!(
+                "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping save-ID merge",
+                leaf, pm.old_key, pm.new_key
+            ));
+            continue;
+        }
         let mig = migrate_save_ids(Path::new(&j.source_path));
         for m in &mig { all.push(m.clone()); }
     }

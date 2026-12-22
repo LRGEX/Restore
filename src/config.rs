@@ -17,6 +17,11 @@ pub struct Junction {
     /// None in pre-v1.7 configs (legacy relative-path fallback applies).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume_id: Option<String>,
+    /// v1.8: Unix epoch seconds when this folder first started waiting on a
+    /// locked backup move (short-path or drive-letter heal). Cleared once the
+    /// move succeeds or the folder is removed/repaired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_since: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -226,19 +231,66 @@ fn parse_config_file(path: &Path) -> Option<(Config, String)> {
     Some((cfg, clean))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW_SECS: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test-only thread-local Unix timestamp override (zero code in release builds).
+#[cfg(test)]
+pub fn set_test_now_secs(now: Option<u64>) {
+    TEST_NOW_SECS.with(|cell| {
+        *cell.borrow_mut() = now;
+    });
+}
+
+/// Current Unix epoch seconds (uses `TEST_NOW_SECS` in unit tests).
+pub fn now_unix_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(t) = TEST_NOW_SECS.with(|cell| *cell.borrow()) {
+        return t;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Record or normalize `waiting_since` for a waiting junction.
+/// - `None` -> stamps `now`.
+/// - `Some(ts)` with `ts > now` (system clock jumped backwards) -> clamps to `now`
+///   so a backward clock jump can never hide the 24h warning forever.
+/// - `Some(ts)` with `ts <= now` -> preserves the original start time.
+fn record_waiting_since(slot: &mut Option<u64>, now: u64) -> bool {
+    match *slot {
+        None => {
+            *slot = Some(now);
+            true
+        }
+        Some(ts) if ts > now => {
+            *slot = Some(now);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
 /// Save config with path contraction (absolute → portable).
 pub fn save_config(cfg: &Config) -> bool {
     // L5/M-T2: returns success AND logs on failure — a silently-dropped
-    // junction (full disk, OneDrive lock) was invisible to the user.
+    // junction (full disk, cloud drive lock) was invisible to the user.
     let path = config_path();
     let mut cfg = cfg.clone();
+    let now = now_unix_secs();
     for j in &mut cfg.junctions {
         // While a folder is waiting for a locked backup move (short-path or
-        // drive-letter heal), keep BOTH its stored volume_id AND its raw path
-        // untouched so neither GUID nor short path is overwritten before retry.
+        // drive-letter heal), keep its stored volume_id, raw path, and original
+        // waiting_since untouched so retries and the 24h timer are never lost.
         if pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
+            let _ = record_waiting_since(&mut j.waiting_since, now);
             j.source_path = crate::pathutil::contract_raw(&j.source_path);
         } else {
+            j.waiting_since = None;
             // v1.7: record the volume GUID from the EXPANDED path before contracting.
             // Only overwrite on SUCCESS — a temporarily-unplugged drive must not
             // wipe the stored GUID (it's needed exactly when the drive returns
@@ -295,6 +347,7 @@ fn load_config_from(path: &Path) -> Config {
         }
     };
     let mut needs_save = false;
+    let now = now_unix_secs();
     let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
     let current_user = user_profile.rsplit(std::path::MAIN_SEPARATOR).next().unwrap_or("").to_lowercase();
     let mut deferred_short_raw: Vec<Option<String>> = vec![None; cfg.junctions.len()];
@@ -306,7 +359,8 @@ fn load_config_from(path: &Path) -> Config {
 
         // Migrate any pre-1.8.0 backup/_versions stored under an 8.3 short-path key
         // BEFORE saving the expanded long path to config. If the move fails (e.g.
-        // OneDrive lock), preserve the raw short path on disk and retry next load.
+        // cloud drive lock), preserve the raw short path on disk, record when
+        // waiting started, and retry next load.
         if long_path != expanded_raw {
             let old_key = legacy_short_pair_key(&expanded_raw);
             let new_key = pair_key(&long_path);
@@ -317,9 +371,13 @@ fn load_config_from(path: &Path) -> Config {
                         expanded_raw, long_path, old_key, new_key
                     ));
                     j.source_path = long_path;
+                    j.waiting_since = None;
                     needs_save = true;
                 } else {
                     j.source_path = expanded_raw;
+                    if record_waiting_since(&mut j.waiting_since, now) {
+                        needs_save = true;
+                    }
                     deferred_short_raw[idx] = Some(raw_on_disk);
                     continue;
                 }
@@ -351,8 +409,9 @@ fn load_config_from(path: &Path) -> Config {
 
         // v1.7 DRIVE HEALING: drive letters reshuffle after a format (E:→D:).
         // Volume GUIDs don't. Heal + re-key the backup so it follows the path.
-        // If rekey_backup fails (e.g. file lock), do NOT save the new path —
-        // keep the old path on disk so the next load retries cleanly.
+        // If rekey_backup fails (e.g. cloud drive lock), do NOT save the new path —
+        // record when waiting started and keep the old path on disk to retry next load.
+        let mut heal_failed = false;
         {
             let stored = j.volume_id.clone();
             if let Some(healed) = heal_drive_letter(&j.source_path, stored.as_deref()) {
@@ -360,13 +419,26 @@ fn load_config_from(path: &Path) -> Config {
                     crate::synclog::write(&format!(
                         "  [HEAL-DRIVE] {} -> {}", j.source_path, healed));
                     j.source_path = healed;
+                    j.waiting_since = None;
                     needs_save = true;
                 } else {
                     crate::synclog::write(&format!(
                         "  [HEAL-DRIVE-RETRY] {} -> {} deferred (backup move failed — will retry next load)",
                         j.source_path, healed));
+                    if record_waiting_since(&mut j.waiting_since, now) {
+                        needs_save = true;
+                    }
+                    heal_failed = true;
                 }
             }
+        }
+
+        // Clear stale waiting_since if this junction is no longer waiting on a move.
+        if !heal_failed && j.waiting_since.is_some()
+            && pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_none()
+        {
+            j.waiting_since = None;
+            needs_save = true;
         }
     }
 
@@ -981,7 +1053,11 @@ fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
 /// key (hash of the contracted path) changes — move backup and versions so they
 /// follow. Returns `false` if any rename failed (callers must NOT save the new path).
 pub fn rekey_backup(old_source: &str, new_source: &str) -> bool {
-    migrate_pair_dir(&pair_key(old_source), &pair_key(new_source))
+    let old_key = match pending_move_for_source(old_source) {
+        Some(pm) if pm.kind == PendingMoveKind::ShortPath => pm.old_key,
+        _ => pair_key(old_source),
+    };
+    migrate_pair_dir(&old_key, &pair_key(new_source))
 }
 
 pub fn trash_path_for(source: &str) -> PathBuf {

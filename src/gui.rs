@@ -1295,7 +1295,18 @@ pub fn run() {
         }
         let mut details = String::new();
         for item in &report.items {
-            if item.has_backup {
+            if item.waiting_for_move {
+                let hours = item.waiting_hours.unwrap_or(0);
+                let wait_str = if hours < 24 {
+                    format!("{}h", hours)
+                } else {
+                    format!("{}d", hours / 24)
+                };
+                details.push_str(&format!(
+                    "\n  {} \u{2014} \u{26a0} WAITING ({}) \u{2014} not backed up, cloud drive is locking the backup",
+                    item.name, wait_str
+                ));
+            } else if item.has_backup {
                 let size_mb = item.size_bytes as f64 / 1_048_576.0;
                 let age_hours = item.age_hours.unwrap_or(999);
                 let age_str = if age_hours < 24 {
