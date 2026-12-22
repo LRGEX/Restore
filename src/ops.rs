@@ -862,7 +862,17 @@ pub fn start_new_list_and_add_folder(
     })
 }
 
+fn has_recorded_sync_failure() -> bool {
+    std::fs::read_to_string(health::status_path())
+        .ok()
+        .and_then(|d| serde_json::from_str::<health::SyncStatus>(&d).ok())
+        .map(|s| s.fail > 0)
+        .unwrap_or(false)
+}
+
 /// Add a folder to config and optionally compress it immediately.
+/// When already in the list, changes nothing and does not re-sync.
+/// When initial sync fails, the folder stays in the list and `sync_ok` is `false`.
 pub fn add_folder(
     raw_path: &str,
     auto_restore: bool,
@@ -870,20 +880,34 @@ pub fn add_folder(
     sync_now: bool,
 ) -> Result<AddFolderResult, String> {
     let outcome = add_folder_config(raw_path, auto_restore, is_game)?;
-    if !sync_now {
-        let msg = if outcome.already_tracked {
-            format!("'{}' is already protected.", outcome.name)
-        } else {
-            format!("Added '{}' (initial sync skipped).", outcome.name)
-        };
+    if outcome.already_tracked {
+        let message = format!(
+            "'{}' is already in your protected list — nothing changed.",
+            outcome.name
+        );
         return Ok(AddFolderResult {
             path: outcome.path,
             name: outcome.name,
-            already_tracked: outcome.already_tracked,
+            already_tracked: true,
             auto_restore: outcome.auto_restore,
             synced: false,
             sync_ok: true,
-            message: msg,
+            message,
+        });
+    }
+    if !sync_now {
+        let message = format!(
+            "Added '{}' (not backed up yet — --no-sync).",
+            outcome.name
+        );
+        return Ok(AddFolderResult {
+            path: outcome.path,
+            name: outcome.name,
+            already_tracked: false,
+            auto_restore: outcome.auto_restore,
+            synced: false,
+            sync_ok: true,
+            message,
         });
     }
 
@@ -892,16 +916,16 @@ pub fn add_folder(
     let (ok, msg) =
         sync::sync_pair_to_cloud(&outcome.path, &cfg.excluded_names, cfg.max_versions, true);
     synclog::write_progress("");
-    if ok {
+    if ok && !has_recorded_sync_failure() {
         health::write_status(1, 0, 0, &[]);
     }
 
     Ok(AddFolderResult {
         path: outcome.path,
         name: outcome.name,
-        already_tracked: outcome.already_tracked,
+        already_tracked: false,
         auto_restore: outcome.auto_restore,
-        synced: true,
+        synced: ok,
         sync_ok: ok,
         message: msg,
     })
@@ -1004,9 +1028,52 @@ pub fn remove_folder_from_config(target: &str) -> Result<(String, String, bool),
     Ok((source_path, name, has_backup))
 }
 
+/// Delete backup and snapshot directories for `source_path` (plus any old-key
+/// backup/snapshot directories if the folder is waiting on a locked backup move).
+/// Caller must hold `acquire_pair_lock`. Returns `Ok(true)` if anything was
+/// deleted, `Ok(false)` if no backup directories existed, or `Err` if any
+/// deletion failed (never hides `remove_dir_all` errors).
+fn remove_backup_dirs(source_path: &str, volume_id: Option<&str>) -> Result<bool, String> {
+    let mut dirs: Vec<PathBuf> = vec![
+        config::backup_dir_for(source_path),
+        config::trash_path_for(source_path),
+    ];
+    if let Some(pm) = config::pending_move_for_junction(source_path, volume_id) {
+        let home = config::script_dir();
+        let old_b = home.join("backup").join(&pm.old_key);
+        let old_v = home.join("_versions").join(&pm.old_key);
+        if !dirs.iter().any(|d| d == &old_b) {
+            dirs.push(old_b);
+        }
+        if !dirs.iter().any(|d| d == &old_v) {
+            dirs.push(old_v);
+        }
+    }
+
+    let existing: Vec<PathBuf> = dirs.into_iter().filter(|d| d.exists()).collect();
+    if existing.is_empty() {
+        return Ok(false);
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    for dir in &existing {
+        if let Err(e) = std::fs::remove_dir_all(dir) {
+            errors.push(format!("'{}': {}", dir.display(), e));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!(
+            "Could not delete backup files (file may be locked by a cloud drive or another app): {}",
+            errors.join("; ")
+        ));
+    }
+    Ok(true)
+}
+
 /// Delete backup and snapshot directories for `source_path` under the global
 /// mutation lock (`acquire_pair_lock`). Returns `Ok(true)` if deleted,
-/// `Err(...)` if the lock timed out while a sync is running.
+/// `Ok(false)` if no backup existed, or `Err(...)` if the lock timed out or
+/// any backup file could not be deleted.
 pub fn delete_folder_backup(source_path: &str, timeout_ms: u32) -> Result<bool, String> {
     let backup_dir = config::backup_dir_for(source_path);
     let versions_dir = config::trash_path_for(source_path);
@@ -1014,15 +1081,7 @@ pub fn delete_folder_backup(source_path: &str, timeout_ms: u32) -> Result<bool, 
         return Ok(false);
     }
     match sync::acquire_pair_lock(timeout_ms) {
-        Some(_lock) => {
-            if backup_dir.exists() {
-                let _ = std::fs::remove_dir_all(&backup_dir);
-            }
-            if versions_dir.exists() {
-                let _ = std::fs::remove_dir_all(&versions_dir);
-            }
-            Ok(true)
-        }
+        Some(_lock) => remove_backup_dirs(source_path, None),
         None => Err(
             "A sync is running — the backup files could not be deleted now. Remove it again when the sync finishes."
                 .into(),
@@ -1030,17 +1089,38 @@ pub fn delete_folder_backup(source_path: &str, timeout_ms: u32) -> Result<bool, 
     }
 }
 
+/// Resolve a user-supplied target (`path` or leaf name) against the live config
+/// without modifying anything. Fails cleanly on unreadable config, unknown target,
+/// or ambiguous leaf name so interactive prompts can show the exact full path.
+pub fn resolve_folder_path(target: &str) -> Result<(String, String), String> {
+    let cfg = config::try_load_config()?;
+    let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
+    let source_path = cfg.junctions[idx].source_path.clone();
+    let name = leaf_name(&source_path);
+    Ok((source_path, name))
+}
+
 pub fn remove_folder(target: &str, delete_backup: bool) -> Result<RemoveFolderResult, String> {
-    remove_folder_with_timeout(target, delete_backup, 10_000)
+    remove_folder_with_timeout(target, delete_backup, sync::effective_lock_timeout_ms(10_000))
 }
 
 /// Remove a folder from config and (when `delete_backup == true`) delete its
 /// backups atomically under the global mutation lock. If the lock cannot be
-/// acquired while a sync is active, NEITHER config NOR backup files are modified.
+/// acquired while a sync is active, or if any backup file cannot be deleted,
+/// the folder stays in config and an error is returned.
 pub fn remove_folder_with_timeout(
     target: &str,
     delete_backup: bool,
     lock_timeout_ms: u32,
+) -> Result<RemoveFolderResult, String> {
+    remove_folder_with_timeout_and_hook(target, delete_backup, lock_timeout_ms, || {})
+}
+
+pub(crate) fn remove_folder_with_timeout_and_hook(
+    target: &str,
+    delete_backup: bool,
+    lock_timeout_ms: u32,
+    after_backup_delete: impl FnOnce(),
 ) -> Result<RemoveFolderResult, String> {
     if !delete_backup {
         let (source_path, name, had_backup) = remove_folder_from_config(target)?;
@@ -1058,25 +1138,36 @@ pub fn remove_folder_with_timeout(
         });
     }
 
-    // Hold the global lock BEFORE modifying config so a lock timeout during an
-    // active sync never drops the folder from config while leaving backups orphaned.
+    // Hold the global lock BEFORE modifying config or backups so a lock timeout
+    // or locked backup file never drops the folder from config while leaving
+    // backups orphaned on disk.
     let _pair_lock = sync::acquire_pair_lock(lock_timeout_ms).ok_or_else(|| {
         "A sync is running — cannot remove folder and delete its backup right now. Try again when the sync finishes."
             .to_string()
     })?;
 
-    let (source_path, name, had_backup) = remove_folder_from_config(target)?;
-    let mut backup_deleted = false;
-    if had_backup {
-        let backup_dir = config::backup_dir_for(&source_path);
-        let versions_dir = config::trash_path_for(&source_path);
-        if backup_dir.exists() {
-            let _ = std::fs::remove_dir_all(&backup_dir);
+    let mut cfg = config::load_config();
+    if cfg.unread {
+        return Err(config::UNREAD_CONFIG_MSG.into());
+    }
+    let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
+    let source_path = cfg.junctions[idx].source_path.clone();
+    let volume_id = cfg.junctions[idx].volume_id.clone();
+    let name = leaf_name(&source_path);
+
+    let backup_deleted = remove_backup_dirs(&source_path, volume_id.as_deref())?;
+    let had_backup = backup_deleted;
+    after_backup_delete();
+
+    cfg.junctions.remove(idx);
+    if !config::save_config(&cfg) {
+        if backup_deleted {
+            return Err(format!(
+                "Backup files for '{}' were already deleted, but the config could not be saved — the folder may still appear in the list.",
+                name
+            ));
         }
-        if versions_dir.exists() {
-            let _ = std::fs::remove_dir_all(&versions_dir);
-        }
-        backup_deleted = true;
+        return Err("Could not save the config — the folder may still be in the list.".into());
     }
 
     let message = if backup_deleted {
@@ -1141,8 +1232,22 @@ pub fn sync_one_pair(
         return Err(config::UNREAD_CONFIG_MSG.into());
     }
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
-    let source = cfg.junctions[idx].source_path.clone();
+    let j = &cfg.junctions[idx];
+    let source = j.source_path.clone();
     let name = leaf_name(&source);
+
+    if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
+        synclog::write(&format!(
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping sync",
+            name, pm.old_key, pm.new_key
+        ));
+        return Ok(SyncPairResult {
+            name,
+            path: source,
+            outcome: "skipped".into(),
+            message: "backup move is waiting on a file lock — will retry when unlocked".into(),
+        });
+    }
 
     synclog::write_progress(&format!("Compressing {}...", name));
     let (ok, msg) = sync::sync_pair_to_cloud(&source, &cfg.excluded_names, cfg.max_versions, force);
@@ -1284,16 +1389,15 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
         if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
         {
             lock_skipped += 1;
-            let msg = format!(
-                "waiting for locked backup move ({} -> {})",
-                pm.old_key, pm.new_key
-            );
-            synclog::write(&format!("  [SKIP] {}  -  {}", leaf, msg));
+            synclog::write(&format!(
+                "  [SKIP] {}  -  waiting for locked backup move ({} -> {})",
+                leaf, pm.old_key, pm.new_key
+            ));
             results.push(SyncPairResult {
                 name: leaf,
                 path: j.source_path.clone(),
                 outcome: "skipped".into(),
-                message: msg,
+                message: "backup move is waiting on a file lock — will retry when unlocked".into(),
             });
             continue;
         }
@@ -1412,7 +1516,8 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
 pub fn sync(target: Option<&str>, force: bool) -> Result<SyncReport, String> {
     match target {
         Some(t) => {
-            let r = sync_one(t, force)?;
+            // Do not overwrite an existing failed sync status when syncing one folder.
+            let r = sync_one_pair(t, force, !has_recorded_sync_failure())?;
             let ok_count = usize::from(r.outcome == "ok");
             let restored_count = usize::from(r.outcome == "restored");
             let skipped_count = usize::from(r.outcome == "skipped");
@@ -1744,7 +1849,7 @@ pub fn try_scan_games() -> Result<Vec<FoundSaveInfo>, String> {
 }
 
 pub fn repair_folder(target: &str, new_raw_path: &str) -> Result<RepairResult, String> {
-    repair_folder_with_timeout(target, new_raw_path, 10_000)
+    repair_folder_with_timeout(target, new_raw_path, sync::effective_lock_timeout_ms(10_000))
 }
 
 pub fn repair_folder_with_timeout(
@@ -1827,8 +1932,22 @@ pub fn try_get_config() -> Result<ConfigView, String> {
 }
 
 /// Update sync interval (1..=44640 minutes, matching Task Scheduler's 31-day cap).
-/// Returns `(minutes, task_registered)`.
+/// Returns `(minutes, task_registered)`. If task registration fails, restores the
+/// previous interval in config and reports honestly if restoring config also fails.
 pub fn set_interval(minutes: i32, register_task: bool) -> Result<(i32, bool), String> {
+    set_interval_with_register(minutes, |m| {
+        if register_task {
+            sync::register_sync_task(m)
+        } else {
+            true
+        }
+    })
+}
+
+pub(crate) fn set_interval_with_register(
+    minutes: i32,
+    register_fn: impl FnOnce(i32) -> bool,
+) -> Result<(i32, bool), String> {
     if !(1..=44640).contains(&minutes) {
         return Err("Interval must be between 1 and 44640 minutes (31 days max).".into());
     }
@@ -1836,6 +1955,7 @@ pub fn set_interval(minutes: i32, register_task: bool) -> Result<(i32, bool), St
     if cfg.unread {
         return Err(config::UNREAD_CONFIG_MSG.into());
     }
+    let old_minutes = cfg.sync_interval_minutes;
     cfg.sync_interval_minutes = minutes;
     if !config::save_config(&cfg) {
         return Err(
@@ -1843,11 +1963,16 @@ pub fn set_interval(minutes: i32, register_task: bool) -> Result<(i32, bool), St
                 .into(),
         );
     }
-    let registered = if register_task {
-        sync::register_sync_task(minutes)
-    } else {
-        true
-    };
+    let registered = register_fn(minutes);
+    if !registered {
+        cfg.sync_interval_minutes = old_minutes;
+        if !config::save_config(&cfg) {
+            return Err(format!(
+                "Failed to register the scheduled task, and could not restore the previous interval ({} minute(s)) in config — config still has {} minute(s) while the schedule was NOT updated.",
+                old_minutes, minutes
+            ));
+        }
+    }
     Ok((minutes, registered))
 }
 
@@ -1903,11 +2028,25 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
     let raw = std::fs::read_to_string(in_path)
         .map_err(|e| format!("Could not read '{}': {}", in_path.display(), e))?;
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let cfg: Config = serde_json::from_str(clean)
+    let val: serde_json::Value = serde_json::from_str(clean)
         .map_err(|_| "Could not read configuration file. Invalid format.".to_string())?;
+    let has_junctions_array = val
+        .as_object()
+        .and_then(|o| o.get("Junctions").or_else(|| o.get("junctions")))
+        .and_then(|v| v.as_array())
+        .is_some();
+    if !has_junctions_array {
+        return Err("Could not read configuration file. Invalid format.".to_string());
+    }
+    let cfg: Config = serde_json::from_value(val)
+        .map_err(|_| "Could not read configuration file. Invalid format.".to_string())?;
+
+    let prev_cfg = config::try_load_config().ok();
+    let prev_interval = prev_cfg.as_ref().map(|c| c.sync_interval_minutes);
+
     // If the current home's folder list cannot be read, preserve any damaged
     // junction-config.json / .bak under a dated filename before replacing it.
-    let archived = if config::try_load_config().is_err() {
+    let archived = if prev_cfg.is_none() {
         Some(config::archive_unreadable_config()?)
     } else {
         None
@@ -1922,6 +2061,16 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
                 .into(),
         );
     }
+
+    if prev_interval != Some(cfg.sync_interval_minutes)
+        && !sync::register_sync_task(cfg.sync_interval_minutes)
+    {
+        return Err(format!(
+            "Configuration imported ({} folder(s)), but failed to register the scheduled task for {} minute(s) — schedule NOT applied.",
+            count, cfg.sync_interval_minutes
+        ));
+    }
+
     Ok(count)
 }
 
@@ -2150,6 +2299,7 @@ mod tests {
 
     impl Drop for TempHome {
         fn drop(&mut self) {
+            sync::set_test_task_register_result(None);
             config::set_test_now_secs(None);
             config::set_test_volume_guids(None);
             config::set_test_home_override(None);
@@ -4076,7 +4226,9 @@ mod tests {
 
         // File becomes readable again -> recovers automatically without restart!
         std::fs::write(&cfg_path, &good_raw).unwrap();
-        assert_eq!(config::peek_config_state(), (false, 1));
+        let peek_rec = config::peek_config_state();
+        assert!(!peek_rec.0, "peek_config_state must report readable after recovery");
+        assert_ne!(peek_rec.1, 0, "recovered fingerprint must be non-zero");
         let h_rec = health::evaluate_health(true, false);
         assert_eq!(h_rec.status, "GREEN");
         assert!(h_rec.label.contains("1 folder protected"), "label={}", h_rec.label);
@@ -4869,5 +5021,274 @@ mod tests {
         assert_eq!(outcomes3.len(), 1);
         assert_eq!(outcomes3[0].moved_message(), Some("GameDedup: 111 → 222"));
         assert!(!sync::migration_pending());
+    }
+
+    #[test]
+    fn test_window_config_state_changes_after_repair_auto_restore_and_import() {
+        let th = TempHome::new("window_state_changes");
+        let dir_a = th.sources.join("FolderA");
+        let dir_b = th.sources.join("FolderB");
+        let dir_c = th.sources.join("FolderC");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        std::fs::write(dir_a.join("save.dat"), b"data").unwrap();
+
+        let _ = add_folder(&dir_a.to_string_lossy(), true, false, true).unwrap();
+        let s0 = config::peek_config_state();
+        assert!(!s0.0);
+
+        // 1. Repair changes source_path while folder count stays 1 -> window state MUST change.
+        let _ = repair_folder("FolderA", &dir_b.to_string_lossy()).unwrap();
+        let s1 = config::peek_config_state();
+        assert!(!s1.0);
+        assert_ne!(s0, s1, "window config state must change after repair");
+
+        // 2. Auto-restore toggle keeps folder count 1 -> window state MUST change.
+        let _ = set_auto_restore("FolderB", false).unwrap();
+        let s2 = config::peek_config_state();
+        assert!(!s2.0);
+        assert_ne!(s1, s2, "window config state must change after auto-restore toggle");
+
+        // 3. Import replacing with another 1-folder config -> window state MUST change.
+        let import_file = th.root.join("import.json");
+        let import_json = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": dir_c.to_string_lossy(),
+                "AutoRestore": true,
+                "Created": "2026-12-22 10:00:00 AM",
+                "IsGame": false
+            }],
+            "SyncIntervalMinutes": 30,
+            "MaxVersions": 4,
+            "ExcludedNames": ["tmp"]
+        });
+        std::fs::write(&import_file, serde_json::to_string_pretty(&import_json).unwrap()).unwrap();
+        assert_eq!(import_config(&import_file).unwrap(), 1);
+        let s3 = config::peek_config_state();
+        assert!(!s3.0);
+        assert_ne!(s2, s3, "window config state must change after import even with same folder count");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_delete_backup_reports_error_when_backup_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let th = TempHome::new("delete_backup_locked");
+        let src = th.sources.join("LockedDel");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("save.dat"), b"bytes").unwrap();
+
+        let added = add_folder(&src.to_string_lossy(), true, false, true).unwrap();
+        assert!(added.sync_ok);
+        let backup_file = config::backup_file_for(&added.path);
+        assert!(backup_file.exists());
+
+        // Hold an exclusive handle (no FILE_SHARE_DELETE, like a cloud drive or AV lock)
+        // so Windows refuses remove_dir_all.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&backup_file)
+            .expect("lock backup archive");
+
+        // Both GUI helper (delete_folder_backup) and CLI/ops helper (remove_folder) must fail honestly.
+        let gui_err = delete_folder_backup(&added.path, 30_000)
+            .expect_err("delete_folder_backup must report remove_dir_all failure");
+        assert!(gui_err.contains("Could not delete backup files"), "err={}", gui_err);
+
+        let cli_err = remove_folder_with_timeout("LockedDel", true, 30_000)
+            .expect_err("remove_folder --delete-backup must fail when backup file is locked");
+        assert!(cli_err.contains("Could not delete backup files"), "err={}", cli_err);
+        assert_eq!(
+            config::load_config().junctions.len(),
+            1,
+            "folder must stay in config when backup deletion fails so customer can retry"
+        );
+
+        drop(lock);
+
+        let ok = remove_folder_with_timeout("LockedDel", true, 30_000)
+            .expect("retry after unlock must succeed");
+        assert!(ok.backup_deleted);
+        assert!(!backup_file.exists());
+        assert_eq!(config::load_config().junctions.len(), 0);
+    }
+
+    #[test]
+    fn test_import_config_refuses_missing_junctions_and_registers_changed_interval() {
+        let th = TempHome::new("import_validate_interval");
+        let dir_a = th.sources.join("Existing");
+        let dir_b = th.sources.join("Imported");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let _ = add_folder_config(&dir_a.to_string_lossy(), true, false).unwrap();
+        let _ = set_interval(60, false).unwrap();
+        let cfg_before = std::fs::read_to_string(config::config_path()).unwrap();
+
+        // 1. Empty object {} or object without Junctions array must be refused, leaving config untouched.
+        for (name, body) in [
+            ("empty.json", "{}"),
+            ("unrelated.json", r#"{"SyncIntervalMinutes": 30}"#),
+            ("bad_type.json", r#"{"Junctions": "not-an-array"}"#),
+        ] {
+            let p = th.root.join(name);
+            std::fs::write(&p, body).unwrap();
+            let err = import_config(&p).expect_err(name);
+            assert!(err.contains("Invalid format"), "file={} err={}", name, err);
+            assert_eq!(
+                std::fs::read_to_string(config::config_path()).unwrap(),
+                cfg_before,
+                "invalid import '{}' must not alter existing config",
+                name
+            );
+        }
+
+        // 2. Real 1.7.5 export with SAME interval succeeds even if task registration would fail.
+        let v175_same = th.root.join("v175_same.json");
+        std::fs::write(
+            &v175_same,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "Junctions": [{
+                    "SourcePath": dir_b.to_string_lossy(),
+                    "AutoRestore": true,
+                    "Created": "2026-12-20 10:00:00 AM",
+                    "IsGame": false
+                }],
+                "SyncIntervalMinutes": 60,
+                "ExcludedNames": ["tmp"],
+                "MaxVersions": 2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sync::set_test_task_register_result(Some(false));
+        assert_eq!(import_config(&v175_same).unwrap(), 1);
+
+        // 3. Import with CHANGED interval calls register_sync_task and reports error if it fails.
+        let v175_changed = th.root.join("v175_changed.json");
+        std::fs::write(
+            &v175_changed,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "Junctions": [{
+                    "SourcePath": dir_b.to_string_lossy(),
+                    "AutoRestore": true,
+                    "Created": "2026-12-20 10:00:00 AM",
+                    "IsGame": false
+                }],
+                "SyncIntervalMinutes": 120,
+                "ExcludedNames": [],
+                "MaxVersions": 3
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        sync::set_test_task_register_result(Some(false));
+        let err = import_config(&v175_changed)
+            .expect_err("import with changed interval must fail when task registration fails");
+        assert!(err.contains("scheduled task") && err.contains("NOT applied"), "err={}", err);
+
+        // 4. When task registration succeeds, import succeeds cleanly.
+        sync::set_test_task_register_result(Some(true));
+        assert_eq!(import_config(&v175_changed).unwrap(), 1);
+        assert_eq!(config::load_config().sync_interval_minutes, 120);
+    }
+
+    #[test]
+    fn test_test_only_env_hooks_are_gated_behind_debug_assertions() {
+        // Point (2): ensure none of the debug test hooks can leak into release builds.
+        for (file, src, needle) in [
+            ("src/sync.rs", include_str!("sync.rs"), "\"LRGEX_TEST_LOCK_TIMEOUT_MS\""),
+            ("src/sync.rs", include_str!("sync.rs"), "\"LRGEX_TEST_TASK_REGISTER\""),
+            ("src/gamescan.rs", include_str!("gamescan.rs"), "\"LRGEX_TEST_SCAN_PROFILE\""),
+        ] {
+            let matches: Vec<usize> = src.match_indices(needle).map(|(i, _)| i).collect();
+            assert!(!matches.is_empty(), "{} missing {}", file, needle);
+            for pos in matches {
+                let window_start = pos.saturating_sub(260);
+                let before = &src[window_start..pos];
+                assert!(
+                    before.contains("#[cfg(debug_assertions)]"),
+                    "{} hook {} must be gated behind #[cfg(debug_assertions)]",
+                    file,
+                    needle
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_set_interval_reports_error_when_rollback_save_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _th = TempHome::new("interval_rollback_fail");
+        let _ = set_interval(60, false).unwrap();
+
+        let cfg_path = config::config_path();
+        let mut lock_holder: Option<std::fs::File> = None;
+
+        // Task registration fails, and while it runs junction-config.json becomes exclusively
+        // locked so restoring the previous interval (60) fails too.
+        let res = set_interval_with_register(120, |_| {
+            lock_holder = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&cfg_path)
+                    .expect("lock config exclusively"),
+            );
+            false
+        });
+        drop(lock_holder);
+
+        let err = res.expect_err("failed rollback save must return Err, not Ok((120, false))");
+        assert!(
+            err.contains("could not restore the previous interval"),
+            "must honestly report rollback save failure: {}",
+            err
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_remove_delete_backup_reports_backup_already_deleted_if_config_save_fails() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let th = TempHome::new("remove_save_fail_after_del");
+        let src = th.sources.join("AlreadyDel");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("save.dat"), b"bytes").unwrap();
+
+        let added = add_folder(&src.to_string_lossy(), true, false, true).unwrap();
+        assert!(added.sync_ok);
+        let backup_file = config::backup_file_for(&added.path);
+        assert!(backup_file.exists());
+
+        let cfg_path = config::config_path();
+        let mut lock_holder: Option<std::fs::File> = None;
+
+        let res = remove_folder_with_timeout_and_hook("AlreadyDel", true, 30_000, || {
+            lock_holder = Some(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&cfg_path)
+                    .expect("lock config exclusively"),
+            );
+        });
+        drop(lock_holder);
+
+        assert!(!backup_file.exists(), "backup was deleted before save failure");
+        let err = res.expect_err("must return Err when config save fails after backup delete");
+        assert!(
+            err.contains("already deleted"),
+            "error must state backup was already deleted: {}",
+            err
+        );
     }
 }

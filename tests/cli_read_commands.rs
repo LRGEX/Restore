@@ -194,11 +194,24 @@ fn test_help_and_version_work_without_home_and_create_no_files() {
         assert_eq!(out.status.code(), Some(0), "args={:?}", flag);
         assert_eq!(stderr_utf8(&out), "");
         let txt = stdout_utf8(&out);
-        for cmd in ["status", "list", "versions", "log", "config show", "scan", "help", "version"] {
+        for cmd in [
+            "status",
+            "list",
+            "add",
+            "remove",
+            "sync",
+            "versions",
+            "scan",
+            "repair",
+            "log",
+            "config",
+            "help",
+            "version",
+        ] {
             assert!(txt.contains(cmd), "help missing '{}':\n{}", cmd, txt);
         }
-        // Rule (9): help lists ONLY commands that exist now
-        for future in ["lr add", "lr remove", "lr sync", "lr restore", "lr repair", "lr init", "--add"] {
+        // Help lists ONLY commands that exist now (Step 5b restore & Step 6 init not yet implemented)
+        for future in ["lr restore", "versions restore", "lr init"] {
             assert!(!txt.contains(future), "help must not list future command '{}':\n{}", future, txt);
         }
     }
@@ -215,7 +228,7 @@ fn test_help_and_version_work_without_home_and_create_no_files() {
     let out = env.run(&["help", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_single_json(&out);
-    assert_eq!(j["commands"].as_array().unwrap().len(), 8);
+    assert_eq!(j["commands"].as_array().unwrap().len(), 12);
 
     // Version (text & JSON)
     let expected_ver = env!("CARGO_PKG_VERSION");
@@ -298,13 +311,19 @@ fn test_unknown_commands_and_bad_args_exit_2() {
     let bad_cases: &[&[&str]] = &[
         &["bogus"],
         &["--unknown"],
-        &["add", r"C:\Temp"],
-        &["sync"],
         &["restore", "Saves"],
         &["init", r"C:\Temp"],
-        &["scan", "--add"],
+        &["add"],
+        &["remove"],
+        &["repair", "OnlyOneArg"],
         &["config"],
-        &["config", "set", "interval", "60"],
+        &["config", "set"],
+        &["config", "set", "interval", "0"],
+        &["config", "set", "interval", "99999"],
+        &["config", "set", "max-versions", "0"],
+        &["config", "set", "auto-restore", "Saves", "maybe"],
+        &["config", "export"],
+        &["config", "import"],
         &["versions"],
         &["help", "bogus"],
         &["log", "--tail", "0"],

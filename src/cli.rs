@@ -1,14 +1,19 @@
-//! Command-line frontend for LRGEX Restore (Step 4: read-only commands).
+//! Command-line frontend for LRGEX Restore (Steps 4 & 5a: read + change commands).
 //!
-//! Pure CLI layer: parses arguments, resolves the home directory without creating
-//! files when uninitialized, calls `crate::ops`, and formats stdout/stderr.
+//! Pure CLI layer: parses arguments, handles confirmations and live stderr
+//! progress, resolves the home directory without creating files when
+//! uninitialized, calls `crate::ops`, and formats stdout/stderr.
 //! Zero business logic lives here.
 
 use serde::Serialize;
-use std::io::Write;
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::config;
 use crate::ops;
+use crate::synclog;
 
 pub const EXIT_OK: i32 = 0;
 pub const EXIT_ERR: i32 = 1;
@@ -80,12 +85,165 @@ fn write_stdout(s: &str) {
     let _ = out.flush();
 }
 
+/// Write raw UTF-8 to stderr, ignoring broken/closed pipe errors (never panics).
+fn write_stderr_raw(s: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(s.as_bytes());
+    let _ = err.flush();
+}
+
 /// Write a UTF-8 line to stderr, ignoring broken/closed pipe errors (never panics).
 pub fn write_stderr_line(s: &str) {
     let mut err = std::io::stderr().lock();
     let _ = err.write_all(s.as_bytes());
     let _ = err.write_all(b"\n");
     let _ = err.flush();
+}
+
+/// Returns true when the given Win32 standard handle is attached to an interactive console.
+fn is_std_handle_tty(std_handle_id: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle};
+        unsafe {
+            let h = GetStdHandle(std_handle_id);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let mut mode: u32 = 0;
+            GetConsoleMode(h, &mut mode) != 0
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std_handle_id;
+        false
+    }
+}
+
+fn is_stdin_tty() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        is_std_handle_tty(windows_sys::Win32::System::Console::STD_INPUT_HANDLE)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn is_stderr_tty() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        is_std_handle_tty(windows_sys::Win32::System::Console::STD_ERROR_HANDLE)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Ask for interactive confirmation (default No) when at a real terminal.
+/// Never asks in `--json` mode or when stdin is not a terminal: exits 2 and
+/// changes nothing unless `--yes` was passed.
+fn require_confirmation(prompt: &str, action_desc: &str, yes: bool, json: bool) -> Result<(), i32> {
+    if yes {
+        return Ok(());
+    }
+    if json || !is_stdin_tty() {
+        return Err(emit_error(
+            &format!(
+                "Confirmation required to {}. Re-run with --yes to confirm.",
+                action_desc
+            ),
+            EXIT_USAGE,
+            json,
+        ));
+    }
+    write_stderr_raw(&format!("{} [y/N]: ", prompt));
+    let mut line = String::new();
+    let read_ok = std::io::stdin().lock().read_line(&mut line).is_ok();
+    let ans = line.trim().to_ascii_lowercase();
+    if read_ok && (ans == "y" || ans == "yes") {
+        Ok(())
+    } else {
+        write_stderr_line("Cancelled — nothing changed.");
+        Err(EXIT_ERR)
+    }
+}
+
+/// Live single-line progress reporter on stderr for long-running CLI operations.
+/// Suppressed automatically when `--quiet` or `--json` is active.
+struct ProgressPrinter {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressPrinter {
+    fn start(quiet: bool, json: bool) -> Self {
+        if quiet || json {
+            return Self {
+                stop: Arc::new(AtomicBool::new(true)),
+                handle: None,
+            };
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let is_tty = is_stderr_tty();
+        let my_pid = std::process::id();
+        let handle = std::thread::spawn(move || {
+            let mut last_line = String::new();
+            let mut last_label = String::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Some(st) = synclog::read_status() {
+                    if st.pid == my_pid && st.phase < 3 {
+                        if is_tty {
+                            let line = if st.bytes_total > 0 {
+                                let pct = (st.bytes_done * 100 / st.bytes_total).min(100);
+                                format!(
+                                    "  {} — {}% ({}/{})",
+                                    st.label,
+                                    pct,
+                                    format_bytes(st.bytes_done),
+                                    format_bytes(st.bytes_total)
+                                )
+                            } else if st.files_done > 0 {
+                                format!("  {} — {} files", st.label, st.files_done)
+                            } else {
+                                format!("  Syncing {}...", st.label)
+                            };
+                            if line != last_line {
+                                let pad = last_line.len().saturating_sub(line.len());
+                                write_stderr_raw(&format!("\r{}{}", line, " ".repeat(pad)));
+                                last_line = line;
+                            }
+                        } else if !st.label.is_empty() && st.label != last_label {
+                            write_stderr_line(&format!("Syncing {}...", st.label));
+                            last_label = st.label;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if is_tty && !last_line.is_empty() {
+                write_stderr_raw(&format!("\r{}\r", " ".repeat(last_line.len())));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ProgressPrinter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -135,6 +293,106 @@ struct JsonScan {
     found: Vec<ops::FoundSaveInfo>,
 }
 
+#[derive(Serialize)]
+struct JsonAdd {
+    path: String,
+    name: String,
+    already_tracked: bool,
+    auto_restore: bool,
+    synced: bool,
+    sync_ok: Option<bool>,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonRemove {
+    path: String,
+    name: String,
+    had_backup: bool,
+    backup_deleted: bool,
+    message: String,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonSync {
+    results: Vec<ops::SyncPairResult>,
+    ok_count: usize,
+    restored_count: usize,
+    skipped_count: usize,
+    fail_count: usize,
+    aborted: bool,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonRepair {
+    name: String,
+    old_path: String,
+    new_path: String,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonScanAddItem {
+    name: String,
+    path: String,
+    added: bool,
+    backed_up: bool,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct JsonScanAdd {
+    count: usize,
+    found: Vec<ops::FoundSaveInfo>,
+    results: Vec<JsonScanAddItem>,
+    added_count: usize,
+    fail_count: usize,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonSetInterval {
+    setting: &'static str,
+    sync_interval_minutes: i32,
+    task_registered: bool,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonSetMaxVersions {
+    setting: &'static str,
+    max_versions: i32,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonSetExclusions {
+    setting: &'static str,
+    excluded_names: Vec<String>,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonSetAutoRestore {
+    setting: &'static str,
+    name: String,
+    path: String,
+    auto_restore: bool,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonConfigFile {
+    file: String,
+    folder_count: usize,
+    exit_code: i32,
+}
+
 fn emit_json<T: Serialize>(value: &T) {
     if let Ok(text) = serde_json::to_string_pretty(value) {
         write_stdout(&format!("{}\n", text));
@@ -165,10 +423,11 @@ fn require_home(json: bool) -> Result<(), i32> {
 
 /// Entry point for CLI commands (`args` excludes `argv[0]`). Returns the process exit code.
 pub fn run(args: &[String]) -> i32 {
-    // First scan for global flags (`--json`, `--quiet`/`-q`, `--help`/`-h`, `--version`/`-V`)
-    // before any `--` separator so `--json` works in any position — including error output.
+    // First scan for global flags (`--json`, `--quiet`/`-q`, `--yes`/`-y`, `--help`/`-h`,
+    // `--version`/`-V`) before any `--` separator so `--json` works in any position.
     let mut json = false;
     let mut quiet = false;
+    let mut yes = false;
     let mut want_help = false;
     let mut want_version = false;
     let mut filtered: Vec<String> = Vec::with_capacity(args.len());
@@ -186,6 +445,7 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--json" => json = true,
             "--quiet" | "-q" => quiet = true,
+            "--yes" | "-y" => yes = true,
             "--help" | "-h" => want_help = true,
             "--version" | "-V" => want_version = true,
             _ => filtered.push(arg.clone()),
@@ -373,19 +633,36 @@ pub fn run(args: &[String]) -> i32 {
             }
             cmd_log(tail, json, quiet)
         }
-        "config" => {
-            if rest.len() != 1 || rest[0] != "show" {
-                return emit_error("Usage: lr config show [--json]", EXIT_USAGE, json);
+        "add" => {
+            let mut no_sync = false;
+            let mut no_ar = false;
+            let mut pos = Vec::new();
+            let mut dd = false;
+            for &t in rest {
+                if !dd && t == "--" {
+                    dd = true;
+                    continue;
+                }
+                if !dd && t == "--no-sync" {
+                    no_sync = true;
+                } else if !dd && t == "--no-ar" {
+                    no_ar = true;
+                } else if !dd && t.starts_with('-') {
+                    return emit_error(
+                        &format!(
+                            "Unknown option '{}' for 'add'. Usage: lr add <path> [--no-sync] [--no-ar] [--json]",
+                            t
+                        ),
+                        EXIT_USAGE,
+                        json,
+                    );
+                } else {
+                    pos.push(t);
+                }
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_config_show(json)
-        }
-        "scan" => {
-            if let Some(&bad) = rest.first() {
+            if pos.len() != 1 {
                 return emit_error(
-                    &format!("Unexpected argument '{}' for 'scan'. Usage: lr scan [--json]", bad),
+                    "Usage: lr add <path> [--no-sync] [--no-ar] [--json]",
                     EXIT_USAGE,
                     json,
                 );
@@ -393,7 +670,380 @@ pub fn run(args: &[String]) -> i32 {
             if let Err(code) = require_home(json) {
                 return code;
             }
-            cmd_scan(json)
+            cmd_add(pos[0], !no_sync, !no_ar, json, quiet)
+        }
+        "remove" => {
+            let mut delete_backup = false;
+            let mut pos = Vec::new();
+            let mut dd = false;
+            for &t in rest {
+                if !dd && t == "--" {
+                    dd = true;
+                    continue;
+                }
+                if !dd && t == "--delete-backup" {
+                    delete_backup = true;
+                } else if !dd && t.starts_with('-') {
+                    return emit_error(
+                        &format!(
+                            "Unknown option '{}' for 'remove'. Usage: lr remove <target> [--delete-backup] [--yes] [--json]",
+                            t
+                        ),
+                        EXIT_USAGE,
+                        json,
+                    );
+                } else {
+                    pos.push(t);
+                }
+            }
+            if pos.len() != 1 {
+                return emit_error(
+                    "Usage: lr remove <target> [--delete-backup] [--yes] [--json]",
+                    EXIT_USAGE,
+                    json,
+                );
+            }
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_remove(pos[0], delete_backup, yes, json)
+        }
+        "sync" => {
+            let mut force = false;
+            let mut pos = Vec::new();
+            let mut dd = false;
+            for &t in rest {
+                if !dd && t == "--" {
+                    dd = true;
+                    continue;
+                }
+                if !dd && t == "--force" {
+                    force = true;
+                } else if !dd && t.starts_with('-') {
+                    return emit_error(
+                        &format!(
+                            "Unknown option '{}' for 'sync'. Usage: lr sync [target] [--force] [--json]",
+                            t
+                        ),
+                        EXIT_USAGE,
+                        json,
+                    );
+                } else {
+                    pos.push(t);
+                }
+            }
+            if pos.len() > 1 {
+                return emit_error(
+                    "Usage: lr sync [target] [--force] [--json]",
+                    EXIT_USAGE,
+                    json,
+                );
+            }
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_sync(pos.first().copied(), force, json, quiet)
+        }
+        "repair" => {
+            let mut pos = Vec::new();
+            let mut dd = false;
+            for &t in rest {
+                if !dd && t == "--" {
+                    dd = true;
+                    continue;
+                }
+                if !dd && t.starts_with('-') {
+                    return emit_error(
+                        &format!(
+                            "Unknown option '{}' for 'repair'. Usage: lr repair <target> <new-path> [--json]",
+                            t
+                        ),
+                        EXIT_USAGE,
+                        json,
+                    );
+                }
+                pos.push(t);
+            }
+            if pos.len() != 2 {
+                return emit_error(
+                    "Usage: lr repair <target> <new-path> [--json]",
+                    EXIT_USAGE,
+                    json,
+                );
+            }
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_repair(pos[0], pos[1], json)
+        }
+        "config" => {
+            let Some(&sub) = rest.first() else {
+                return emit_error(
+                    "Usage: lr config <show|set|export|import> ... [--json]",
+                    EXIT_USAGE,
+                    json,
+                );
+            };
+            let sub_rest = &rest[1..];
+            match sub {
+                "show" => {
+                    if let Some(&bad) = sub_rest.first() {
+                        return emit_error(
+                            &format!(
+                                "Unexpected argument '{}' for 'config show'. Usage: lr config show [--json]",
+                                bad
+                            ),
+                            EXIT_USAGE,
+                            json,
+                        );
+                    }
+                    if let Err(code) = require_home(json) {
+                        return code;
+                    }
+                    cmd_config_show(json)
+                }
+                "set" => {
+                    let Some(&key) = sub_rest.first() else {
+                        return emit_error(
+                            "Usage: lr config set <interval|max-versions|exclusions|auto-restore> ...",
+                            EXIT_USAGE,
+                            json,
+                        );
+                    };
+                    let key_rest = &sub_rest[1..];
+                    match key {
+                        "interval" => {
+                            if key_rest.len() != 1 {
+                                return emit_error(
+                                    "Usage: lr config set interval <minutes> [--json]",
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            }
+                            let Ok(mins) = key_rest[0].trim().parse::<i32>() else {
+                                return emit_error(
+                                    &format!(
+                                        "Invalid interval '{}' (must be an integer from 1 to 44640).",
+                                        key_rest[0]
+                                    ),
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            };
+                            if !(1..=44640).contains(&mins) {
+                                return emit_error(
+                                    "Interval must be between 1 and 44640 minutes (31 days max).",
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            }
+                            if let Err(code) = require_home(json) {
+                                return code;
+                            }
+                            cmd_config_set_interval(mins, json)
+                        }
+                        "max-versions" => {
+                            if key_rest.len() != 1 {
+                                return emit_error(
+                                    "Usage: lr config set max-versions <n> [--json]",
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            }
+                            let Ok(n) = key_rest[0].trim().parse::<i32>() else {
+                                return emit_error(
+                                    &format!(
+                                        "Invalid max-versions '{}' (must be an integer >= 1).",
+                                        key_rest[0]
+                                    ),
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            };
+                            if n < 1 {
+                                return emit_error(
+                                    "Max versions must be 1 or more.",
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            }
+                            if let Err(code) = require_home(json) {
+                                return code;
+                            }
+                            cmd_config_set_max_versions(n, json)
+                        }
+                        "exclusions" => {
+                            if key_rest.len() != 1 {
+                                return emit_error(
+                                    "Usage: lr config set exclusions <a,b,c> [--json]",
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            }
+                            if let Err(code) = require_home(json) {
+                                return code;
+                            }
+                            let names: Vec<String> = key_rest[0]
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            cmd_config_set_exclusions(names, json)
+                        }
+                        "auto-restore" => {
+                            let mut pos = Vec::new();
+                            let mut dd = false;
+                            for &t in key_rest {
+                                if !dd && t == "--" {
+                                    dd = true;
+                                    continue;
+                                }
+                                if !dd && t.starts_with('-') {
+                                    return emit_error(
+                                        &format!(
+                                            "Unknown option '{}' for 'config set auto-restore'. Usage: lr config set auto-restore <target> on|off [--json]",
+                                            t
+                                        ),
+                                        EXIT_USAGE,
+                                        json,
+                                    );
+                                }
+                                pos.push(t);
+                            }
+                            if pos.len() != 2 {
+                                return emit_error(
+                                    "Usage: lr config set auto-restore <target> on|off [--json]",
+                                    EXIT_USAGE,
+                                    json,
+                                );
+                            }
+                            let enabled = match pos[1].to_ascii_lowercase().as_str() {
+                                "on" => true,
+                                "off" => false,
+                                other => {
+                                    return emit_error(
+                                        &format!(
+                                            "Invalid value '{}' for auto-restore (expected 'on' or 'off').",
+                                            other
+                                        ),
+                                        EXIT_USAGE,
+                                        json,
+                                    );
+                                }
+                            };
+                            if let Err(code) = require_home(json) {
+                                return code;
+                            }
+                            cmd_config_set_auto_restore(pos[0], enabled, json)
+                        }
+                        other => emit_error(
+                            &format!(
+                                "Unknown config setting '{}'. Expected: interval, max-versions, exclusions, auto-restore.",
+                                other
+                            ),
+                            EXIT_USAGE,
+                            json,
+                        ),
+                    }
+                }
+                "export" => {
+                    let mut pos = Vec::new();
+                    let mut dd = false;
+                    for &t in sub_rest {
+                        if !dd && t == "--" {
+                            dd = true;
+                            continue;
+                        }
+                        if !dd && t.starts_with('-') {
+                            return emit_error(
+                                &format!(
+                                    "Unknown option '{}' for 'config export'. Usage: lr config export <file> [--json]",
+                                    t
+                                ),
+                                EXIT_USAGE,
+                                json,
+                            );
+                        }
+                        pos.push(t);
+                    }
+                    if pos.len() != 1 {
+                        return emit_error(
+                            "Usage: lr config export <file> [--json]",
+                            EXIT_USAGE,
+                            json,
+                        );
+                    }
+                    if let Err(code) = require_home(json) {
+                        return code;
+                    }
+                    cmd_config_export(pos[0], json)
+                }
+                "import" => {
+                    let mut pos = Vec::new();
+                    let mut dd = false;
+                    for &t in sub_rest {
+                        if !dd && t == "--" {
+                            dd = true;
+                            continue;
+                        }
+                        if !dd && t.starts_with('-') {
+                            return emit_error(
+                                &format!(
+                                    "Unknown option '{}' for 'config import'. Usage: lr config import <file> [--yes] [--json]",
+                                    t
+                                ),
+                                EXIT_USAGE,
+                                json,
+                            );
+                        }
+                        pos.push(t);
+                    }
+                    if pos.len() != 1 {
+                        return emit_error(
+                            "Usage: lr config import <file> [--yes] [--json]",
+                            EXIT_USAGE,
+                            json,
+                        );
+                    }
+                    if let Err(code) = require_home(json) {
+                        return code;
+                    }
+                    cmd_config_import(pos[0], yes, json)
+                }
+                other => emit_error(
+                    &format!(
+                        "Unknown config subcommand '{}'. Usage: lr config <show|set|export|import>",
+                        other
+                    ),
+                    EXIT_USAGE,
+                    json,
+                ),
+            }
+        }
+        "scan" => {
+            let mut add = false;
+            for &t in rest {
+                if t == "--add" {
+                    add = true;
+                } else {
+                    return emit_error(
+                        &format!(
+                            "Unexpected argument '{}' for 'scan'. Usage: lr scan [--add] [--yes] [--json]",
+                            t
+                        ),
+                        EXIT_USAGE,
+                        json,
+                    );
+                }
+            }
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            if add {
+                cmd_scan_add(yes, json, quiet)
+            } else {
+                cmd_scan(json)
+            }
         }
         other => emit_error(
             &format!("Unknown command '{}'. Run 'lr help' for available commands.", other),
@@ -436,9 +1086,34 @@ fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
             summary: "List configured folders with backup size, age, version count, and waiting state",
         },
         JsonHelpCommand {
+            name: "add",
+            usage: "lr add <path> [--no-sync] [--no-ar]",
+            summary: "Protect a folder and optionally back it up immediately",
+        },
+        JsonHelpCommand {
+            name: "remove",
+            usage: "lr remove <target> [--delete-backup]",
+            summary: "Stop protecting a folder (local files stay; backup kept unless --delete-backup)",
+        },
+        JsonHelpCommand {
+            name: "sync",
+            usage: "lr sync [target] [--force]",
+            summary: "Back up all protected folders, or one folder",
+        },
+        JsonHelpCommand {
             name: "versions",
             usage: "lr versions <target> [--json]",
             summary: "List saved snapshot versions for a configured folder",
+        },
+        JsonHelpCommand {
+            name: "scan",
+            usage: "lr scan [--add]",
+            summary: "Scan the PC for unprotected game save folders (optionally add & back up)",
+        },
+        JsonHelpCommand {
+            name: "repair",
+            usage: "lr repair <target> <new-path>",
+            summary: "Point a moved or missing folder to its new path",
         },
         JsonHelpCommand {
             name: "log",
@@ -447,13 +1122,8 @@ fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
         },
         JsonHelpCommand {
             name: "config",
-            usage: "lr config show [--json]",
-            summary: "Show current configuration settings",
-        },
-        JsonHelpCommand {
-            name: "scan",
-            usage: "lr scan [--json]",
-            summary: "Scan the PC for unprotected game save folders (read-only)",
+            usage: "lr config <show|set|export|import>",
+            summary: "Show, update, export, or import configuration settings",
         },
         JsonHelpCommand {
             name: "help",
@@ -486,7 +1156,8 @@ fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
 
     let options = vec![
         "--json        Output a single valid JSON value on stdout",
-        "--quiet, -q   Suppress non-essential output",
+        "--yes, -y     Skip confirmations",
+        "--quiet, -q   Suppress progress lines and non-essential output",
         "--help, -h    Show help",
         "--version, -V Show version",
     ];
@@ -766,6 +1437,490 @@ fn cmd_scan(json: bool) -> i32 {
     }
     write_stdout(&out);
     EXIT_OK
+}
+
+fn cmd_add(raw_path: &str, sync_now: bool, auto_restore: bool, json: bool, quiet: bool) -> i32 {
+    let progress = if sync_now {
+        Some(ProgressPrinter::start(quiet, json))
+    } else {
+        None
+    };
+    let res = ops::add_folder(raw_path, auto_restore, false, sync_now);
+    drop(progress);
+
+    let res = match res {
+        Ok(r) => r,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+
+    if res.already_tracked {
+        if json {
+            emit_json(&JsonAdd {
+                path: res.path,
+                name: res.name,
+                already_tracked: true,
+                auto_restore: res.auto_restore,
+                synced: false,
+                sync_ok: None,
+                message: res.message,
+                error: None,
+                exit_code: EXIT_OK,
+            });
+        } else {
+            write_stdout(&format!("{}\n", res.message));
+        }
+        return EXIT_OK;
+    }
+
+    if !sync_now {
+        if json {
+            emit_json(&JsonAdd {
+                path: res.path,
+                name: res.name,
+                already_tracked: false,
+                auto_restore: res.auto_restore,
+                synced: false,
+                sync_ok: None,
+                message: res.message,
+                error: None,
+                exit_code: EXIT_OK,
+            });
+        } else {
+            write_stdout(&format!(
+                "Added '{}' ({}) — not backed up yet (--no-sync).\n",
+                res.name, res.path
+            ));
+        }
+        return EXIT_OK;
+    }
+
+    if res.sync_ok {
+        if json {
+            emit_json(&JsonAdd {
+                path: res.path,
+                name: res.name,
+                already_tracked: false,
+                auto_restore: res.auto_restore,
+                synced: true,
+                sync_ok: Some(true),
+                message: res.message,
+                error: None,
+                exit_code: EXIT_OK,
+            });
+        } else {
+            write_stdout(&format!("Added and backed up '{}' ({}).\n", res.name, res.path));
+        }
+        EXIT_OK
+    } else {
+        let err_text = format!(
+            "Added '{}' ({}) to the list, but it is NOT backed up yet: {}",
+            res.name, res.path, res.message
+        );
+        if json {
+            emit_json(&JsonAdd {
+                path: res.path,
+                name: res.name,
+                already_tracked: false,
+                auto_restore: res.auto_restore,
+                synced: false,
+                sync_ok: Some(false),
+                message: res.message,
+                error: Some(err_text),
+                exit_code: EXIT_ERR,
+            });
+        } else {
+            write_stderr_line(&err_text);
+        }
+        EXIT_ERR
+    }
+}
+
+fn cmd_remove(target: &str, delete_backup: bool, yes: bool, json: bool) -> i32 {
+    let resolved_target = if delete_backup {
+        // Resolve the target FIRST: unreadable list, unknown target, or ambiguous
+        // leaf name all exit 1 before asking, and the prompt shows the exact full path.
+        let (full_path, _name) = match ops::resolve_folder_path(target) {
+            Ok(v) => v,
+            Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+        };
+        if let Err(code) = require_confirmation(
+            &format!("Remove '{}' and permanently delete its backup files?", full_path),
+            "delete backup files",
+            yes,
+            json,
+        ) {
+            return code;
+        }
+        full_path
+    } else {
+        target.to_string()
+    };
+
+    let res = match ops::remove_folder(&resolved_target, delete_backup) {
+        Ok(r) => r,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+
+    if json {
+        emit_json(&JsonRemove {
+            path: res.path,
+            name: res.name,
+            had_backup: res.had_backup,
+            backup_deleted: res.backup_deleted,
+            message: res.message,
+            exit_code: EXIT_OK,
+        });
+    } else {
+        write_stdout(&format!("{}\n", res.message));
+    }
+    EXIT_OK
+}
+
+fn cmd_sync(target: Option<&str>, force: bool, json: bool, quiet: bool) -> i32 {
+    let progress = ProgressPrinter::start(quiet, json);
+    let report = ops::sync(target, force);
+    drop(progress);
+
+    let report = match report {
+        Ok(r) => r,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+
+    if report.aborted
+        && report.results.len() == 1
+        && report.results[0].name == "junction-config.json"
+    {
+        return emit_error(&report.results[0].message, EXIT_ERR, json);
+    }
+
+    let exit_code = if !report.aborted && report.fail_count == 0 && report.skipped_count == 0 {
+        EXIT_OK
+    } else {
+        EXIT_ERR
+    };
+
+    if json {
+        emit_json(&JsonSync {
+            results: report.results,
+            ok_count: report.ok_count,
+            restored_count: report.restored_count,
+            skipped_count: report.skipped_count,
+            fail_count: report.fail_count,
+            aborted: report.aborted,
+            exit_code,
+        });
+        return exit_code;
+    }
+
+    if report.results.is_empty() {
+        write_stdout("No folders configured.\n");
+        return exit_code;
+    }
+
+    let mut out = String::new();
+    for r in &report.results {
+        let tag = match r.outcome.as_str() {
+            "ok" => "[OK]      ",
+            "restored" => "[RESTORED]",
+            "skipped" => "[SKIPPED] ",
+            _ => "[FAILED]  ",
+        };
+        let detail = if r.message.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", r.message)
+        };
+        out.push_str(&format!("  {} {}{} ({})\n", tag, r.name, detail, r.path));
+    }
+    if report.aborted {
+        out.push_str(&format!(
+            "Sync aborted: {} ok, {} restored, {} skipped, {} failed.\n",
+            report.ok_count, report.restored_count, report.skipped_count, report.fail_count
+        ));
+    } else {
+        out.push_str(&format!(
+            "Sync finished: {} ok, {} restored, {} skipped, {} failed.\n",
+            report.ok_count, report.restored_count, report.skipped_count, report.fail_count
+        ));
+    }
+    write_stdout(&out);
+    exit_code
+}
+
+fn cmd_repair(target: &str, new_path: &str, json: bool) -> i32 {
+    let res = match ops::repair_folder(target, new_path) {
+        Ok(r) => r,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+    let name = ops::leaf_name(&res.new_path);
+    if json {
+        emit_json(&JsonRepair {
+            name,
+            old_path: res.old_path,
+            new_path: res.new_path,
+            exit_code: EXIT_OK,
+        });
+    } else {
+        write_stdout(&format!(
+            "Repaired '{}': {} -> {}\n",
+            name, res.old_path, res.new_path
+        ));
+    }
+    EXIT_OK
+}
+
+fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
+    let found = match ops::try_scan_games() {
+        Ok(f) => f,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+
+    if found.is_empty() {
+        if json {
+            emit_json(&JsonScanAdd {
+                count: 0,
+                found: vec![],
+                results: vec![],
+                added_count: 0,
+                fail_count: 0,
+                exit_code: EXIT_OK,
+            });
+        } else {
+            write_stdout("No new game save locations found.\n");
+        }
+        return EXIT_OK;
+    }
+
+    // Section 6: show the found list first before asking.
+    if !json {
+        let mut preview = format!(
+            "Found {} game save {}:\n",
+            found.len(),
+            if found.len() == 1 { "location" } else { "locations" }
+        );
+        for f in &found {
+            preview.push_str(&format!(
+                "  {}  [{}]\n    {}\n",
+                f.name, f.reason, f.protect_path
+            ));
+        }
+        write_stdout(&preview);
+    }
+
+    if let Err(code) = require_confirmation(
+        &format!(
+            "Add and back up {} game save {}?",
+            found.len(),
+            if found.len() == 1 { "folder" } else { "folders" }
+        ),
+        "add scanned game save folders",
+        yes,
+        json,
+    ) {
+        return code;
+    }
+
+    let progress = ProgressPrinter::start(quiet, json);
+    let mut results = Vec::with_capacity(found.len());
+    let mut added_count = 0usize;
+    let mut fail_count = 0usize;
+
+    for f in &found {
+        match ops::add_folder(&f.protect_path, true, true, true) {
+            Ok(r) if r.sync_ok => {
+                added_count += 1;
+                results.push(JsonScanAddItem {
+                    name: r.name,
+                    path: r.path,
+                    added: true,
+                    backed_up: r.synced || r.already_tracked,
+                    message: r.message,
+                });
+            }
+            Ok(r) => {
+                fail_count += 1;
+                results.push(JsonScanAddItem {
+                    name: r.name,
+                    path: r.path,
+                    added: true,
+                    backed_up: false,
+                    message: format!("added to list, NOT backed up yet: {}", r.message),
+                });
+            }
+            Err(err) => {
+                fail_count += 1;
+                results.push(JsonScanAddItem {
+                    name: f.name.clone(),
+                    path: f.protect_path.clone(),
+                    added: false,
+                    backed_up: false,
+                    message: err,
+                });
+            }
+        }
+    }
+    drop(progress);
+
+    let exit_code = if fail_count == 0 { EXIT_OK } else { EXIT_ERR };
+    if json {
+        emit_json(&JsonScanAdd {
+            count: found.len(),
+            found,
+            results,
+            added_count,
+            fail_count,
+            exit_code,
+        });
+    } else {
+        let mut out = String::new();
+        for item in &results {
+            let tag = if item.backed_up { "[OK]    " } else { "[FAILED]" };
+            out.push_str(&format!(
+                "  {} {} — {} ({})\n",
+                tag, item.name, item.message, item.path
+            ));
+        }
+        out.push_str(&format!(
+            "Scan add finished: {} backed up, {} failed.\n",
+            added_count, fail_count
+        ));
+        write_stdout(&out);
+    }
+    exit_code
+}
+
+fn cmd_config_set_interval(minutes: i32, json: bool) -> i32 {
+    match ops::set_interval(minutes, true) {
+        Ok((m, true)) => {
+            if json {
+                emit_json(&JsonSetInterval {
+                    setting: "interval",
+                    sync_interval_minutes: m,
+                    task_registered: true,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                write_stdout(&format!("Sync interval set to {} minute(s).\n", m));
+            }
+            EXIT_OK
+        }
+        Ok((_, false)) => emit_error(
+            "Failed to register the scheduled task — interval NOT applied.",
+            EXIT_ERR,
+            json,
+        ),
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+fn cmd_config_set_max_versions(n: i32, json: bool) -> i32 {
+    match ops::set_max_versions(n) {
+        Ok(val) => {
+            if json {
+                emit_json(&JsonSetMaxVersions {
+                    setting: "max_versions",
+                    max_versions: val,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                write_stdout(&format!("Max versions set to {}.\n", val));
+            }
+            EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+fn cmd_config_set_exclusions(names: Vec<String>, json: bool) -> i32 {
+    match ops::set_exclusions(names) {
+        Ok(cleaned) => {
+            if json {
+                emit_json(&JsonSetExclusions {
+                    setting: "exclusions",
+                    excluded_names: cleaned,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                let display = if cleaned.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    cleaned.join(", ")
+                };
+                write_stdout(&format!("Exclusions set to: {}.\n", display));
+            }
+            EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+fn cmd_config_set_auto_restore(target: &str, enabled: bool, json: bool) -> i32 {
+    match ops::set_auto_restore(target, enabled) {
+        Ok((path, val)) => {
+            let name = ops::leaf_name(&path);
+            if json {
+                emit_json(&JsonSetAutoRestore {
+                    setting: "auto_restore",
+                    name,
+                    path,
+                    auto_restore: val,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                write_stdout(&format!(
+                    "Auto-restore for '{}' set to {}.\n",
+                    name,
+                    if val { "on" } else { "off" }
+                ));
+            }
+            EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+fn cmd_config_export(file: &str, json: bool) -> i32 {
+    match ops::export_config(Path::new(file)) {
+        Ok(count) => {
+            if json {
+                emit_json(&JsonConfigFile {
+                    file: file.to_string(),
+                    folder_count: count,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                write_stdout(&format!("Exported {} folder(s) to {}.\n", count, file));
+            }
+            EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+fn cmd_config_import(file: &str, yes: bool, json: bool) -> i32 {
+    if let Err(code) = require_confirmation(
+        &format!("Replace current folder list with '{}'?", file),
+        "import configuration",
+        yes,
+        json,
+    ) {
+        return code;
+    }
+    match ops::import_config(Path::new(file)) {
+        Ok(count) => {
+            if json {
+                emit_json(&JsonConfigFile {
+                    file: file.to_string(),
+                    folder_count: count,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                write_stdout(&format!("Imported {} folder(s) from {}.\n", count, file));
+            }
+            EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
 }
 
 // ==================== FORMATTERS ====================

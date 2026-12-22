@@ -104,6 +104,23 @@ pub struct PairLock {
     _handle: windows_sys::Win32::Foundation::HANDLE, // kept alive, released on drop/death
 }
 
+/// Returns `default_ms` in production. In debug builds (isolated CLI tests where
+/// `LRGEX_RESTORE_HOME` is set), allows capping the lock wait via
+/// `LRGEX_TEST_LOCK_TIMEOUT_MS` so real-exe lock contention tests stay fast.
+pub fn effective_lock_timeout_ms(default_ms: u32) -> u32 {
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+            if let Ok(v) = std::env::var("LRGEX_TEST_LOCK_TIMEOUT_MS") {
+                if let Ok(ms) = v.trim().parse::<u32>() {
+                    return ms.min(default_ms);
+                }
+            }
+        }
+    }
+    default_ms
+}
+
 /// Acquire the global mutation lock. Waits up to `timeout_ms` for a concurrent
 /// operation to finish. Returns None if still busy (caller reports/aborts —
 /// NEVER proceeds without the lock).
@@ -1522,7 +1539,7 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
     }
 
     // C3: hold the global mutation lock for the whole operation.
-    let _pair_lock = match acquire_pair_lock(60_000) {
+    let _pair_lock = match acquire_pair_lock(effective_lock_timeout_ms(60_000)) {
         Some(l) => l,
         None => return (false, "another LRGEX operation is running — try again in a moment".into()),
     };
@@ -2009,7 +2026,37 @@ pub fn interval_xml(minutes: i64) -> String {
     s
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TASK_REGISTER_RESULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_task_register_result(val: Option<bool>) {
+    TEST_TASK_REGISTER_RESULT.with(|c| c.set(val));
+}
+
 pub fn register_sync_task(interval_minutes: i32) -> bool {
+    #[cfg(test)]
+    {
+        if let Some(res) = TEST_TASK_REGISTER_RESULT.with(|c| c.get()) {
+            return res;
+        }
+        if config::has_test_home_override() {
+            return true;
+        }
+    }
+    // In debug builds (isolated CLI tests with `LRGEX_RESTORE_HOME` set), never
+    // touch the host PC's real Windows Task Scheduler entry.
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+            return !matches!(
+                std::env::var("LRGEX_TEST_TASK_REGISTER").as_deref(),
+                Ok("fail")
+            );
+        }
+    }
     let home = match config::canonical_home() {
         Some(h) => h,
         None => return false,

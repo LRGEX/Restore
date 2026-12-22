@@ -130,12 +130,16 @@ pub fn find_game_saves(existing: &[String]) -> Vec<FoundSave> {
     let push = |found: PathBuf, base: &Path, reason: &str, out: &mut Vec<FoundSave>| {
         let protect = protection_level(&found, base);
         if protect.to_string_lossy().is_empty() { return; }
-        // Overlap check: skip anything equal to / inside / containing an
-        // existing junction (nested protection is a trap, not a feature).
-        let pl = protect.to_string_lossy().to_lowercase().replace('/', "\\");
+        // Overlap check: normalize 8.3 short paths before comparing so already-protected
+        // folders are never re-offered when USERPROFILE/TEMP uses short names (e.g. RUNNER~1).
+        let pl = crate::pathutil::expand_short_path(&protect.to_string_lossy())
+            .to_lowercase()
+            .replace('/', "\\");
         let pl = pl.trim_end_matches('\\');
         for ex in existing {
-            let el = ex.to_lowercase().replace('/', "\\");
+            let el = crate::pathutil::expand_short_path(ex)
+                .to_lowercase()
+                .replace('/', "\\");
             let el = el.trim_end_matches('\\');
             if pl == el || pl.starts_with(&format!("{}\\", el)) || el.starts_with(&format!("{}\\", pl)) {
                 return; // overlaps a protected folder
@@ -145,6 +149,26 @@ pub fn find_game_saves(existing: &[String]) -> Vec<FoundSave> {
         if out.iter().any(|f| f.protect == protect) { return; }
         out.push(FoundSave { protect, found, reason: reason.to_string() });
     };
+
+    // In debug builds (isolated CLI tests with `LRGEX_RESTORE_HOME` + `LRGEX_TEST_SCAN_PROFILE`),
+    // scan only the synthetic profile directory without touching real user/Steam folders.
+    #[cfg(debug_assertions)]
+    {
+        if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+            if let Ok(test_profile) = std::env::var("LRGEX_TEST_SCAN_PROFILE") {
+                let my_games = PathBuf::from(test_profile).join("Documents").join("My Games");
+                if let Ok(entries) = std::fs::read_dir(&my_games) {
+                    for e in entries.flatten() {
+                        let game_dir = e.path();
+                        if game_dir.is_dir() && dir_nonempty(&game_dir) {
+                            push(game_dir.clone(), &game_dir, "Documents/My Games", &mut out);
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+    }
 
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let docs = std::env::var("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")).unwrap_or_default();
