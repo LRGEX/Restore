@@ -1318,8 +1318,9 @@ pub fn run() {
                                     .show();
                             }
                             Err(err) => {
+                                let title = if err.contains("sync is running") { "Busy" } else { "Error" };
                                 rfd::MessageDialog::new()
-                                    .set_title("Busy")
+                                    .set_title(title)
                                     .set_description(&err)
                                     .set_buttons(rfd::MessageButtons::Ok)
                                     .show();
@@ -2076,7 +2077,8 @@ pub fn run() {
         let unread_notified_tick = unread_notified.clone();
         // v1.6.1 self-heal state: (heal_tried, heal_running) — one attempt per launch.
         let heal_state = std::sync::Arc::new(std::sync::Mutex::new((false, false)));
-        let mut last_cfg_state: Option<(bool, usize)> = Some((cfg0.unread, cfg0.junctions.len()));
+        let mut last_cfg_state: Option<(bool, u64)> =
+            Some((cfg0.unread, config::config_state_fingerprint(&cfg0)));
         let mut spin: usize = 0;
         progress_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(500), move || {
             let Some(a) = w.upgrade() else { return };

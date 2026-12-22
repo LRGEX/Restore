@@ -410,17 +410,47 @@ pub fn home_has_backups(home_dir: &Path) -> bool {
     false
 }
 
+/// Lightweight fingerprint of user-visible config state (paths, auto-restore,
+/// game flag, waiting state, and settings) so the open GUI window refreshes
+/// whenever the CLI or another process modifies any entry — even when the
+/// number of folders stays the same (e.g. `repair`, `config set auto-restore`,
+/// or `config import`).
+pub fn config_state_fingerprint(cfg: &Config) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    feed(&cfg.sync_interval_minutes.to_le_bytes());
+    feed(&cfg.max_versions.to_le_bytes());
+    feed(&(cfg.excluded_names.len() as u64).to_le_bytes());
+    for ex in &cfg.excluded_names {
+        feed(ex.as_bytes());
+    }
+    feed(&(cfg.junctions.len() as u64).to_le_bytes());
+    for j in &cfg.junctions {
+        feed(j.source_path.as_bytes());
+        feed(&[u8::from(j.auto_restore), u8::from(j.is_game)]);
+        feed(&j.waiting_since.unwrap_or(0).to_le_bytes());
+    }
+    h
+}
+
 /// Lightweight read-only peek for the GUI 500ms refresh timer (no healing, no
-/// writes, no log lines): returns `(is_unread, folder_count)`.
-pub fn peek_config_state() -> (bool, usize) {
+/// writes, no log lines): returns `(is_unread, fingerprint)`.
+pub fn peek_config_state() -> (bool, u64) {
     let path = config_path();
     let primary_state = read_primary_config(&path);
     if let PrimaryReadState::Ok(cfg, _) = primary_state {
-        return (false, cfg.junctions.len());
+        return (false, config_state_fingerprint(&cfg));
     }
     let bak = path.with_file_name("junction-config.json.bak");
     if let Some((cfg, _)) = parse_config_file(&bak) {
-        return (false, cfg.junctions.len());
+        return (false, config_state_fingerprint(&cfg));
     }
     let home_dir = script_dir();
     if !matches!(primary_state, PrimaryReadState::Missing)
@@ -429,7 +459,7 @@ pub fn peek_config_state() -> (bool, usize) {
     {
         (true, 0)
     } else {
-        (false, 0)
+        (false, config_state_fingerprint(&Config::default()))
     }
 }
 

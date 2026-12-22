@@ -146,6 +146,23 @@ pub fn find_game_saves(existing: &[String]) -> Vec<FoundSave> {
         out.push(FoundSave { protect, found, reason: reason.to_string() });
     };
 
+    // In isolated CLI tests (`LRGEX_RESTORE_HOME` + `LRGEX_TEST_SCAN_PROFILE`),
+    // scan only the synthetic profile directory without touching real user/Steam folders.
+    if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+        if let Ok(test_profile) = std::env::var("LRGEX_TEST_SCAN_PROFILE") {
+            let my_games = PathBuf::from(test_profile).join("Documents").join("My Games");
+            if let Ok(entries) = std::fs::read_dir(&my_games) {
+                for e in entries.flatten() {
+                    let game_dir = e.path();
+                    if game_dir.is_dir() && dir_nonempty(&game_dir) {
+                        push(game_dir.clone(), &game_dir, "Documents/My Games", &mut out);
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let docs = std::env::var("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")).unwrap_or_default();
 
