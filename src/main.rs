@@ -8,6 +8,7 @@ mod gui;
 mod update;
 mod gamescan;
 mod crashlog;
+mod ops;
 
 fn main() {
     // v1.6.2: crash forensics — stderr (runtime abort messages) into a file.
@@ -65,8 +66,7 @@ fn main() {
     }
     if !link_path.is_empty() {
         // Confirm before syncing (prevents accidental right-click)
-        let leaf = std::path::Path::new(&link_path)
-            .file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let leaf = ops::leaf_name(&link_path);
         let confirm = rfd::MessageDialog::new()
             .set_title("Sync Folder")
             .set_description(&format!("Sync '{}' to your backup?", leaf))
@@ -74,32 +74,28 @@ fn main() {
             .show() == rfd::MessageDialogResult::Yes;
         if !confirm { return; }
 
-        let mut cfg = config::load_config();
-        // L2: normalized dedup — see config::same_path (contracted vs expanded aware)
-        cfg.junctions.retain(|j| !config::same_path(&j.source_path, &link_path));
-        cfg.junctions.push(config::Junction { source_path: link_path.clone(), auto_restore: true, created: synclog::timestamp(), is_game: false, volume_id: None });
-        if !config::save_config(&cfg) {
-            rfd::MessageDialog::new()
-                .set_title("Error")
-                .set_description("Could not save the config (disk full or OneDrive lock?) — the folder was NOT added.")
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
-            return;
-        }
-        let (ok, reason) = sync::sync_pair_to_cloud(&link_path, &cfg.excluded_names, cfg.max_versions, true);
-        if ok {
-            crate::health::write_status(1, 0, 0, &[]);
-            rfd::MessageDialog::new()
-                .set_title("Sync Complete")
-                .set_description(&format!("'{}' backed up successfully.", leaf))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
-        } else {
-            rfd::MessageDialog::new()
-                .set_title("Sync Failed")
-                .set_description(&format!("Failed to back up '{}'.\n\nError: {}", leaf, reason))
-                .set_buttons(rfd::MessageButtons::Ok)
-                .show();
+        match ops::link_folder(&link_path) {
+            Ok(res) if res.sync_ok => {
+                rfd::MessageDialog::new()
+                    .set_title("Sync Complete")
+                    .set_description(&format!("'{}' backed up successfully.", res.name))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+            }
+            Ok(res) => {
+                rfd::MessageDialog::new()
+                    .set_title("Sync Failed")
+                    .set_description(&format!("Failed to back up '{}'.\n\nError: {}", res.name, res.message))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+            }
+            Err(err) => {
+                rfd::MessageDialog::new()
+                    .set_title("Error")
+                    .set_description(&err)
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+            }
         }
         return;
     }

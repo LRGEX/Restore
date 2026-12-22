@@ -91,6 +91,65 @@ fn sh_get_known_folder_path(folder_id: &GUID) -> Option<String> {
     }
 }
 
+/// Expand Windows 8.3 short path segments (e.g. `C:\Users\RUNNER~1\...` ->
+/// `C:\Users\runneradmin\...`) via `GetLongPathNameW` WITHOUT resolving
+/// symlinks/junctions or adding a `\\?\` prefix.
+/// Fast-path: returns `path` unchanged when it contains no `'~'`.
+/// If the leaf does not exist yet, resolves the longest existing ancestor and
+/// re-appends the remaining tail.
+pub fn expand_short_path(path: &str) -> String {
+    if !path.contains('~') {
+        return path.to_string();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(long) = win32_long_path(path) {
+            return long;
+        }
+        let p = std::path::Path::new(path);
+        let mut cur = p.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
+            tail.push(name);
+            if !cur.pop() {
+                break;
+            }
+            if cur.exists() {
+                if let Some(long_base) = win32_long_path(&cur.to_string_lossy()) {
+                    let mut out = std::path::PathBuf::from(long_base);
+                    for seg in tail.into_iter().rev() {
+                        out.push(seg);
+                    }
+                    return out.to_string_lossy().to_string();
+                }
+                break;
+            }
+        }
+    }
+    path.to_string()
+}
+
+#[cfg(windows)]
+fn win32_long_path(path: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if len == 0 || len >= needed {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
 // ==================== PATH NORMALIZATION ====================
 
 /// Normalize for comparison: lowercase, force backslashes, trim trailing separator.
@@ -164,11 +223,10 @@ pub fn expand(path: &str) -> String {
 
 // ==================== CONTRACT (absolute → portable) ====================
 
-/// Contract an absolute path to a portable form using env vars / known folders.
-/// Longest-prefix-first, boundary-aware (\ or end-of-string).
-/// Only contracts paths under the CURRENT user's profile / known folders.
-/// UNC paths, SUBST drives, custom paths → left unchanged.
-pub fn contract(path: &str) -> String {
+/// Contract an absolute path to a portable form using env vars / known folders,
+/// WITHOUT expanding 8.3 short path segments (exact 1.7.5 behavior; used when
+/// computing legacy 1.7.5 pair keys for short-path backup migration).
+pub fn contract_raw(path: &str) -> String {
     let normalized_path = normalize(path);
 
     // Build list of (token, normalized_actual_path) pairs
@@ -210,6 +268,14 @@ pub fn contract(path: &str) -> String {
 
     // No match — return as-is (UNC, SUBST, custom drive, etc.)
     path.to_string()
+}
+
+/// Contract an absolute path to a portable form using env vars / known folders.
+/// Expands Windows 8.3 short paths first so short paths like `RUNNER~1` or
+/// `PROGRA~2` contract cleanly to their portable tokens.
+pub fn contract(path: &str) -> String {
+    let long_path = expand_short_path(path);
+    contract_raw(&long_path)
 }
 
 

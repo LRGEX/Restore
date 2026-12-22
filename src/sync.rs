@@ -1378,6 +1378,16 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    // Never create a new-key backup dir while a 1.7.5 short-path migration is
+    // still blocked (would permanently prevent the old backup from moving).
+    if !config::ensure_short_path_migrated(source) {
+        crate::synclog::write(&format!(
+            "  [SKIP] {}  -  short-path backup migration blocked (locked), will retry next sync",
+            leaf
+        ));
+        return (false, "short-path backup migration blocked by lock — will retry next sync".into());
+    }
+
     // Backup paths
     let backup_7z = config::backup_file_for(source);
     let sidecar = config::sidecar_for(source);
@@ -1648,6 +1658,13 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
         let leaf = std::path::Path::new(path).file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        if config::has_pending_short_migration(path) {
+            failures.push((
+                path.clone(),
+                "short-path backup migration blocked by lock — retry when unlocked".into(),
+            ));
+            continue;
+        }
         // L-1: do NOT migrate here — restore_pair_from_cloud migrates under the
         // lock; an unlocked rename from the pre-check violates C3 and converges
         // to a redundant re-backup at best, a lost race at worst.
@@ -1667,7 +1684,7 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
 
         // 1. Backup archive exists (in any supported form)?
         if !restorable {
-            failures.push((leaf, "backup missing".into()));
+            failures.push((path.clone(), "backup missing".into()));
             continue;
         }
 
@@ -1681,7 +1698,7 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
                 .map(|_| header == [0x28, 0xb5, 0x2f, 0xfd])
                 .unwrap_or(false);
             if !valid_zstd {
-                failures.push((leaf, "backup archive is corrupt or incomplete".into()));
+                failures.push((path.clone(), "backup archive is corrupt or incomplete".into()));
                 continue;
             }
         }
@@ -1691,12 +1708,12 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
             let test = dest.join(".lrgex_write_test");
             match std::fs::File::create(&test) {
                 Ok(_) => { let _ = std::fs::remove_file(&test); true }
-                Err(e) => { failures.push((leaf, format!("write test failed: {}", e))); continue; }
+                Err(e) => { failures.push((path.clone(), format!("write test failed: {}", e))); continue; }
             }
         } else {
             match std::fs::create_dir_all(dest) {
                 Ok(_) => true,
-                Err(e) => { failures.push((leaf, format!("cannot create folder: {}", e))); continue; }
+                Err(e) => { failures.push((path.clone(), format!("cannot create folder: {}", e))); continue; }
             }
         };
         let _ = can_write;
@@ -1714,6 +1731,14 @@ pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
     let leaf = Path::new(source).file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+
+    if !config::ensure_short_path_migrated(source) {
+        crate::synclog::write(&format!(
+            "  [SKIP] {}  -  short-path backup migration blocked (locked), will retry when unlocked",
+            leaf
+        ));
+        return (false, "short-path backup migration blocked by lock — will retry when unlocked".into());
+    }
 
     // C2: migrate BEFORE resolving keyed paths — a fresh reinstall may run
     // restore before any sync ever fires (OneDrive carried the old leaf dirs).
@@ -1760,90 +1785,7 @@ pub fn robocopy_tree(src: &Path, dst: &str) -> (bool, String) {
 }
 
 pub fn sync_all_pairs() {
-    let cfg = config::load_config();
-    let mut ok = 0i32;
-    let mut fail = 0i32;
-    let mut restored = 0i32;
-    let mut lock_skipped = 0i32;
-    let mut restored_names: Vec<String> = vec![];
-
-    crate::synclog::write("------------------------------------------------------------");
-    crate::synclog::write(&format!("Sync cycle — {}", crate::crashlog::version_stamp()));
-    crate::synclog::write_progress("");
-
-    for j in &cfg.junctions {
-        let leaf = Path::new(&j.source_path).file_name()
-            .map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        // M-5: re-validate against the LIVE config each iteration — a GUI
-        // Remove mid-cycle must not let this stale snapshot resurrect the
-        // deleted pair's backup (multi-GB orphan the user was told was gone).
-        let live = config::load_config();
-        if !live.junctions.iter().any(|lj| config::same_path(&lj.source_path, &j.source_path)) {
-            crate::synclog::write(&format!("  [SKIP] {}  -  removed from config mid-cycle", leaf));
-            continue;
-        }
-        let missing = !Path::new(&j.source_path).exists() || is_dir_empty(&j.source_path);
-
-        if missing && j.auto_restore {
-            let (success, reason) = restore_pair_from_cloud(&j.source_path);
-            if success {
-                restored += 1;
-                restored_names.push(leaf.clone());
-                crate::synclog::write(&format!("  [RESTORE] {}  -  was missing, restored", leaf));
-                // Set migration marker so future syncs check for new game-created ID folders
-                set_migration_pending();
-                // Also try migration now (game might have already created new ID)
-                let mig = migrate_save_ids(Path::new(&j.source_path));
-                for m in &mig { crate::synclog::write(&format!("  [MIGRATE] {}", m)); }
-            } else if reason.contains("another LRGEX operation") {
-                // M-4: lock held by a concurrent GUI operation — skip, not fail
-                lock_skipped += 1;
-                crate::synclog::write(&format!("  [SKIP] {}  -  concurrent operation holds the lock", leaf));
-            } else {
-                fail += 1;
-                crate::synclog::write(&format!("  [FAIL] {}  -  restore failed", leaf));
-            }
-        } else {
-            crate::synclog::write_progress(&format!("Compressing {}...", leaf));
-            let (success, reason) = sync_pair_to_cloud(&j.source_path, &cfg.excluded_names, cfg.max_versions, false);
-            crate::synclog::write_progress("");
-            if success {
-                ok += 1;
-                crate::synclog::write(&format!("  [ OK ] {}", leaf));
-                // Only scan for migration if a restore happened recently (post-restore gate)
-                if migration_pending() {
-                    let mig = migrate_save_ids(Path::new(&j.source_path));
-                    for m in &mig { crate::synclog::write(&format!("  [MIGRATE] {}", m)); }
-                }
-            } else {
-                // M-4: lock-timeout is NOT a failure — a long GUI restore holding the
-                // global lock made every overlapping scheduled cycle report a
-                // false RED. Skip, don't fail.
-                if reason.contains("another LRGEX operation") {
-                    lock_skipped += 1;
-                    crate::synclog::write(&format!("  [SKIP] {}  -  concurrent operation holds the lock", leaf));
-                } else {
-                    fail += 1;
-                    crate::synclog::write(&format!("  [FAIL] {}  -  {}", leaf, reason));
-                }
-            }
-        }
-    }
-
-    // M-4: an all-skipped cycle (lock held by a long GUI restore) carries ZERO
-    // information — writing "0 folders protected" would overwrite a good status
-    // for up to a full interval. Keep the previous status instead.
-    if ok + restored + fail == 0 && lock_skipped > 0 {
-        crate::synclog::write(&format!("Done: all {} skipped (lock held) — previous status kept.", lock_skipped));
-        return;
-    }
-    crate::synclog::write(&format!("Done: {} compressed, {} restored, {} failed.", ok, restored, fail));
-    crate::health::write_status(ok + restored, fail, restored, &restored_names);
-    // INTERVAL-GUARD: only a REAL cycle (something attempted) stamps the marker —
-    // an all-skip cycle (lock held) must not defer the next scheduled run.
-    if ok + restored + fail > 0 {
-        config::write_last_sync_marker();
-    }
+    let _ = crate::ops::sync_all(false);
 }
 
 // ==================== RESTORE FROM SNAPSHOT ====================
@@ -2024,7 +1966,7 @@ pub fn clear_migration_pending() {
     let _ = std::fs::remove_file(config::data_dir().join("migration-pending"));
 }
 
-fn migration_pending() -> bool {
+pub fn migration_pending() -> bool {
     let marker = config::data_dir().join("migration-pending");
     if !marker.exists() { return false; }
     if let Ok(meta) = std::fs::metadata(&marker) {
