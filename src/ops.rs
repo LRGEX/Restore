@@ -533,11 +533,6 @@ pub fn try_status() -> Result<StatusReport, String> {
     Ok(build_status_report(&cfg))
 }
 
-pub fn status() -> StatusReport {
-    let cfg = config::load_config();
-    build_status_report(&cfg)
-}
-
 fn list_folders_basic_from_cfg(cfg: &mut Config, persist_is_game: bool) -> Vec<FolderInfo> {
     let mut cfg_changed = false;
 
@@ -652,12 +647,6 @@ pub fn try_list_report() -> Result<ListReport, String> {
         missing_source_count,
         folders,
     })
-}
-
-/// List all tracked folders with full live metadata (read-only, never saves `is_game`).
-pub fn list_folders() -> Vec<FolderInfo> {
-    let cfg = config::load_config();
-    list_folders_from_cfg(&cfg)
 }
 
 pub fn health_check() -> HealthCheckReport {
@@ -1188,6 +1177,36 @@ pub fn sync_one_pair(
     }
 }
 
+enum AutoRestoreOutcome {
+    Restored,
+    Skipped(String),
+    Failed(String),
+}
+
+/// Shared auto-restore + `sync.log` outcome logger used by both `sync_all` and
+/// `try_run_auto_restore` so success, lock/waiting skips, and the real failure
+/// reason are always logged the same way from one place.
+fn attempt_auto_restore_and_log(source_path: &str, leaf: &str) -> AutoRestoreOutcome {
+    let (success, reason) = sync::restore_pair_from_cloud(source_path);
+    if success {
+        synclog::write(&format!("  [RESTORE] {}  -  was missing, restored", leaf));
+        AutoRestoreOutcome::Restored
+    } else if reason.contains("another LRGEX operation")
+        || reason.contains("backup move is waiting on a file lock")
+    {
+        synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
+        AutoRestoreOutcome::Skipped(reason)
+    } else {
+        let detail = if reason.is_empty() {
+            "unknown error"
+        } else {
+            reason.as_str()
+        };
+        synclog::write(&format!("  [FAIL] {}  -  restore failed: {}", leaf, detail));
+        AutoRestoreOutcome::Failed(reason)
+    }
+}
+
 /// Sync all configured pairs — identical logic to scheduled `-sync`, with
 /// optional `force` override and structured `SyncReport` output.
 pub fn sync_all(force: bool) -> SyncReport {
@@ -1281,42 +1300,40 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
 
         let missing = !Path::new(&j.source_path).exists() || sync::is_dir_empty(&j.source_path);
         if missing && j.auto_restore {
-            let (success, reason) = sync::restore_pair_from_cloud(&j.source_path);
-            if success {
-                restored += 1;
-                restored_names.push(leaf.clone());
-                synclog::write(&format!("  [RESTORE] {}  -  was missing, restored", leaf));
-                sync::set_migration_pending();
-                let mig = sync::migrate_save_ids(Path::new(&j.source_path));
-                for m in &mig {
-                    synclog::write(&format!("  [MIGRATE] {}", m));
+            match attempt_auto_restore_and_log(&j.source_path, &leaf) {
+                AutoRestoreOutcome::Restored => {
+                    restored += 1;
+                    restored_names.push(leaf.clone());
+                    sync::set_migration_pending();
+                    let mig = sync::migrate_save_ids(Path::new(&j.source_path));
+                    for m in &mig {
+                        synclog::write(&format!("  [MIGRATE] {}", m));
+                    }
+                    results.push(SyncPairResult {
+                        name: leaf,
+                        path: j.source_path.clone(),
+                        outcome: "restored".into(),
+                        message: "was missing, restored from backup".into(),
+                    });
                 }
-                results.push(SyncPairResult {
-                    name: leaf,
-                    path: j.source_path.clone(),
-                    outcome: "restored".into(),
-                    message: "was missing, restored from backup".into(),
-                });
-            } else if reason.contains("another LRGEX operation")
-                || reason.contains("backup move is waiting on a file lock")
-            {
-                lock_skipped += 1;
-                synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
-                results.push(SyncPairResult {
-                    name: leaf,
-                    path: j.source_path.clone(),
-                    outcome: "skipped".into(),
-                    message: reason,
-                });
-            } else {
-                fail += 1;
-                synclog::write(&format!("  [FAIL] {}  -  restore failed", leaf));
-                results.push(SyncPairResult {
-                    name: leaf,
-                    path: j.source_path.clone(),
-                    outcome: "failed".into(),
-                    message: reason,
-                });
+                AutoRestoreOutcome::Skipped(reason) => {
+                    lock_skipped += 1;
+                    results.push(SyncPairResult {
+                        name: leaf,
+                        path: j.source_path.clone(),
+                        outcome: "skipped".into(),
+                        message: reason,
+                    });
+                }
+                AutoRestoreOutcome::Failed(reason) => {
+                    fail += 1;
+                    results.push(SyncPairResult {
+                        name: leaf,
+                        path: j.source_path.clone(),
+                        outcome: "failed".into(),
+                        message: reason,
+                    });
+                }
             }
         } else {
             synclog::write_progress(&format!("Compressing {}...", leaf));
@@ -1542,6 +1559,7 @@ where
 
 /// Headless `-autorestore` entry point returning `Err` when the folder list
 /// cannot be read (does nothing, writes no status or marker).
+/// Uses the same `attempt_auto_restore_and_log()` helper as `sync_all`.
 pub fn try_run_auto_restore() -> Result<usize, String> {
     let cfg = config::load_config();
     if cfg.unread {
@@ -1555,30 +1573,26 @@ pub fn try_run_auto_restore() -> Result<usize, String> {
         if !j.auto_restore {
             continue;
         }
+        let leaf = leaf_name(&j.source_path);
         if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
         {
             synclog::write(&format!(
-                "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping autorestore",
-                leaf_name(&j.source_path),
-                pm.old_key,
-                pm.new_key
+                "  [SKIP] {}  -  waiting for locked backup move ({} -> {})",
+                leaf, pm.old_key, pm.new_key
             ));
             continue;
         }
         let p = Path::new(&j.source_path);
         if !p.exists() || sync::is_dir_empty(&j.source_path) {
-            let (ok, _) = sync::restore_pair_from_cloud(&j.source_path);
-            if ok {
+            if matches!(
+                attempt_auto_restore_and_log(&j.source_path, &leaf),
+                AutoRestoreOutcome::Restored
+            ) {
                 restored += 1;
             }
         }
     }
     Ok(restored)
-}
-
-/// Headless `-autorestore` helper returning count restored (0 if aborted).
-pub fn run_auto_restore() -> usize {
-    try_run_auto_restore().unwrap_or(0)
 }
 
 pub fn restore(target: Option<&str>, all: bool) -> Result<RestoreReport, String> {
@@ -1735,27 +1749,6 @@ pub fn try_scan_games() -> Result<Vec<FoundSaveInfo>, String> {
         .collect())
 }
 
-pub fn scan_games() -> Vec<FoundSaveInfo> {
-    let existing: Vec<String> = config::load_config()
-        .junctions
-        .iter()
-        .map(|j| j.source_path.clone())
-        .collect();
-    gamescan::find_game_saves(&existing)
-        .into_iter()
-        .map(|f| FoundSaveInfo {
-            name: f
-                .protect
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            protect_path: f.protect.to_string_lossy().to_string(),
-            found_path: f.found.to_string_lossy().to_string(),
-            reason: f.reason,
-        })
-        .collect()
-}
-
 pub fn repair_folder(target: &str, new_raw_path: &str) -> Result<RepairResult, String> {
     repair_folder_with_timeout(target, new_raw_path, 10_000)
 }
@@ -1837,17 +1830,6 @@ pub fn try_get_config() -> Result<ConfigView, String> {
         folder_count: cfg.junctions.len(),
         right_click_enabled: is_rightclick_enabled(),
     })
-}
-
-pub fn get_config() -> ConfigView {
-    let cfg = config::load_config();
-    ConfigView {
-        sync_interval_minutes: cfg.sync_interval_minutes,
-        max_versions: cfg.max_versions,
-        excluded_names: cfg.excluded_names,
-        folder_count: cfg.junctions.len(),
-        right_click_enabled: is_rightclick_enabled(),
-    }
 }
 
 /// Update sync interval (1..=44640 minutes, matching Task Scheduler's 31-day cap).
@@ -2261,7 +2243,7 @@ mod tests {
         // Duplicate add is detected cleanly
         let dup = add_folder(&src.to_string_lossy(), false, false, false).expect("dup add");
         assert!(dup.already_tracked);
-        assert_eq!(list_folders().len(), 1);
+        assert_eq!(try_list_report().unwrap().folders.len(), 1);
 
         // Toggle auto-restore by leaf name
         let (_, ar1) = toggle_auto_restore("my_folder").expect("toggle 1");
@@ -2280,7 +2262,7 @@ mod tests {
             vec!["node_modules".to_string(), "tmp".to_string()]
         );
 
-        let view = get_config();
+        let view = try_get_config().unwrap();
         assert_eq!(view.sync_interval_minutes, 60);
         assert_eq!(view.max_versions, 5);
         assert_eq!(view.excluded_names, vec!["node_modules", "tmp"]);
@@ -2294,7 +2276,7 @@ mod tests {
         // Remove by leaf name
         let rem = remove_folder("my_folder", false).expect("remove");
         assert_eq!(rem.name, "my_folder");
-        assert_eq!(list_folders().len(), 0);
+        assert_eq!(try_list_report().unwrap().folders.len(), 0);
     }
 
     #[test]
@@ -3333,7 +3315,7 @@ mod tests {
 
         // 4. -autorestore (even if wrong_dir is empty) must skip and write NOTHING to wrong disk.
         std::fs::remove_file(wrong_dir.join("wrong.txt")).unwrap();
-        assert_eq!(run_auto_restore(), 0);
+        assert_eq!(try_run_auto_restore().unwrap(), 0);
         assert!(!wrong_dir.join("right.txt").exists(), "autorestore must never write to wrong disk");
     }
 
@@ -3578,15 +3560,15 @@ mod tests {
             "waiting folder must never be counted as protected: {}",
             h_under.label
         );
-        // ops::status & ops::list_folders expose waiting data from minute 1
-        let st_under = status();
+        // ops::try_status & ops::try_list_report expose waiting data from minute 1
+        let st_under = try_status().unwrap();
         assert_eq!(st_under.folder_count, 2);
         assert_eq!(st_under.backed_up_count, 1);
         assert_eq!(st_under.no_backup_count, 0);
         assert_eq!(st_under.waiting_count, 1);
         assert_eq!(st_under.overdue_waiting_count, 0);
         assert_eq!(st_under.waiting_folders[0].name, "WaitingSaves");
-        let listed = list_folders();
+        let listed = try_list_report().unwrap().folders;
         let w_entry = listed.iter().find(|f| f.name == "WaitingSaves").unwrap();
         assert!(w_entry.waiting_for_move);
         assert_eq!(w_entry.waiting_since, Some(t0));
@@ -3698,7 +3680,7 @@ mod tests {
         drop(lock_a);
         let cfg_partial = config::load_config();
         assert_eq!(cfg_partial.junctions[0].waiting_since, None);
-        assert_eq!(status().waiting_count, 1);
+        assert_eq!(try_status().unwrap().waiting_count, 1);
         let h_partial = health::evaluate_health(true, false);
         assert_eq!(h_partial.status, "GREEN");
         assert!(h_partial.label.contains("1 folder protected"), "got: {}", h_partial.label);
@@ -3706,7 +3688,7 @@ mod tests {
         // 2) Clear on REMOVE: remove FolderB while locked (config-only remove)
         let _ = remove_folder(&wait_b, false).expect("remove waiting folder");
         drop(lock_b);
-        assert_eq!(status().waiting_count, 0);
+        assert_eq!(try_status().unwrap().waiting_count, 0);
         let cfg_after_rem = config::load_config();
         assert_eq!(cfg_after_rem.junctions.len(), 1);
         assert_eq!(cfg_after_rem.junctions[0].waiting_since, None);
@@ -4403,6 +4385,55 @@ mod tests {
         assert_eq!(
             std::fs::read(th.home.join(".lrgex").join(archived)).unwrap(),
             bad_utf8
+        );
+    }
+
+    #[test]
+    fn test_auto_restore_logging_includes_real_reason_in_sync_all_and_try_run_auto_restore() {
+        let th = TempHome::new("autorestore_log_reason");
+
+        // 1. Missing folder with NO backup -> both sync_all and try_run_auto_restore must log
+        //    the real reason ("backup missing") instead of bare "restore failed" or silence.
+        let missing = th.sources.join("NoBackupSaves");
+        std::fs::create_dir_all(&missing).unwrap();
+        let _ = add_folder_config(&missing.to_string_lossy(), true, false).unwrap();
+        std::fs::remove_dir_all(&missing).unwrap();
+
+        let _ = std::fs::remove_file(synclog::log_path());
+        let rep = sync_all(true);
+        assert_eq!(rep.fail_count, 1);
+        let log_sync = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(
+            log_sync.contains("[FAIL] NoBackupSaves  -  restore failed: backup missing"),
+            "sync_all must log the real restore failure reason:\n{}",
+            log_sync
+        );
+
+        let _ = std::fs::remove_file(synclog::log_path());
+        assert_eq!(try_run_auto_restore().unwrap(), 0);
+        let log_ar_fail = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(
+            log_ar_fail.contains("[FAIL] NoBackupSaves  -  restore failed: backup missing"),
+            "try_run_auto_restore must log the real restore failure reason:\n{}",
+            log_ar_fail
+        );
+
+        // 2. Missing folder WITH a real backup -> try_run_auto_restore restores it and logs [RESTORE]
+        let restorable = th.sources.join("GoodSaves");
+        std::fs::create_dir_all(&restorable).unwrap();
+        std::fs::write(restorable.join("slot1.sav"), b"save-bytes").unwrap();
+        let _ = add_folder(&restorable.to_string_lossy(), true, false, true).unwrap();
+        let _ = remove_folder("NoBackupSaves", false).unwrap();
+        std::fs::remove_dir_all(&restorable).unwrap();
+
+        let _ = std::fs::remove_file(synclog::log_path());
+        assert_eq!(try_run_auto_restore().unwrap(), 1);
+        assert!(restorable.join("slot1.sav").exists());
+        let log_ar_ok = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(
+            log_ar_ok.contains("[RESTORE] GoodSaves  -  was missing, restored"),
+            "try_run_auto_restore must log [RESTORE] on success:\n{}",
+            log_ar_ok
         );
     }
 }
