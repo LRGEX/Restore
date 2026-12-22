@@ -58,22 +58,32 @@ fn main() {
         // restore_pair_from_cloud (acquire_pair_lock) — every entry point is
         // covered, not just this one.
         config::migrate_to_data_dir();
+        // Step 4a: never run cleanup, migration, or sync when the folder list cannot be read.
+        let cfg_guard = config::load_config();
+        if cfg_guard.unread {
+            synclog::write("[SYNC-ABORT] folder list cannot be read — sync skipped, nothing changed");
+            std::process::exit(1);
+        }
         config::ensure_versions_setup();
         // INTERVAL-GUARD: a scheduled fire while the previous cycle completed
         // less than one interval ago is a no-op (1-min interval + 4-min backup
         // no longer stacks waiting task instances). The pair lock still guards
         // truly concurrent runs; this guards rapid-fire re-fires.
-        let cfg_guard = config::load_config();
         if config::sync_completed_recently(cfg_guard.sync_interval_minutes as i64) {
             return;
         }
         sync::sweep_orphaned_temps(); // L7: headless machines never launch the GUI
-        sync::sweep_orphaned_restore_dirs(&config::load_config()); // M-5
-        sync::sync_all_pairs();
+        sync::sweep_orphaned_restore_dirs(&cfg_guard); // M-5
+        let report = ops::sync_all(false);
+        if report.aborted {
+            std::process::exit(1);
+        }
         return;
     }
     if auto_restore {
-        let _ = ops::run_auto_restore();
+        if ops::try_run_auto_restore().is_err() {
+            std::process::exit(1);
+        }
         return;
     }
     if !link_path.is_empty() {

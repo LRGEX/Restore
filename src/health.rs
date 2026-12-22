@@ -105,6 +105,15 @@ pub fn get_health() -> HealthResult {
 }
 
 pub(crate) fn evaluate_health(task_registered: bool, task_is_running: bool) -> HealthResult {
+    let cfg = crate::config::load_config();
+    if cfg.unread {
+        return HealthResult {
+            status: "RED".into(),
+            label: "⚠ Folder list can't be read — nothing changed".into(),
+            reason: String::new(),
+        };
+    }
+
     // 1. Task not registered = RED (sync will not run automatically)
     if !task_registered {
         return HealthResult {
@@ -123,7 +132,6 @@ pub(crate) fn evaluate_health(task_registered: bool, task_is_running: bool) -> H
         };
     }
 
-    let cfg = crate::config::load_config();
     let total = cfg.junctions.len();
 
     // 2.5. No folders added yet = truthful ready state (never fake "preparing first backup")
