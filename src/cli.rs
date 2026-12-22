@@ -115,14 +115,6 @@ struct JsonHelp<'a> {
 }
 
 #[derive(Serialize)]
-struct JsonList {
-    count: usize,
-    protected_count: usize,
-    waiting_count: usize,
-    folders: Vec<ops::FolderInfo>,
-}
-
-#[derive(Serialize)]
 struct JsonVersions {
     name: String,
     path: String,
@@ -441,12 +433,12 @@ fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
         JsonHelpCommand {
             name: "list",
             usage: "lr list [--json]",
-            summary: "List protected folders with backup size, age, version count, and waiting state",
+            summary: "List configured folders with backup size, age, version count, and waiting state",
         },
         JsonHelpCommand {
             name: "versions",
             usage: "lr versions <target> [--json]",
-            summary: "List saved snapshot versions for a protected folder",
+            summary: "List saved snapshot versions for a configured folder",
         },
         JsonHelpCommand {
             name: "log",
@@ -521,7 +513,10 @@ fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
 }
 
 fn cmd_status(json: bool) -> i32 {
-    let st = ops::status();
+    let st = match ops::try_status() {
+        Ok(st) => st,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
     if json {
         emit_json(&st);
         return EXIT_OK;
@@ -530,17 +525,10 @@ fn cmd_status(json: bool) -> i32 {
     let mut out = String::new();
     out.push_str(&format!("Health:       {} — {}\n", st.health_status, st.health_label));
     out.push_str(&format!("Home:         {}\n", st.home));
-    if st.waiting_count > 0 {
-        out.push_str(&format!(
-            "Folders:      {} protected, {} waiting ({} total)\n",
-            st.protected_count, st.waiting_count, st.folder_count
-        ));
-    } else {
-        out.push_str(&format!(
-            "Folders:      {} protected ({} total)\n",
-            st.protected_count, st.folder_count
-        ));
-    }
+    out.push_str(&format!(
+        "Folders:      {} total ({} backed up, {} no backup, {} waiting)\n",
+        st.folder_count, st.backed_up_count, st.no_backup_count, st.waiting_count
+    ));
     match &st.last_sync {
         Some(ts) => out.push_str(&format!(
             "Last sync:    {} ({} ok, {} failed)\n",
@@ -567,6 +555,16 @@ fn cmd_status(json: bool) -> i32 {
     ));
     out.push_str(&format!("Max versions: {}\n", st.max_versions));
 
+    if !st.missing_source_folders.is_empty() {
+        out.push_str(&format!(
+            "Missing source folders ({}):\n",
+            st.missing_source_count
+        ));
+        for m in &st.missing_source_folders {
+            out.push_str(&format!("  - {} — {}\n", m.name, m.path));
+        }
+    }
+
     if !st.waiting_folders.is_empty() {
         out.push_str("Waiting (not backed up — cloud drive is locking the backup):\n");
         for w in &st.waiting_folders {
@@ -586,41 +584,34 @@ fn cmd_status(json: bool) -> i32 {
 }
 
 fn cmd_list(json: bool, quiet: bool) -> i32 {
-    let folders = ops::list_folders();
-    let waiting_count = folders.iter().filter(|f| f.waiting_for_move).count();
-    let protected_count = folders.len().saturating_sub(waiting_count);
+    let report = match ops::try_list_report() {
+        Ok(r) => r,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
 
     if json {
-        emit_json(&JsonList {
-            count: folders.len(),
-            protected_count,
-            waiting_count,
-            folders,
-        });
+        emit_json(&report);
         return EXIT_OK;
     }
 
-    if folders.is_empty() {
+    if report.folders.is_empty() {
         if !quiet {
-            write_stdout("No protected folders.\n");
+            write_stdout("No folders configured.\n");
         }
         return EXIT_OK;
     }
 
     let mut out = String::new();
     if !quiet {
-        if waiting_count > 0 {
-            out.push_str(&format!(
-                "{} protected, {} waiting ({} total):\n",
-                protected_count,
-                waiting_count,
-                folders.len()
-            ));
-        } else {
-            out.push_str(&format!("{} protected:\n", protected_count));
-        }
+        out.push_str(&format!(
+            "{} total ({} backed up, {} no backup, {} waiting):\n",
+            report.folder_count,
+            report.backed_up_count,
+            report.no_backup_count,
+            report.waiting_count
+        ));
     }
-    for f in &folders {
+    for f in &report.folders {
         let ar = if f.auto_restore { "on" } else { "off" };
         let game = if f.is_game { "  game" } else { "" };
         if f.waiting_for_move {
@@ -630,25 +621,26 @@ fn cmd_list(json: bool, quiet: bool) -> i32 {
                 f.name, wait, ar, game, f.path
             ));
         } else {
-            let backup_info = if f.has_backup {
+            let backup_info = if f.has_backup == Some(true) {
                 let age = f
                     .backup_age_secs
                     .map(|s| format!("{} ago", format_duration(s)))
                     .unwrap_or_else(|| "unknown age".into());
+                let vc = f.version_count.unwrap_or(0);
                 format!(
                     "{}, {}, {} {}",
-                    format_bytes(f.backup_size_bytes),
+                    format_bytes(f.backup_size_bytes.unwrap_or(0)),
                     age,
-                    f.version_count,
-                    if f.version_count == 1 { "version" } else { "versions" }
+                    vc,
+                    if vc == 1 { "version" } else { "versions" }
                 )
             } else {
                 "no backup".into()
             };
-            let src = if f.source_exists {
-                "source OK"
-            } else {
-                "source MISSING"
+            let src = match f.source_exists {
+                Some(true) => "source OK",
+                Some(false) => "source MISSING",
+                None => "source unchecked",
             };
             out.push_str(&format!(
                 "  {}  [{} | {}]  auto-restore:{}{}\n    {}\n",
@@ -718,7 +710,10 @@ fn cmd_log(tail: usize, json: bool, quiet: bool) -> i32 {
 }
 
 fn cmd_config_show(json: bool) -> i32 {
-    let cfg = ops::get_config();
+    let cfg = match ops::try_get_config() {
+        Ok(c) => c,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
     if json {
         emit_json(&cfg);
         return EXIT_OK;
@@ -746,7 +741,10 @@ fn cmd_config_show(json: bool) -> i32 {
 }
 
 fn cmd_scan(json: bool) -> i32 {
-    let found = ops::scan_games();
+    let found = match ops::try_scan_games() {
+        Ok(f) => f,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
     if json {
         emit_json(&JsonScan {
             count: found.len(),

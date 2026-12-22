@@ -319,12 +319,26 @@ pub fn save_config(cfg: &Config) -> bool {
     }
 }
 
-/// Load config with path expansion and healing.
+/// Load config with path expansion and healing (GUI behavior: falls back to empty default on corrupt file).
 pub fn load_config() -> Config {
     load_config_from(&config_path())
 }
 
+/// Strict config load for CLI / ops callers that must never treat a damaged or
+/// unreadable `junction-config.json` as an empty folder list.
+/// - Fresh home with no config file yet -> `Ok(Config::default())`.
+/// - Corrupt/unreadable primary with a valid `.bak` -> recovers from `.bak`.
+/// - Existing config (or `.bak`) that cannot be read or parsed -> `Err(...)`
+///   without overwriting or deleting the damaged file.
+pub fn try_load_config() -> Result<Config, String> {
+    load_config_from_result(&config_path())
+}
+
 fn load_config_from(path: &Path) -> Config {
+    load_config_from_result(path).unwrap_or_default()
+}
+
+fn load_config_from_result(path: &Path) -> Result<Config, String> {
     let (mut cfg, raw) = match parse_config_file(path) {
         Some(ok) => ok,
         None => {
@@ -337,10 +351,14 @@ fn load_config_from(path: &Path) -> Config {
                     (recovered, clean)
                 }
                 None => {
-                    if path.exists() {
+                    if path.exists() || bak.exists() {
                         crate::synclog::write("[CONFIG-ERROR] junction-config.json AND .bak both corrupt — using empty default");
+                        return Err(format!(
+                            "Could not read or parse '{}' (and backup recovery failed). The damaged file was left untouched.",
+                            path.display()
+                        ));
                     }
-                    return Config::default();
+                    return Ok(Config::default());
                 }
             }
         }
@@ -464,7 +482,7 @@ fn load_config_from(path: &Path) -> Config {
         }
     }
 
-    cfg
+    Ok(cfg)
 }
 
 /// Check whether `dir` is an initialized LRGEX Restore home WITHOUT creating `.lrgex`.

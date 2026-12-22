@@ -433,13 +433,13 @@ fn test_all_read_commands_text_and_json_arabic_and_list_does_not_write_is_game()
     )
     .unwrap();
 
-    // 1. status (text & JSON)
+    // 1. status (text & JSON) — Docs + Arabic have backups, Skyrim has no backup yet
     let out = env.run(&["status"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stderr_utf8(&out), "");
     let txt = stdout_utf8(&out);
     assert!(txt.contains("Health:"));
-    assert!(txt.contains("3 protected (3 total)"));
+    assert!(txt.contains("3 total (2 backed up, 1 no backup, 0 waiting)"), "txt=\n{}", txt);
     assert!(txt.contains("2026-12-22 05:00:00 PM (3 ok, 0 failed)"));
 
     let out = env.run(&["status", "--json"]);
@@ -447,8 +447,11 @@ fn test_all_read_commands_text_and_json_arabic_and_list_does_not_write_is_game()
     let j = parse_single_json(&out);
     assert_eq!(j["initialized"], true);
     assert_eq!(j["folder_count"], 3);
-    assert_eq!(j["protected_count"], 3);
+    assert_eq!(j["backed_up_count"], 2);
+    assert_eq!(j["no_backup_count"], 1);
     assert_eq!(j["waiting_count"], 0);
+    assert_eq!(j["missing_source_count"], 0);
+    assert!(j.get("protected_count").is_none(), "protected_count must not exist in CLI JSON");
     assert_eq!(j["sync_interval_minutes"], 60);
     assert_eq!(j["max_versions"], 3);
     assert_eq!(j["last_ok"], 3);
@@ -459,6 +462,8 @@ fn test_all_read_commands_text_and_json_arabic_and_list_does_not_write_is_game()
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stderr_utf8(&out), "");
     let txt = stdout_utf8(&out);
+    assert!(txt.contains("3 total (2 backed up, 1 no backup, 0 waiting)"), "txt=\n{}", txt);
+    assert!(!txt.contains("protected"), "list must not print 'protected' as a count:\n{}", txt);
     assert!(txt.contains("Docs"));
     assert!(txt.contains("Skyrim"));
     assert!(txt.contains("ملفات الحفظ"));
@@ -466,12 +471,17 @@ fn test_all_read_commands_text_and_json_arabic_and_list_does_not_write_is_game()
     let out = env.run(&["list", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_single_json(&out);
-    assert_eq!(j["count"], 3);
-    assert_eq!(j["protected_count"], 3);
+    assert_eq!(j["folder_count"], 3);
+    assert_eq!(j["backed_up_count"], 2);
+    assert_eq!(j["no_backup_count"], 1);
     assert_eq!(j["waiting_count"], 0);
+    assert_eq!(j["missing_source_count"], 0);
+    assert!(j.get("protected_count").is_none(), "protected_count must not exist in CLI JSON");
     let folders = j["folders"].as_array().unwrap();
     let skyrim = folders.iter().find(|f| f["name"] == "Skyrim").unwrap();
     assert_eq!(skyrim["is_game"], true);
+    assert_eq!(skyrim["has_backup"], false);
+    assert_eq!(skyrim["source_exists"], true);
     let arabic = folders.iter().find(|f| f["name"] == "ملفات الحفظ").unwrap();
     assert_eq!(arabic["has_backup"], true);
     assert_eq!(arabic["version_count"], 1);
@@ -619,17 +629,30 @@ fn test_ambiguous_and_missing_target_exit_1() {
 fn test_waiting_folder_and_failed_sync_in_status_and_list() {
     let env = TempCliEnv::new("wait_fail", true);
 
+    // 1. Backed-up folder whose source exists
     let normal_dir = env.sources.join("Normal");
-    let locked_real = env.sources.join("LockedGame");
     std::fs::create_dir_all(&normal_dir).unwrap();
-    std::fs::create_dir_all(&locked_real).unwrap();
-
     let normal_long = win32_long_path(&normal_dir);
+    let normal_key = fixture_pair_key(&normal_long);
+    let normal_bdir = env.home.join("backup").join(&normal_key);
+    std::fs::create_dir_all(&normal_bdir).unwrap();
+    std::fs::write(
+        normal_bdir.join(format!("{}.tar.zst", normal_key)),
+        vec![0u8; 1024],
+    )
+    .unwrap();
+
+    // 2. Folder with NO backup and MISSING source on disk
+    let missing_dir = env.sources.join("MissingDocs");
+    std::fs::create_dir_all(&missing_dir).unwrap();
+    let missing_long = win32_long_path(&missing_dir);
+    std::fs::remove_dir_all(&missing_dir).unwrap();
+
+    // 3. Waiting folder via real drive GUID + old drive letter + locked backup dir + old-key version
+    let locked_real = env.sources.join("LockedGame");
+    std::fs::create_dir_all(&locked_real).unwrap();
     let locked_long = win32_long_path(&locked_real);
 
-    // Build a real pending drive-letter heal on the host drive's real Volume GUID:
-    // stored path uses a bogus drive letter (e.g. Q:\...) while the real folder exists
-    // on the real temp drive (e.g. C:\...), and the old-key backup dir is held open by this test.
     let real_drive_root = format!("{}\\", &locked_long[..2]);
     let guid = win32_volume_guid(&real_drive_root).expect("real drive GUID");
     let alt_letter = if locked_long.starts_with("Q:") || locked_long.starts_with("q:") {
@@ -648,6 +671,12 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
     let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
     std::fs::write(&old_arch, b"locked-backup-data").unwrap();
 
+    // Seed an existing snapshot under the OLD key to prove `versions` refuses honestly
+    // instead of saying "No saved versions"
+    let old_vdir = env.home.join("_versions").join(&old_key).join("20261221_100000");
+    std::fs::create_dir_all(&old_vdir).unwrap();
+    std::fs::write(old_vdir.join("snap.tar.zst"), b"old-snap").unwrap();
+
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -663,9 +692,15 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
                 "IsGame": false
             },
             {
+                "SourcePath": contract_for_key(&missing_long),
+                "AutoRestore": true,
+                "Created": "2026-12-20 10:05:00 AM",
+                "IsGame": false
+            },
+            {
                 "SourcePath": fake_old_path,
                 "AutoRestore": true,
-                "Created": "2026-12-20 10:00:00 AM",
+                "Created": "2026-12-20 10:10:00 AM",
                 "IsGame": false,
                 "VolumeId": guid,
                 "WaitingSince": overdue_since
@@ -693,13 +728,19 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
     // Hold an open handle inside old_bdir so Windows refuses the rename -> folder stays waiting
     let _lock = std::fs::File::open(&old_arch).expect("hold backup dir lock");
 
-    // status (text & JSON): exit 0 even when RED, never counts waiting folder as protected, shows failed sync & waiting folder
+    // status (text & JSON): exit 0 even when RED; real counts add up; shows missing source & waiting folder & failed sync
     let out = env.run(&["status"]);
     assert_eq!(out.status.code(), Some(0));
     let txt = stdout_utf8(&out);
     assert!(txt.contains("Health:       RED"), "txt=\n{}", txt);
-    assert!(txt.contains("1 protected, 1 waiting (2 total)"), "txt=\n{}", txt);
+    assert!(
+        txt.contains("3 total (1 backed up, 1 no backup, 1 waiting)"),
+        "txt=\n{}",
+        txt
+    );
     assert!(txt.contains("1 ok, 2 failed"), "txt=\n{}", txt);
+    assert!(txt.contains("Missing source folders (1):"), "txt=\n{}", txt);
+    assert!(txt.contains("MissingDocs"), "txt=\n{}", txt);
     assert!(txt.contains("LockedGame"), "txt=\n{}", txt);
     assert!(txt.contains("overdue"), "txt=\n{}", txt);
 
@@ -707,10 +748,14 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
     assert_eq!(out.status.code(), Some(0));
     let j = parse_single_json(&out);
     assert_eq!(j["health_status"], "RED");
-    assert_eq!(j["folder_count"], 2);
-    assert_eq!(j["protected_count"], 1);
+    assert_eq!(j["folder_count"], 3);
+    assert_eq!(j["backed_up_count"], 1);
+    assert_eq!(j["no_backup_count"], 1);
     assert_eq!(j["waiting_count"], 1);
+    assert!(j.get("protected_count").is_none());
     assert_eq!(j["overdue_waiting_count"], 1);
+    assert_eq!(j["missing_source_count"], 1);
+    assert_eq!(j["missing_source_folders"][0]["name"], "MissingDocs");
     assert_eq!(j["last_fail"], 2);
     let wf = j["waiting_folders"].as_array().unwrap();
     assert_eq!(wf.len(), 1);
@@ -718,20 +763,28 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
     assert_eq!(wf[0]["overdue"], true);
     assert!(wf[0]["waiting_secs"].as_u64().unwrap() >= 25 * 3600);
 
-    // list (text & JSON): shows waiting folder with duration from minute 1
+    // list (text & JSON): exact same counts + null for unchecked fields on waiting folder
     let out = env.run(&["list"]);
     assert_eq!(out.status.code(), Some(0));
     let txt = stdout_utf8(&out);
-    assert!(txt.contains("1 protected, 1 waiting (2 total)"), "txt=\n{}", txt);
+    assert!(
+        txt.contains("3 total (1 backed up, 1 no backup, 1 waiting)"),
+        "txt=\n{}",
+        txt
+    );
     assert!(txt.contains("WAITING"), "txt=\n{}", txt);
     assert!(txt.contains("LockedGame"), "txt=\n{}", txt);
+    assert!(txt.contains("source MISSING"), "txt=\n{}", txt);
 
     let out = env.run(&["list", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_single_json(&out);
-    assert_eq!(j["count"], 2);
-    assert_eq!(j["protected_count"], 1);
+    assert_eq!(j["folder_count"], 3);
+    assert_eq!(j["backed_up_count"], 1);
+    assert_eq!(j["no_backup_count"], 1);
     assert_eq!(j["waiting_count"], 1);
+    assert_eq!(j["missing_source_count"], 1);
+    assert!(j.get("protected_count").is_none());
     let locked_entry = j["folders"]
         .as_array()
         .unwrap()
@@ -740,6 +793,109 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
         .unwrap();
     assert_eq!(locked_entry["waiting_for_move"], true);
     assert!(locked_entry["waiting_secs"].as_u64().unwrap() >= 25 * 3600);
+    // Rule 6 Fix (2): unchecked fields on waiting folder MUST be JSON null
+    assert!(locked_entry["has_backup"].is_null(), "locked={}", locked_entry);
+    assert!(locked_entry["source_exists"].is_null(), "locked={}", locked_entry);
+    assert!(locked_entry["backup_size_bytes"].is_null(), "locked={}", locked_entry);
+    assert!(locked_entry["backup_age_secs"].is_null(), "locked={}", locked_entry);
+    assert!(locked_entry["version_count"].is_null(), "locked={}", locked_entry);
+
+    // Rule 6 Fix (2): `versions` on a waiting folder MUST exit 1 and explain why (never "No saved versions")
+    let out = env.run(&["versions", "LockedGame"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout_utf8(&out), "");
+    let err = stderr_utf8(&out);
+    assert!(
+        err.contains("waiting") && err.contains("locked backup"),
+        "expected waiting error, got: {}",
+        err
+    );
+    assert!(!err.contains("No saved versions"));
+
+    let out = env.run(&["versions", "LockedGame", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr_utf8(&out), "");
+    let j = parse_single_json(&out);
+    assert_eq!(j["exit_code"], 1);
+    let err_str = j["error"].as_str().unwrap();
+    assert!(err_str.contains("waiting") && err_str.contains("locked backup"));
+}
+
+#[test]
+fn test_corrupt_config_exits_1_without_touching_file_and_missing_config_is_empty() {
+    // Part A: fresh initialized home with NO junction-config.json yet -> normal empty list (exit 0)
+    let fresh = TempCliEnv::new("fresh_no_cfg", true);
+    for args in [
+        &["status", "--json"][..],
+        &["list", "--json"][..],
+        &["config", "show", "--json"][..],
+        &["scan", "--json"][..],
+    ] {
+        let out = fresh.run(args);
+        assert_eq!(out.status.code(), Some(0), "fresh args={:?}", args);
+        assert_eq!(stderr_utf8(&out), "");
+        let j = parse_single_json(&out);
+        if args[0] == "status" || args[0] == "list" {
+            assert_eq!(j["folder_count"], 0);
+            assert_eq!(j["backed_up_count"], 0);
+            assert_eq!(j["no_backup_count"], 0);
+            assert_eq!(j["waiting_count"], 0);
+        }
+    }
+
+    // Part B: damaged junction-config.json AND damaged .bak -> exit 1 on all config commands,
+    // clear error in text & JSON, and damaged files NOT overwritten or deleted.
+    let broken = TempCliEnv::new("corrupt_cfg", true);
+    let cfg_path = broken.home.join(".lrgex").join("junction-config.json");
+    let bak_path = broken.home.join(".lrgex").join("junction-config.json.bak");
+    let corrupt_primary = "{ broken primary json !!!";
+    let corrupt_bak = "{ broken bak json !!!";
+    std::fs::write(&cfg_path, corrupt_primary).unwrap();
+    std::fs::write(&bak_path, corrupt_bak).unwrap();
+
+    let cmds: &[&[&str]] = &[
+        &["status"],
+        &["list"],
+        &["versions", "Saves"],
+        &["config", "show"],
+        &["scan"],
+    ];
+
+    for cmd in cmds {
+        // Text mode
+        let out = broken.run(cmd);
+        assert_eq!(out.status.code(), Some(1), "corrupt text cmd={:?}", cmd);
+        assert_eq!(stdout_utf8(&out), "", "corrupt text cmd={:?}", cmd);
+        let err = stderr_utf8(&out);
+        assert!(
+            err.contains("junction-config.json") && !err.trim().is_empty(),
+            "corrupt text cmd={:?} stderr={}",
+            cmd,
+            err
+        );
+
+        // JSON mode
+        let mut json_args: Vec<&str> = cmd.to_vec();
+        json_args.push("--json");
+        let out = broken.run(&json_args);
+        assert_eq!(out.status.code(), Some(1), "corrupt json cmd={:?}", json_args);
+        assert_eq!(stderr_utf8(&out), "", "corrupt json cmd={:?}", json_args);
+        let j = parse_single_json(&out);
+        assert_eq!(j["exit_code"], 1);
+        assert!(j["error"].as_str().unwrap().contains("junction-config.json"));
+    }
+
+    // Damaged files must still exist with exact original contents
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        corrupt_primary,
+        "corrupt junction-config.json must not be overwritten or deleted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&bak_path).unwrap(),
+        corrupt_bak,
+        "corrupt junction-config.json.bak must not be overwritten or deleted"
+    );
 }
 
 #[test]
