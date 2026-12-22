@@ -39,6 +39,25 @@ struct InitTestEnv {
     os_state_path: PathBuf,
 }
 
+fn win32_long_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+        let wide: Vec<u16> = p
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buf = vec![0u16; 4096];
+        let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if len > 0 && (len as usize) < buf.len() {
+            return PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize]));
+        }
+    }
+    p.to_path_buf()
+}
+
 impl InitTestEnv {
     fn new(tag: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -52,9 +71,12 @@ impl InitTestEnv {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         );
-        let root = std::env::temp_dir().join(unique);
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).expect("create temp root");
+        let raw_root = std::env::temp_dir().join(unique);
+        let _ = std::fs::remove_dir_all(&raw_root);
+        std::fs::create_dir_all(&raw_root).expect("create temp root");
+        // Expand any 8.3 short component (e.g. GitHub Actions `RUNNER~1` -> `runneradmin`)
+        // to match `ops::normalize_user_path`.
+        let root = win32_long_path(&raw_root);
         let os_state_path = root.join("os_state.json");
         let env = Self {
             root,
