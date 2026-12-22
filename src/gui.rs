@@ -1565,7 +1565,13 @@ pub fn run() {
             let w = w.clone();
             std::thread::spawn(move || {
                 // Scan on a worker thread — bounded, read-only.
-                let found = ops::scan_games();
+                let found = match ops::try_scan_games() {
+                    Ok(f) => f,
+                    Err(_) => {
+                        show_unread_list_dialog();
+                        return;
+                    }
+                };
                 if found.is_empty() {
                     rfd::MessageDialog::new()
                         .set_title("Find Game Saves")
