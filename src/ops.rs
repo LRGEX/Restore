@@ -3765,6 +3765,7 @@ mod tests {
 
         // Both direct migrate_save_ids and run_migration_check must skip without touching wrong_dir!
         let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let m1 = sync::migrate_save_ids(&wrong_dir);
         let m2 = sync::run_migration_check();
         assert!(m1.is_empty(), "migrate_save_ids must skip waiting folder: {:?}", m1);
@@ -3948,6 +3949,7 @@ mod tests {
         );
         {
             let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
             assert!(sync::run_migration_check().is_empty());
         }
         assert!(
@@ -4445,6 +4447,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
 
         let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let th = TempHome::new("save_move_locked");
         let root = th.sources.join("Games");
         let game = root.join("GameA");
@@ -4542,6 +4545,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
 
         let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let th = TempHome::new("save_move_preserve");
         let root = th.sources.join("Games");
         let game = root.join("GameB");
@@ -4614,6 +4618,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
 
         let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let th = TempHome::new("save_move_mixed");
         let root = th.sources.join("Games");
 
@@ -4679,5 +4684,190 @@ mod tests {
             !sync::migration_pending(),
             "marker must be cleared after the remaining failed game succeeds"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_save_move_busy_pair_lock_does_nothing_and_keeps_marker() {
+        let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let th = TempHome::new("save_move_busy_lock");
+        let root = th.sources.join("Games");
+        let game = root.join("GameBusy");
+        std::fs::create_dir_all(game.join("111").join("savedata")).unwrap();
+        std::fs::create_dir_all(game.join("222")).unwrap();
+        std::fs::write(game.join("111").join("savedata").join("slot.sav"), b"save-bytes").unwrap();
+
+        let _ = add_folder_config(&root.to_string_lossy(), true, true).unwrap();
+        sync::set_migration_pending();
+
+        // Hold global pair lock on another thread -> both migrate_save_ids and run_migration_check
+        // must do nothing, report nothing as moved, and keep the marker.
+        let (release_tx, handle) = hold_pair_lock_on_other_thread();
+        assert!(
+            sync::migrate_save_ids(&root).is_empty(),
+            "migrate_save_ids must do nothing when global pair lock is busy"
+        );
+        assert!(
+            sync::run_migration_check().is_empty(),
+            "run_migration_check must do nothing when global pair lock is busy"
+        );
+        assert_eq!(
+            std::fs::read_dir(game.join("222")).unwrap().count(),
+            0,
+            "target must remain untouched while pair lock is held"
+        );
+        assert!(
+            sync::migration_pending(),
+            "marker must be kept when migration skipped due to busy pair lock"
+        );
+
+        drop(release_tx);
+        handle.join().unwrap();
+
+        // Once the lock is free, the next run moves all saves and clears the marker.
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
+        let moved = sync::run_migration_check();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].moved_message(), Some("GameBusy: 111 → 222"));
+        assert_eq!(
+            std::fs::read(game.join("222").join("savedata").join("slot.sav")).unwrap(),
+            b"save-bytes"
+        );
+        assert!(!sync::migration_pending());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_save_move_dead_stage_dir_is_excluded_and_cleaned_on_next_run() {
+        let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
+        let th = TempHome::new("save_move_dead_stage");
+        let root = th.sources.join("Games");
+        let game = root.join("GameStage");
+        std::fs::create_dir_all(game.join("111").join("savedata")).unwrap();
+        std::fs::create_dir_all(game.join("222")).unwrap();
+        std::fs::write(game.join("111").join("savedata").join("slot.sav"), b"real-save").unwrap();
+
+        // Simulate a leftover staging folder from a killed process (dead PID 99999999).
+        let dead_stage = game.join(".lrgex_mig_99999999_0");
+        std::fs::create_dir_all(dead_stage.join("savedata")).unwrap();
+        std::fs::write(dead_stage.join("savedata").join("partial.sav"), b"partial").unwrap();
+
+        // Folder containing ONLY a dead staging dir must NOT be detected as a game folder.
+        let stage_only = th.sources.join("StageOnly");
+        std::fs::create_dir_all(
+            stage_only.join(".lrgex_mig_99999999_1").join("111").join("savedata"),
+        )
+        .unwrap();
+        std::fs::write(
+            stage_only
+                .join(".lrgex_mig_99999999_1")
+                .join("111")
+                .join("savedata")
+                .join("x.sav"),
+            b"x",
+        )
+        .unwrap();
+        assert!(
+            !sync::is_game_folder(&stage_only.to_string_lossy()),
+            "leftover staging folder must never be treated as a save folder"
+        );
+        assert!(
+            sync::should_skip_pub(".lrgex_mig_99999999_0"),
+            "gamescan must skip leftover staging folders"
+        );
+
+        // walk_tree (used by backups) must never back up leftover staging folders.
+        let (files, _, _) = sync::walk_tree(&root, &[]).expect("walk_tree");
+        assert!(
+            !files
+                .iter()
+                .any(|f| f.rel.to_string_lossy().contains(".lrgex_mig_")),
+            "backup walk must exclude leftover staging folders: {:?}",
+            files.iter().map(|f| &f.rel).collect::<Vec<_>>()
+        );
+
+        // Next migration run removes the dead staging folder and completes the real move.
+        let _ = add_folder_config(&root.to_string_lossy(), true, true).unwrap();
+        sync::set_migration_pending();
+        let outcomes = sync::run_migration_check();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].moved_message(), Some("GameStage: 111 → 222"));
+        assert!(!dead_stage.exists(), "dead staging folder must be removed on next run");
+        assert_eq!(
+            std::fs::read(game.join("222").join("savedata").join("slot.sav")).unwrap(),
+            b"real-save"
+        );
+        assert!(!sync::migration_pending());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_save_move_copy_failure_reason_omits_temp_name_and_dedups_across_ticks() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LockFile, UnlockFile};
+
+        let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
+        let th = TempHome::new("save_move_reason_dedup");
+        let root = th.sources.join("Games");
+        let game = root.join("GameDedup");
+        std::fs::create_dir_all(game.join("111").join("savedata")).unwrap();
+        std::fs::create_dir_all(game.join("222")).unwrap();
+        let src_file = game.join("111").join("savedata").join("locked_bytes.sav");
+        std::fs::write(&src_file, b"0123456789").unwrap();
+
+        let _ = add_folder_config(&root.to_string_lossy(), true, true).unwrap();
+        sync::set_migration_pending();
+        let _ = std::fs::remove_file(synclog::log_path());
+
+        // Lock a byte range (allowing open, failing read/copy with ERROR_LOCK_VIOLATION).
+        // Previously, the copy error embedded the incrementing temp filename, so every tick
+        // produced a different reason string and flooded sync.log.
+        let fh = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(&src_file)
+            .expect("open for byte-range lock");
+        let locked = unsafe { LockFile(fh.as_raw_handle() as _, 0, 0, 10, 0) };
+        assert_ne!(locked, 0, "LockFile must succeed");
+
+        let outcomes1 = sync::run_migration_check();
+        let outcomes2 = sync::run_migration_check();
+        assert_eq!(outcomes1.len(), 1);
+        assert_eq!(outcomes2.len(), 1);
+        assert_eq!(
+            outcomes1[0], outcomes2[0],
+            "identical failure across ticks must produce the exact same reason"
+        );
+        match &outcomes1[0] {
+            sync::MigrationOutcome::Failed { reason, .. } => {
+                assert!(
+                    !reason.contains(".lrgex_mig_") && !reason.contains(".tmp"),
+                    "failure reason must not contain temp names: {}",
+                    reason
+                );
+            }
+            other => panic!("expected Failed, got {:?}", other),
+        }
+        let log = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert_eq!(
+            log.matches("[MIGRATE-FAIL]").count(),
+            1,
+            "same copy failure across ticks must be logged only once:\n{}",
+            log
+        );
+
+        unsafe {
+            let _ = UnlockFile(fh.as_raw_handle() as _, 0, 0, 10, 0);
+        }
+        drop(fh);
+
+        let outcomes3 = sync::run_migration_check();
+        assert_eq!(outcomes3.len(), 1);
+        assert_eq!(outcomes3[0].moved_message(), Some("GameDedup: 111 → 222"));
+        assert!(!sync::migration_pending());
     }
 }

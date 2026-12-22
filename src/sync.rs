@@ -216,6 +216,7 @@ pub fn walk_tree(base: &Path, excluded: &[String]) -> Option<(Vec<FileEnt>, u64,
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
+            if is_migrate_stage_name(&name_s) { continue; }
             if excluded.iter().any(|e| e.as_str() == name_s.as_ref()) { continue; }
 
             let ft = match entry.file_type() { Ok(t) => t, Err(_) => continue };
@@ -897,6 +898,108 @@ mod tests {
         assert_eq!(failed.moved_message(), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_copy_dir_merge_stages_outside_target_so_kill_leaves_target_unchanged() {
+        let root = std::env::temp_dir().join(format!("lrgex_merge_stage_{}", tmp_tag()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("111");
+        let tgt = root.join("222");
+        std::fs::create_dir_all(src.join("savedata")).unwrap();
+        std::fs::write(src.join("savedata").join("a.sav"), b"save-a").unwrap();
+        std::fs::write(src.join("savedata").join("b.sav"), b"save-b").unwrap();
+
+        std::fs::create_dir_all(&tgt).unwrap();
+        std::fs::write(tgt.join("screeninfo.cfg"), b"fresh-game-cfg").unwrap();
+
+        // Simulate a kill/abort right after Phase 1 finishes copying into the staging folder:
+        // `222` must still be 100% unchanged while the staging folder holds the copied saves.
+        let hook = |stage: &Path| -> Result<(), String> {
+            assert!(
+                stage
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(MIGRATE_STAGE_PREFIX),
+                "staging folder must use .lrgex_mig_ prefix: {}",
+                stage.display()
+            );
+            assert!(stage.join("savedata").join("a.sav").exists());
+            assert!(stage.join("savedata").join("b.sav").exists());
+            assert!(
+                !tgt.join("savedata").exists(),
+                "target 222 must remain untouched during staging copy"
+            );
+            assert_eq!(std::fs::read(tgt.join("screeninfo.cfg")).unwrap(), b"fresh-game-cfg");
+            Err("simulated kill during copy".into())
+        };
+
+        let err = copy_dir_merge_impl(&src, &tgt, Some(&hook))
+            .expect_err("simulated kill must return Err");
+        assert!(err.contains("simulated kill"));
+        assert!(!tgt.join("savedata").exists(), "target 222 must still be unchanged");
+        assert_eq!(std::fs::read(tgt.join("screeninfo.cfg")).unwrap(), b"fresh-game-cfg");
+        // No staging directory left behind in parent.
+        for entry in std::fs::read_dir(&root).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!is_migrate_stage_name(&name), "staging dir leaked: {}", name);
+        }
+
+        let _ = remove_dir_all_writable(&root);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_copy_dir_merge_copies_linked_folders_and_preserves_attributes() {
+        let root = std::env::temp_dir().join(format!("lrgex_merge_link_{}", tmp_tag()));
+        let _ = remove_dir_all_writable(&root);
+        let src = root.join("111");
+        let tgt = root.join("222");
+        let external = root.join("external_saves");
+        std::fs::create_dir_all(src.join("savedata")).unwrap();
+        std::fs::create_dir_all(&tgt).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("linked.sav"), b"from-linked-folder").unwrap();
+
+        // Create an NTFS directory junction inside 111\savedata (no admin needed on Windows).
+        let link_path = src.join("savedata").join("linked_slot");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &external.to_string_lossy(),
+            ])
+            .creation_flags(0x08000000u32)
+            .status()
+            .expect("run mklink /J");
+        assert!(status.success(), "mklink /J must succeed");
+
+        // Also create a read-only save file to verify std::fs::copy preserves file attributes.
+        let ro_src = src.join("savedata").join("readonly.sav");
+        std::fs::write(&ro_src, b"ro-bytes").unwrap();
+        let mut perms = std::fs::metadata(&ro_src).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_src, perms).unwrap();
+
+        copy_dir_merge(&src, &tgt).expect("copy_dir_merge must copy linked folders and ro files");
+
+        assert_eq!(
+            std::fs::read(tgt.join("savedata").join("linked_slot").join("linked.sav")).unwrap(),
+            b"from-linked-folder",
+            "linked folder contents must be copied as in 1.7.5"
+        );
+        let ro_tgt = tgt.join("savedata").join("readonly.sav");
+        assert_eq!(std::fs::read(&ro_tgt).unwrap(), b"ro-bytes");
+        assert!(
+            std::fs::metadata(&ro_tgt).unwrap().permissions().readonly(),
+            "std::fs::copy must preserve read-only attribute as in 1.7.5"
+        );
+
+        let _ = std::fs::remove_dir(&link_path);
+        let _ = remove_dir_all_writable(&root);
     }
 }
 
@@ -2005,8 +2108,46 @@ const SKIP_DIRS: &[&str] = &[
     "dependencies", "packages", "system32", "winsxs",
 ];
 
+/// Prefix for temporary save-ID migration staging folders created next to a
+/// target numeric ID folder. Skipped by backups and game scanning, and cleaned
+/// up automatically on the next run if a previous process was killed mid-copy.
+const MIGRATE_STAGE_PREFIX: &str = ".lrgex_mig_";
+const MAX_MIGRATE_DEPTH: usize = 64;
+
+fn is_migrate_stage_name(name: &str) -> bool {
+    name.to_lowercase().starts_with(MIGRATE_STAGE_PREFIX)
+}
+
+/// Remove a leftover `.lrgex_mig_<pid>_<seq>` folder left by a dead run.
+fn cleanup_dead_stage_dir(path: &Path, name: &str) {
+    let lower = name.to_lowercase();
+    let Some(rest) = lower.strip_prefix(MIGRATE_STAGE_PREFIX) else {
+        return;
+    };
+    let Some(pid_str) = rest.split('_').next() else {
+        return;
+    };
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return;
+    };
+    // We hold the global pair lock here, so no migration is active in our own PID
+    // (before try_migrate creates a new stage dir) or in any dead PID.
+    if pid == std::process::id() || !crate::synclog::is_pid_alive(pid) {
+        if let Err(e) = remove_dir_all_writable(path) {
+            crate::synclog::write(&format!(
+                "  [MIGRATE-WARN] could not remove leftover staging folder '{}': {}",
+                path.display(),
+                e
+            ));
+        }
+    }
+}
+
 /// Returns true if a directory name should be skipped during scanning.
 fn should_skip(name: &str) -> bool {
+    if is_migrate_stage_name(name) {
+        return true;
+    }
     let lower = name.to_lowercase();
     SKIP_DIRS.iter().any(|s| *s == lower)
 }
@@ -2196,6 +2337,12 @@ fn log_migration_outcomes(outcomes: &[MigrationOutcome]) {
 }
 
 pub fn migrate_save_ids(folder: &Path) -> Vec<MigrationOutcome> {
+    // Hold the global cross-process pair lock across classify + copy so the GUI
+    // and scheduled sync can never move into the same folder at once.
+    let _pair_lock = match acquire_pair_lock(0) {
+        Some(lock) => lock,
+        None => return vec![],
+    };
     let folder_str = folder.to_string_lossy();
     if let Some(pm) = config::pending_move_for_source(&folder_str) {
         let leaf = folder
@@ -2215,16 +2362,13 @@ pub fn migrate_save_ids(folder: &Path) -> Vec<MigrationOutcome> {
 }
 
 /// Lightweight check for GUI startup: only runs if marker exists.
-/// Returns typed migration outcomes (empty = nothing to do or no marker).
-/// Mutex prevents concurrent migration runs (scheduled sync, post-launch check,
-/// health timer can all fire at once after a restore).
-static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// Returns typed migration outcomes (empty = nothing to do, busy, or no marker).
+/// Holds the global pair lock for the whole check (re-entrant with `migrate_save_ids`
+/// on the same thread) so GUI and scheduled sync never race.
 pub fn run_migration_check() -> Vec<MigrationOutcome> {
-    // Only one migration run at a time — skip if another thread is already migrating
-    let _lock = match MIGRATION_LOCK.try_lock() {
-        Ok(guard) => guard,
-        Err(_) => return vec![],
+    let _pair_lock = match acquire_pair_lock(0) {
+        Some(lock) => lock,
+        None => return vec![],
     };
     if !migration_pending() { return vec![]; }
     let cfg = config::load_config();
@@ -2271,6 +2415,11 @@ fn scan_for_id_folders(dir: &Path, migrations: &mut Vec<MigrationOutcome>) {
             let path = entry.path();
             if !path.is_dir() { continue; }
             let name = entry.file_name().to_string_lossy().to_string();
+
+            if is_migrate_stage_name(&name) {
+                cleanup_dead_stage_dir(&path, &name);
+                continue;
+            }
 
             // Skip known non-game directories (node_modules, .git, target, etc.)
             if should_skip(&name) { continue; }
@@ -2561,68 +2710,62 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<RenameNoReplace>
     Err(err)
 }
 
-/// Copy one file to a unique temporary file in the target folder, flush it,
-/// and rename it into place without ever overwriting an existing target file.
-/// Returns `Ok(true)` if a new file was placed at `tgt_path`, or `Ok(false)` if
-/// `tgt_path` already existed and was left untouched.
-fn copy_file_atomic_no_overwrite(src_path: &Path, tgt_path: &Path) -> Result<bool, String> {
-    let exists = tgt_path.try_exists().map_err(|e| {
-        format!("could not check target '{}': {}", tgt_path.display(), e)
-    })?;
-    if exists {
-        return Ok(false);
-    }
-
-    let mut src_file = std::fs::File::open(src_path).map_err(|e| {
-        format!("could not open source '{}': {}", src_path.display(), e)
-    })?;
-    let src_mtime = src_file.metadata().ok().and_then(|m| m.modified().ok());
-
-    let parent = tgt_path.parent().ok_or_else(|| {
-        format!("target '{}' has no parent directory", tgt_path.display())
-    })?;
-    static MIGRATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = MIGRATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".lrgex_mig_{}_{}.tmp", std::process::id(), seq));
-
-    let write_res: Result<(), String> = (|| {
-        let mut tmp_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("could not create temp '{}': {}", tmp_path.display(), e))?;
-        std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| {
-            format!("could not copy '{}' to '{}': {}", src_path.display(), tmp_path.display(), e)
-        })?;
-        tmp_file.flush().map_err(|e| {
-            format!("could not flush temp '{}': {}", tmp_path.display(), e)
-        })?;
-        if let Some(m) = src_mtime {
-            let _ = tmp_file.set_modified(m);
+fn remove_file_writable(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if let Ok(mut perms) = std::fs::metadata(path).map(|m| m.permissions()) {
+                if perms.readonly() {
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(path, perms);
+                    return std::fs::remove_file(path);
+                }
+            }
+            Err(e)
         }
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+        Err(e) => Err(e),
     }
+}
 
-    match rename_no_replace(&tmp_path, tgt_path) {
-        Ok(RenameNoReplace::Renamed) => Ok(true),
-        Ok(RenameNoReplace::AlreadyExists) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Ok(false)
+fn clear_readonly_recursive(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.permissions().readonly() {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = std::fs::set_permissions(&p, perms);
+                }
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    clear_readonly_recursive(&p);
+                }
+            }
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("could not finalize '{}': {}", tgt_path.display(), e))
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(dir, perms);
         }
     }
 }
 
-/// Tracks only the files and directories created by a single `copy_dir_merge` run
-/// so any failure rolls back only our work and never deletes pre-existing files.
+fn remove_dir_all_writable(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            clear_readonly_recursive(dir);
+            std::fs::remove_dir_all(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Tracks only the files and directories placed into `target` by a single
+/// `copy_dir_merge` run so any Phase 2 failure rolls back only our work and
+/// logs any rollback error instead of ignoring it.
 struct MergeRollback {
     created_files: Vec<PathBuf>,
     created_dirs: Vec<PathBuf>,
@@ -2636,34 +2779,126 @@ impl MergeRollback {
         }
     }
 
+    fn record_subtree(&mut self, dir: &Path) {
+        self.created_dirs.push(dir.to_path_buf());
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    self.record_subtree(&p);
+                } else {
+                    self.created_files.push(p);
+                }
+            }
+        }
+    }
+
     fn rollback(&self) {
         for f in self.created_files.iter().rev() {
-            let _ = std::fs::remove_file(f);
+            if let Err(e) = remove_file_writable(f) {
+                crate::synclog::write(&format!(
+                    "  [MIGRATE-WARN] rollback could not remove file '{}': {}",
+                    f.display(),
+                    e
+                ));
+            }
         }
         // Only remove empty directories we created (deepest-first); never remove_dir_all,
         // so any file created by the game or customer can never be deleted.
         for d in self.created_dirs.iter().rev() {
-            let _ = std::fs::remove_dir(d);
+            if let Err(e) = std::fs::remove_dir(d) {
+                crate::synclog::write(&format!(
+                    "  [MIGRATE-WARN] rollback could not remove folder '{}': {}",
+                    d.display(),
+                    e
+                ));
+            }
         }
     }
 }
 
 fn copy_dir_merge(source: &Path, target: &Path) -> Result<(), String> {
-    let mut rollback = MergeRollback::new();
-    match copy_dir_merge_inner(source, target, &mut rollback) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            rollback.rollback();
-            Err(err)
-        }
-    }
+    copy_dir_merge_impl(source, target, None)
 }
 
-fn copy_dir_merge_inner(
+fn copy_dir_merge_impl(
     source: &Path,
     target: &Path,
-    rollback: &mut MergeRollback,
+    after_stage_hook: Option<&dyn Fn(&Path) -> Result<(), String>>,
 ) -> Result<(), String> {
+    let parent = target.parent().ok_or_else(|| {
+        format!("target '{}' has no parent directory", target.display())
+    })?;
+    static MIGRATE_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = MIGRATE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stage_dir = parent.join(format!(
+        "{}{}_{}",
+        MIGRATE_STAGE_PREFIX,
+        std::process::id(),
+        seq
+    ));
+
+    // Keep temp names out of failure reasons so repeated identical failures deduplicate cleanly.
+    std::fs::create_dir(&stage_dir).map_err(|e| {
+        format!(
+            "could not create staging folder in '{}': {}",
+            parent.display(),
+            e
+        )
+    })?;
+
+    // Phase 1: copy everything into the staging folder via std::fs::copy (keeps file
+    // attributes as in 1.7.5). `target` is untouched while copying, so a kill during
+    // copy leaves `target` unchanged.
+    if let Err(err) = copy_tree_to_stage(source, target, &stage_dir, 0) {
+        if let Err(re) = remove_dir_all_writable(&stage_dir) {
+            crate::synclog::write(&format!(
+                "  [MIGRATE-WARN] could not remove staging folder '{}': {}",
+                stage_dir.display(),
+                re
+            ));
+        }
+        return Err(err);
+    }
+
+    if let Some(hook) = after_stage_hook {
+        if let Err(err) = hook(&stage_dir) {
+            if let Err(re) = remove_dir_all_writable(&stage_dir) {
+                crate::synclog::write(&format!(
+                    "  [MIGRATE-WARN] could not remove staging folder '{}': {}",
+                    stage_dir.display(),
+                    re
+                ));
+            }
+            return Err(err);
+        }
+    }
+
+    // Phase 2: rename staged folders/files into `target` without ever overwriting.
+    let mut rollback = MergeRollback::new();
+    let res = move_stage_into_target(&stage_dir, target, &mut rollback);
+    if res.is_err() {
+        rollback.rollback();
+    }
+    if let Err(re) = remove_dir_all_writable(&stage_dir) {
+        crate::synclog::write(&format!(
+            "  [MIGRATE-WARN] could not remove staging folder '{}': {}",
+            stage_dir.display(),
+            re
+        ));
+    }
+    res
+}
+
+fn copy_tree_to_stage(
+    source: &Path,
+    target: &Path,
+    stage: &Path,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_MIGRATE_DEPTH {
+        return Err(format!("folder nesting too deep at '{}'", source.display()));
+    }
     let entries = std::fs::read_dir(source).map_err(|e| {
         format!("could not read source folder '{}': {}", source.display(), e)
     })?;
@@ -2671,51 +2906,117 @@ fn copy_dir_merge_inner(
         let entry = entry_res.map_err(|e| {
             format!("could not read entry in '{}': {}", source.display(), e)
         })?;
-        let ft = entry.file_type().map_err(|e| {
-            format!("could not inspect '{}': {}", entry.path().display(), e)
-        })?;
-        if ft.is_symlink() {
-            continue;
-        }
-
         let src_path = entry.path();
         let name = entry.file_name();
         let tgt_path = target.join(&name);
+        let stage_path = stage.join(&name);
 
-        if ft.is_dir() {
+        // Follow symlinks/junctions via std::fs::metadata, matching 1.7.5's is_dir() behavior.
+        let src_meta = std::fs::metadata(&src_path).map_err(|e| {
+            format!("could not inspect '{}': {}", src_path.display(), e)
+        })?;
+
+        if src_meta.is_dir() {
             let exists = tgt_path.try_exists().map_err(|e| {
                 format!("could not check target folder '{}': {}", tgt_path.display(), e)
             })?;
             if exists {
-                let meta = std::fs::metadata(&tgt_path).map_err(|e| {
+                let tgt_meta = std::fs::metadata(&tgt_path).map_err(|e| {
                     format!("could not inspect target '{}': {}", tgt_path.display(), e)
                 })?;
-                if !meta.is_dir() {
+                if !tgt_meta.is_dir() {
                     return Err(format!(
                         "cannot create folder '{}': a file with that name already exists",
                         tgt_path.display()
                     ));
                 }
-            } else {
-                match std::fs::create_dir(&tgt_path) {
-                    Ok(()) => rollback.created_dirs.push(tgt_path.clone()),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tgt_path.is_dir() => {
-                        // Created concurrently by the game — keep it and do not track for rollback.
+            }
+            std::fs::create_dir(&stage_path).map_err(|e| {
+                format!("could not create folder '{}': {}", tgt_path.display(), e)
+            })?;
+            copy_tree_to_stage(&src_path, &tgt_path, &stage_path, depth + 1)?;
+        } else {
+            // Never overwrite — preserves game's fresh screeninfo.cfg etc.
+            let exists = tgt_path.try_exists().map_err(|e| {
+                format!("could not check target '{}': {}", tgt_path.display(), e)
+            })?;
+            if exists {
+                continue;
+            }
+            std::fs::copy(&src_path, &stage_path).map_err(|e| {
+                format!("could not copy '{}': {}", src_path.display(), e)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn move_stage_into_target(
+    stage: &Path,
+    target: &Path,
+    rollback: &mut MergeRollback,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(stage).map_err(|e| {
+        format!("could not read staged entries for '{}': {}", target.display(), e)
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!("could not read staged entry for '{}': {}", target.display(), e)
+        })?;
+        let stage_path = entry.path();
+        let name = entry.file_name();
+        let tgt_path = target.join(&name);
+
+        let is_dir = entry
+            .file_type()
+            .map_err(|e| format!("could not inspect staged entry for '{}': {}", tgt_path.display(), e))?
+            .is_dir();
+
+        if is_dir {
+            let exists = tgt_path.try_exists().map_err(|e| {
+                format!("could not check target folder '{}': {}", tgt_path.display(), e)
+            })?;
+            if !exists {
+                match rename_no_replace(&stage_path, &tgt_path) {
+                    Ok(RenameNoReplace::Renamed) => {
+                        rollback.record_subtree(&tgt_path);
+                        continue;
+                    }
+                    Ok(RenameNoReplace::AlreadyExists) => {
+                        // Created concurrently by the game — fall through and merge into it.
                     }
                     Err(e) => {
                         return Err(format!(
-                            "could not create folder '{}': {}",
+                            "could not place folder '{}': {}",
                             tgt_path.display(),
                             e
                         ));
                     }
                 }
             }
-            copy_dir_merge_inner(&src_path, &tgt_path, rollback)?;
+            let tgt_meta = std::fs::metadata(&tgt_path).map_err(|e| {
+                format!("could not inspect target '{}': {}", tgt_path.display(), e)
+            })?;
+            if !tgt_meta.is_dir() {
+                return Err(format!(
+                    "cannot create folder '{}': a file with that name already exists",
+                    tgt_path.display()
+                ));
+            }
+            move_stage_into_target(&stage_path, &tgt_path, rollback)?;
         } else {
-            // Never overwrite — preserves game's fresh screeninfo.cfg etc.
-            if copy_file_atomic_no_overwrite(&src_path, &tgt_path)? {
-                rollback.created_files.push(tgt_path);
+            match rename_no_replace(&stage_path, &tgt_path) {
+                Ok(RenameNoReplace::Renamed) => rollback.created_files.push(tgt_path),
+                Ok(RenameNoReplace::AlreadyExists) => {
+                    // Existing file in target — preserve it untouched.
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "could not place '{}': {}",
+                        tgt_path.display(),
+                        e
+                    ));
+                }
             }
         }
     }
