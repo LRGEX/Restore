@@ -56,12 +56,7 @@ fn main() {
         return;
     }
     if auto_restore {
-        let cfg = config::load_config();
-        for j in &cfg.junctions {
-            if !j.auto_restore { continue; }
-            let p = std::path::Path::new(&j.source_path);
-            if !p.exists() || sync::is_dir_empty(&j.source_path) { sync::restore_pair_from_cloud(&j.source_path); }
-        }
+        let _ = ops::run_auto_restore();
         return;
     }
     if !link_path.is_empty() {

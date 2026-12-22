@@ -643,12 +643,39 @@ pub fn add_folder(
 /// Right-click (`-link`) upsert matching exact 1.7.5 behavior:
 /// replaces any existing junction entry for `raw_path` with `auto_restore = true`,
 /// saves config, and immediately runs a forced sync to cloud.
+/// If the existing entry is waiting on a locked backup move (short-path or
+/// drive-letter heal), keeps it waiting without replacing the path or creating
+/// a new-key backup.
 pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
     let norm = normalize_user_path(raw_path);
     let path_str = norm.to_string_lossy().to_string();
     let name = leaf_name(&path_str);
 
     let mut cfg = config::load_config();
+    if let Some(existing) = cfg
+        .junctions
+        .iter()
+        .find(|j| config::same_path(&j.source_path, &path_str))
+    {
+        if let Some(pm) =
+            config::pending_move_for_junction(&existing.source_path, existing.volume_id.as_deref())
+        {
+            synclog::write(&format!(
+                "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), keeping folder waiting on -link",
+                name, pm.old_key, pm.new_key
+            ));
+            return Ok(AddFolderResult {
+                path: existing.source_path.clone(),
+                name,
+                already_tracked: true,
+                auto_restore: existing.auto_restore,
+                synced: false,
+                sync_ok: false,
+                message: "backup move is waiting on a file lock — will retry when unlocked".into(),
+            });
+        }
+    }
+
     let already_tracked = cfg
         .junctions
         .iter()
@@ -849,7 +876,7 @@ pub fn sync_one_pair(
             message: msg,
         })
     } else if msg.contains("another LRGEX operation")
-        || msg.contains("short-path backup migration blocked")
+        || msg.contains("backup move is waiting on a file lock")
     {
         Ok(SyncPairResult {
             name,
@@ -908,6 +935,23 @@ pub fn sync_all(force: bool) -> SyncReport {
             continue;
         }
 
+        if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
+        {
+            lock_skipped += 1;
+            let msg = format!(
+                "waiting for locked backup move ({} -> {})",
+                pm.old_key, pm.new_key
+            );
+            synclog::write(&format!("  [SKIP] {}  -  {}", leaf, msg));
+            results.push(SyncPairResult {
+                name: leaf,
+                path: j.source_path.clone(),
+                outcome: "skipped".into(),
+                message: msg,
+            });
+            continue;
+        }
+
         let missing = !Path::new(&j.source_path).exists() || sync::is_dir_empty(&j.source_path);
         if missing && j.auto_restore {
             let (success, reason) = sync::restore_pair_from_cloud(&j.source_path);
@@ -927,7 +971,7 @@ pub fn sync_all(force: bool) -> SyncReport {
                     message: "was missing, restored from backup".into(),
                 });
             } else if reason.contains("another LRGEX operation")
-                || reason.contains("short-path backup migration blocked")
+                || reason.contains("backup move is waiting on a file lock")
             {
                 lock_skipped += 1;
                 synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
@@ -972,7 +1016,7 @@ pub fn sync_all(force: bool) -> SyncReport {
                     message: reason,
                 });
             } else if reason.contains("another LRGEX operation")
-                || reason.contains("short-path backup migration blocked")
+                || reason.contains("backup move is waiting on a file lock")
             {
                 lock_skipped += 1;
                 synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
@@ -1159,6 +1203,37 @@ where
     }
 }
 
+/// Headless `-autorestore` entry point: restores any missing/empty folder with
+/// `auto_restore == true`, skipping any folder waiting on a locked backup move
+/// without touching either disk.
+pub fn run_auto_restore() -> usize {
+    let cfg = config::load_config();
+    let mut restored = 0usize;
+    for j in &cfg.junctions {
+        if !j.auto_restore {
+            continue;
+        }
+        if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
+        {
+            synclog::write(&format!(
+                "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping autorestore",
+                leaf_name(&j.source_path),
+                pm.old_key,
+                pm.new_key
+            ));
+            continue;
+        }
+        let p = Path::new(&j.source_path);
+        if !p.exists() || sync::is_dir_empty(&j.source_path) {
+            let (ok, _) = sync::restore_pair_from_cloud(&j.source_path);
+            if ok {
+                restored += 1;
+            }
+        }
+    }
+    restored
+}
+
 pub fn restore(target: Option<&str>, all: bool) -> Result<RestoreReport, String> {
     let targets = resolve_restore_targets(target, all)?;
     Ok(restore_targets_with_progress(&targets, |_, _, _| {}))
@@ -1235,6 +1310,19 @@ pub fn list_versions(target: &str) -> Result<(String, Vec<VersionInfo>), String>
 }
 
 pub fn restore_version(target: &str, version_id: &str) -> Result<String, String> {
+    let cfg = config::load_config();
+    let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
+    let j = &cfg.junctions[idx];
+    if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
+        synclog::write(&format!(
+            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping version restore",
+            leaf_name(&j.source_path),
+            pm.old_key,
+            pm.new_key
+        ));
+        return Err("backup move is waiting on a file lock — will retry when unlocked".into());
+    }
+
     let (source, versions) = list_versions(target)?;
     if versions.is_empty() {
         return Err(format!("No versions saved for '{}' yet.", leaf_name(&source)));
@@ -1667,6 +1755,7 @@ mod tests {
 
     impl Drop for TempHome {
         fn drop(&mut self) {
+            config::set_test_volume_guids(None);
             config::set_test_home_override(None);
             let _ = std::fs::remove_dir_all(&self.root);
         }
@@ -2668,5 +2757,272 @@ mod tests {
         let st2: health::SyncStatus = serde_json::from_str(&raw2).unwrap();
         assert_eq!(st2.ok, 1);
         assert_eq!(st2.fail, 0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_locked_drive_heal_with_other_disk_keeps_guid_across_settings_save_and_heals_on_unlock() {
+        let th = TempHome::new("heal_other_disk_guid");
+        let wrong_disk_dir = th.sources.join("OtherDiskOnOldLetter").join("Saves");
+        std::fs::create_dir_all(&wrong_disk_dir).unwrap();
+        let old_path = pathutil::expand_short_path(&wrong_disk_dir.to_string_lossy());
+        let old_letter = old_path[..2].to_ascii_uppercase();
+        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+        let expected_healed = format!("{}{}", new_letter, &old_path[2..]);
+
+        // Simulate another disk now holding `old_letter`, while our original disk moved to `new_letter`.
+        let mut guids = std::collections::HashMap::new();
+        guids.insert(old_letter.clone(), "{WRONG-OTHER-DISK-GUID}".to_string());
+        guids.insert(new_letter.to_string(), "{ORIGINAL-RIGHT-DISK-GUID}".to_string());
+        config::set_test_volume_guids(Some(guids));
+
+        // Use a non-contractable path on the old letter so save_config records VolumeId cleanly.
+        let non_contractable_old = format!("{}\\LRGEX-OtherDiskTest\\Saves", old_letter);
+        let non_contractable_new = format!("{}\\LRGEX-OtherDiskTest\\Saves", new_letter);
+        let old_key = config::pair_key(&non_contractable_old);
+        let new_key = config::pair_key(&non_contractable_new);
+        assert_ne!(old_key, new_key);
+
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
+        let old_vdir = th.home.join("_versions").join(&old_key).join("20260105_100000");
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::create_dir_all(&old_vdir).unwrap();
+        std::fs::write(&old_arch, b"original-disk-archive").unwrap();
+        std::fs::write(old_vdir.join("snap.tar.zst"), b"original-snap").unwrap();
+
+        let seeded = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": non_contractable_old,
+                "AutoRestore": true,
+                "Created": "test",
+                "IsGame": false,
+                "VolumeId": "{ORIGINAL-RIGHT-DISK-GUID}"
+            }],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+
+        // Lock backup -> load_config cannot move it -> trigger settings save -> GUID must NOT be overwritten!
+        let lock_handle = std::fs::File::open(&old_arch).unwrap();
+        let cfg_locked = config::load_config();
+        assert!(config::same_path(&cfg_locked.junctions[0].source_path, &non_contractable_old));
+        assert_eq!(set_max_versions(9).unwrap(), 9);
+
+        let raw_on_disk = std::fs::read_to_string(config::config_path()).unwrap();
+        assert!(
+            raw_on_disk.contains("{ORIGINAL-RIGHT-DISK-GUID}"),
+            "save_config must keep original VolumeId while drive heal is waiting: {}",
+            raw_on_disk
+        );
+        assert!(
+            !raw_on_disk.contains("{WRONG-OTHER-DISK-GUID}"),
+            "save_config must NEVER overwrite VolumeId with the wrong disk's GUID: {}",
+            raw_on_disk
+        );
+
+        // Unlock -> next load heals to the right disk's letter and moves backup + versions.
+        drop(lock_handle);
+        let cfg_healed = config::load_config();
+        assert!(config::same_path(&cfg_healed.junctions[0].source_path, &non_contractable_new));
+        assert!(th.home.join("backup").join(&new_key).join(format!("{}.tar.zst", new_key)).exists());
+        assert!(th.home.join("_versions").join(&new_key).join("20260105_100000").exists());
+        assert!(!old_bdir.exists());
+        let _ = expected_healed;
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_locked_drive_heal_sync_restore_versions_and_autorestore_never_touch_wrong_disk() {
+        let th = TempHome::new("heal_no_wrong_disk");
+        let wrong_dir = th.sources.join("WrongDiskActiveDir").join("Saves");
+        let right_seed_dir = th.sources.join("RightSeedData");
+        std::fs::create_dir_all(&wrong_dir).unwrap();
+        std::fs::create_dir_all(&right_seed_dir).unwrap();
+        std::fs::write(wrong_dir.join("wrong.txt"), b"WRONG-DISK-CONTENT").unwrap();
+        std::fs::write(right_seed_dir.join("right.txt"), b"RIGHT-DISK-BACKUP").unwrap();
+
+        let wrong_path = pathutil::expand_short_path(&wrong_dir.to_string_lossy());
+        let old_letter = wrong_path[..2].to_ascii_uppercase();
+        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+        let new_path = format!("{}{}", new_letter, &wrong_path[2..]);
+
+        // Put wrong disk GUID on `old_letter` (where `wrong_dir` lives) and original GUID on `new_letter`.
+        let mut guids = std::collections::HashMap::new();
+        guids.insert(old_letter.clone(), "{WRONG-DISK-GUID}".to_string());
+        guids.insert(new_letter.to_string(), "{RIGHT-DISK-GUID}".to_string());
+        config::set_test_volume_guids(Some(guids));
+
+        let old_key = config::pair_key(&wrong_path);
+        let new_key = config::pair_key(&new_path);
+        assert_ne!(old_key, new_key);
+
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
+        let old_vdir = th.home.join("_versions").join(&old_key).join("20260105_110000");
+        let old_varch = old_vdir.join(format!("{}.tar.zst", old_key));
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::create_dir_all(&old_vdir).unwrap();
+        assert!(sync::compress_folder(&right_seed_dir, &old_arch, &[], None).0);
+        assert!(sync::compress_folder(&right_seed_dir, &old_varch, &[], None).0);
+        let orig_archive_bytes = std::fs::read(&old_arch).unwrap();
+
+        let seeded = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": wrong_path,
+                "AutoRestore": true,
+                "Created": "test",
+                "IsGame": false,
+                "VolumeId": "{RIGHT-DISK-GUID}"
+            }],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+
+        // Lock _versions so the drive-heal move stays waiting (backup also stays rolled back to old_key).
+        let _v_lock = std::fs::File::open(&old_varch).unwrap();
+
+        // 1. sync_all and sync_one must SKIP and read nothing from the wrong disk.
+        let rep_all = sync_all(true);
+        assert_eq!(rep_all.skipped_count, 1);
+        assert_eq!(rep_all.ok_count, 0);
+        assert_eq!(rep_all.fail_count, 0);
+        assert!(!th.home.join("backup").join(&new_key).exists());
+        assert_eq!(std::fs::read(&old_arch).unwrap(), orig_archive_bytes);
+
+        let rep_one = sync_one(&wrong_path, true).expect("sync_one skipped");
+        assert_eq!(rep_one.outcome, "skipped");
+        assert_eq!(std::fs::read(&old_arch).unwrap(), orig_archive_bytes);
+
+        // 2. restore must abort/skip and write NOTHING to the wrong disk.
+        let rest = restore(Some(&wrong_path), false).expect("restore report");
+        assert!(rest.aborted);
+        assert_eq!(rest.ok_count, 0);
+        assert!(!wrong_dir.join("right.txt").exists(), "must never restore onto wrong disk");
+        assert_eq!(std::fs::read(wrong_dir.join("wrong.txt")).unwrap(), b"WRONG-DISK-CONTENT");
+
+        // 3. versions restore (both ops::restore_version and sync::restore_snapshot) must skip.
+        let verr = restore_version(&wrong_path, "20260105_110000")
+            .expect_err("restore_version must refuse waiting folder");
+        assert!(verr.contains("waiting on a file lock"), "unexpected: {}", verr);
+        let (snap_ok, _) = sync::restore_snapshot(&old_vdir, &wrong_path);
+        assert!(!snap_ok);
+        assert!(!wrong_dir.join("right.txt").exists());
+
+        // 4. -autorestore (even if wrong_dir is empty) must skip and write NOTHING to wrong disk.
+        std::fs::remove_file(wrong_dir.join("wrong.txt")).unwrap();
+        assert_eq!(run_auto_restore(), 0);
+        assert!(!wrong_dir.join("right.txt").exists(), "autorestore must never write to wrong disk");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_link_folder_while_short_path_move_locked_keeps_waiting_then_unlock_finds_all() {
+        let th = TempHome::new("link_short_locked");
+        let game_dir = th.sources.join("RightClickShortLockedGame").join("Saves");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let long_str = pathutil::expand_short_path(&game_dir.to_string_lossy());
+        let short_str = win32_short_path(&long_str);
+        assert_ne!(short_str.to_lowercase(), long_str.to_lowercase());
+
+        let old_key = config::legacy_short_pair_key(&short_str);
+        let new_key = config::pair_key(&long_str);
+        assert_ne!(old_key, new_key);
+
+        let old_bdir = th.home.join("backup").join(&old_key);
+        let new_bdir = th.home.join("backup").join(&new_key);
+        let old_arch = old_bdir.join(format!("{}.tar.zst", old_key));
+        let old_side = old_bdir.join(format!("{}.tar.zst.size", old_key));
+        let old_vdir = th.home.join("_versions").join(&old_key).join("20260105_120000");
+        std::fs::create_dir_all(&old_bdir).unwrap();
+        std::fs::create_dir_all(&old_vdir).unwrap();
+
+        std::fs::write(game_dir.join("save.dat"), b"old-version-snap").unwrap();
+        assert!(sync::compress_folder(&game_dir, &old_vdir.join(format!("{}.tar.zst", old_key)), &[], None).0);
+        std::fs::write(game_dir.join("save.dat"), b"old-latest-backup").unwrap();
+        assert!(sync::compress_folder(&game_dir, &old_arch, &[], None).0);
+        std::fs::write(&old_side, "17:1").unwrap();
+
+        let raw_cfg = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": short_str,
+                "AutoRestore": false,
+                "Created": "2026-01-01 12:00:00 PM",
+                "IsGame": false
+            }],
+            "SyncIntervalMinutes": 1440,
+            "ExcludedNames": [],
+            "MaxVersions": 2
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&raw_cfg).unwrap()).unwrap();
+
+        // Lock old backup -> right-click -link (Explorer passes LONG path) must keep it waiting
+        // without replacing the short path or creating backup/<new_key>.
+        let lock_handle = std::fs::File::open(&old_arch).unwrap();
+        let res = link_folder(&long_str).expect("link_folder returns waiting result");
+        assert!(res.already_tracked);
+        assert!(!res.sync_ok);
+        assert!(!new_bdir.exists(), "link_folder must not create new-key backup while move is locked");
+        let on_disk = std::fs::read_to_string(config::config_path()).unwrap();
+        assert!(on_disk.contains('~'), "short path must stay on disk for retry: {}", on_disk);
+
+        // Unlock -> old backup and versions are migrated and found cleanly.
+        drop(lock_handle);
+        std::fs::remove_file(game_dir.join("save.dat")).unwrap();
+        let rest = restore(Some(&long_str), false).expect("restore after unlock");
+        assert!(!rest.aborted);
+        assert_eq!(rest.ok_count, 1);
+        assert_eq!(std::fs::read(game_dir.join("save.dat")).unwrap(), b"old-latest-backup");
+
+        let (_, versions) = list_versions(&long_str).expect("versions after unlock");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].id, "20260105_120000");
+        assert!(!old_bdir.exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_normal_guid_update_unchanged_after_reformat_same_letter() {
+        let th = TempHome::new("reformat_guid_update");
+        let path = "Q:\\ReformattedDisk\\Saves";
+
+        // Same drive letter Q: now has a brand-new GUID after reformat; old GUID is gone everywhere.
+        let mut guids = std::collections::HashMap::new();
+        guids.insert("Q:".to_string(), "{NEW-AFTER-REFORMAT-GUID}".to_string());
+        config::set_test_volume_guids(Some(guids));
+
+        let key = config::pair_key(path);
+        let bdir = th.home.join("backup").join(&key);
+        std::fs::create_dir_all(&bdir).unwrap();
+        std::fs::write(bdir.join(format!("{}.tar.zst", key)), b"existing-backup").unwrap();
+
+        let seeded = serde_json::json!({
+            "Junctions": [{
+                "SourcePath": path,
+                "AutoRestore": true,
+                "Created": "test",
+                "IsGame": false,
+                "VolumeId": "{OLD-BEFORE-REFORMAT-GUID}"
+            }],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+
+        // Not waiting (old GUID not found on any other drive) -> normal save_config updates GUID as in 1.7.5.
+        assert!(config::pending_move_for_junction(path, Some("{OLD-BEFORE-REFORMAT-GUID}")).is_none());
+        assert_eq!(set_max_versions(4).unwrap(), 4);
+
+        let raw = std::fs::read_to_string(config::config_path()).unwrap();
+        assert!(
+            raw.contains("{NEW-AFTER-REFORMAT-GUID}"),
+            "normal reformat on same letter must update VolumeId: {}",
+            raw
+        );
     }
 }
