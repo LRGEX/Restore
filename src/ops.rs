@@ -1554,12 +1554,21 @@ pub fn resolve_restore_targets(target: Option<&str>, all: bool) -> Result<Vec<St
     }
 }
 
+/// Return the subset of target folder paths that currently exist and contain
+/// files (so CLI can list each full path and require confirmation / `--yes`
+/// before replacing them).
+pub fn non_empty_destinations(targets: &[String]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|p| Path::new(p).exists() && !sync::is_dir_empty(p))
+        .cloned()
+        .collect()
+}
+
 /// True if any target folder currently exists and contains files (so CLI can
 /// warn & require confirmation / `--yes` before overwriting).
 pub fn any_destination_non_empty(targets: &[String]) -> bool {
-    targets
-        .iter()
-        .any(|p| Path::new(p).exists() && !sync::is_dir_empty(p))
+    !non_empty_destinations(targets).is_empty()
 }
 
 /// Guard for async restore progress polling: once the restore has finished,
@@ -1777,7 +1786,7 @@ pub fn list_versions(target: &str) -> Result<(String, Vec<VersionInfo>), String>
 }
 
 pub fn restore_version(target: &str, version_id: &str) -> Result<String, String> {
-    let cfg = config::load_config();
+    let cfg = config::try_load_config()?;
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     let j = &cfg.junctions[idx];
     if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
@@ -1797,7 +1806,7 @@ pub fn restore_version(target: &str, version_id: &str) -> Result<String, String>
     let needle = version_id.trim();
     let snap = versions
         .iter()
-        .find(|v| v.id == needle || v.display == needle)
+        .find(|v| v.id == needle)
         .ok_or_else(|| {
             let available: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
             format!(
@@ -2032,7 +2041,7 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
         .map_err(|_| "Could not read configuration file. Invalid format.".to_string())?;
     let has_junctions_array = val
         .as_object()
-        .and_then(|o| o.get("Junctions").or_else(|| o.get("junctions")))
+        .and_then(|o| o.get("Junctions"))
         .and_then(|v| v.as_array())
         .is_some();
     if !has_junctions_array {
@@ -5289,6 +5298,77 @@ mod tests {
             err.contains("already deleted"),
             "error must state backup was already deleted: {}",
             err
+        );
+    }
+
+    #[test]
+    fn test_import_config_refuses_lowercase_junctions_key() {
+        let th = TempHome::new("import_lowercase_junctions");
+        let existing = th.sources.join("RealSaves");
+        std::fs::create_dir_all(&existing).unwrap();
+        let _ = add_folder_config(&existing.to_string_lossy(), true, false).unwrap();
+        let cfg_before = std::fs::read_to_string(config::config_path()).unwrap();
+
+        let bad_lower = th.root.join("lower.json");
+        std::fs::write(
+            &bad_lower,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "junctions": [{
+                    "SourcePath": existing.to_string_lossy(),
+                    "AutoRestore": true,
+                    "Created": "t",
+                    "IsGame": false
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = import_config(&bad_lower)
+            .expect_err("lowercase 'junctions' key must be refused because Config only reads 'Junctions'");
+        assert!(err.contains("Invalid format"), "err={}", err);
+        assert_eq!(
+            std::fs::read_to_string(config::config_path()).unwrap(),
+            cfg_before,
+            "real folder list must stay untouched"
+        );
+    }
+
+    #[test]
+    fn test_restore_version_reports_unread_list_and_requires_exact_id() {
+        let th = TempHome::new("restore_version_unread_and_exact_id");
+        let src = th.sources.join("VerFolder");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f.txt"), b"v1").unwrap();
+        let _ = add_folder(&src.to_string_lossy(), true, false, true).unwrap();
+        std::fs::write(src.join("f.txt"), b"v2-longer").unwrap();
+        let _ = sync(Some("VerFolder"), true).unwrap();
+
+        let (_, versions) = list_versions("VerFolder").unwrap();
+        assert_eq!(versions.len(), 1);
+        let exact_id = versions[0].id.clone();
+        let display_str = versions[0].display.clone();
+
+        // Display format is NOT an exact ID and must be rejected, listing the exact ID.
+        let err = restore_version("VerFolder", &display_str)
+            .expect_err("display timestamp must not match exact ID requirement");
+        assert!(err.contains(&exact_id), "error must list valid ID: {}", err);
+
+        // Exact ID succeeds.
+        assert!(restore_version("VerFolder", &exact_id).is_ok());
+        assert_eq!(std::fs::read(src.join("f.txt")).unwrap(), b"v1");
+
+        // Unreadable folder list must say the list cannot be read (NOT "not in your protected list").
+        let cfg_path = config::config_path();
+        let _ = std::fs::remove_file(cfg_path.with_file_name("junction-config.json.bak"));
+        std::fs::write(&cfg_path, "{ corrupt json").unwrap();
+
+        let unread_err = restore_version("VerFolder", &exact_id)
+            .expect_err("restore_version must fail when list is unreadable");
+        assert!(
+            unread_err.contains(config::UNREAD_CONFIG_MSG),
+            "expected unread-list error, got: {}",
+            unread_err
         );
     }
 }

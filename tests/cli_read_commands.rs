@@ -200,6 +200,7 @@ fn test_help_and_version_work_without_home_and_create_no_files() {
             "add",
             "remove",
             "sync",
+            "restore",
             "versions",
             "scan",
             "repair",
@@ -210,8 +211,8 @@ fn test_help_and_version_work_without_home_and_create_no_files() {
         ] {
             assert!(txt.contains(cmd), "help missing '{}':\n{}", cmd, txt);
         }
-        // Help lists ONLY commands that exist now (Step 5b restore & Step 6 init not yet implemented)
-        for future in ["lr restore", "versions restore", "lr init"] {
+        // Help lists ONLY commands that exist now (Step 6 init not yet implemented)
+        for future in ["lr init"] {
             assert!(!txt.contains(future), "help must not list future command '{}':\n{}", future, txt);
         }
     }
@@ -228,7 +229,7 @@ fn test_help_and_version_work_without_home_and_create_no_files() {
     let out = env.run(&["help", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_single_json(&out);
-    assert_eq!(j["commands"].as_array().unwrap().len(), 12);
+    assert_eq!(j["commands"].as_array().unwrap().len(), 13);
 
     // Version (text & JSON)
     let expected_ver = env!("CARGO_PKG_VERSION");
@@ -311,8 +312,10 @@ fn test_unknown_commands_and_bad_args_exit_2() {
     let bad_cases: &[&[&str]] = &[
         &["bogus"],
         &["--unknown"],
-        &["restore", "Saves"],
         &["init", r"C:\Temp"],
+        &["restore"],
+        &["restore", "--all", "Saves"],
+        &["versions", "restore", "Saves"],
         &["add"],
         &["remove"],
         &["repair", "OnlyOneArg"],
