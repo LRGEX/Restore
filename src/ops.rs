@@ -467,10 +467,7 @@ pub fn status() -> StatusReport {
     }
 }
 
-/// Fast folder list for GUI UI-thread refresh: reads config + caches newly
-/// detected `is_game = true` flags WITHOUT hitting the cloud drive for backup
-/// `stat` or `_versions` `read_dir` calls.
-pub fn list_folders_basic() -> Vec<FolderInfo> {
+fn list_folders_basic_inner(persist_is_game: bool) -> (Vec<FolderInfo>, Config) {
     let mut cfg = config::load_config();
     let mut cfg_changed = false;
 
@@ -487,7 +484,7 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
             } else {
                 let detected =
                     gamescan::is_game_path(&j.source_path) || sync::is_game_folder(&j.source_path);
-                if detected {
+                if detected && persist_is_game {
                     j.is_game = true;
                     cfg_changed = true;
                 }
@@ -511,17 +508,24 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
         })
         .collect();
 
-    if cfg_changed {
+    if persist_is_game && cfg_changed {
         let _ = config::save_config(&cfg);
     }
-    out
+    (out, cfg)
+}
+
+/// Fast folder list for GUI UI-thread refresh: reads config + caches newly
+/// detected `is_game = true` flags WITHOUT hitting the cloud drive for backup
+/// `stat` or `_versions` `read_dir` calls.
+pub fn list_folders_basic() -> Vec<FolderInfo> {
+    list_folders_basic_inner(true).0
 }
 
 /// List all protected folders with full live metadata (exists, backup size/age,
-/// version count, waiting state). Used by CLI `list` (and any caller needing backup details).
+/// version count, waiting state). Used by CLI `list` — strictly read-only
+/// (never persists `is_game` back to `junction-config.json`).
 pub fn list_folders() -> Vec<FolderInfo> {
-    let mut out = list_folders_basic();
-    let cfg = config::load_config();
+    let (mut out, cfg) = list_folders_basic_inner(false);
     let now = config::now_unix_secs();
     for (idx, f) in out.iter_mut().enumerate() {
         let j_opt = cfg.junctions.get(idx);

@@ -9,8 +9,26 @@ mod update;
 mod gamescan;
 mod crashlog;
 mod ops;
+mod cli;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Route CLI commands BEFORE crashlog::capture_stderr() so stderr stays attached
+    // to the caller's pipe/console and no stray .lrgex folder is created next to the exe.
+    if cli::is_cli_invocation(&args) {
+        cli::ensure_console_if_unattached();
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("CRASH: {}", info);
+            cli::write_stderr_line(&msg);
+            if config::is_home() {
+                crate::synclog::write(&msg);
+            }
+        }));
+        let code = cli::run(&args[1..]);
+        std::process::exit(code);
+    }
+
     // v1.6.2: crash forensics — stderr (runtime abort messages) into a file.
     // During the stack-overflow hunt the killer clue was on invisible stderr.
     crashlog::capture_stderr();
@@ -21,7 +39,6 @@ fn main() {
     if std::env::var("SLINT_BACKEND").is_err() {
         std::env::set_var("SLINT_BACKEND", "software");
     }
-    let args: Vec<String> = std::env::args().collect();
     let mut sync_mode = false;
     let mut auto_restore = false;
     let mut link_path = String::new();

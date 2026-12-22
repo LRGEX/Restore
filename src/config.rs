@@ -67,7 +67,6 @@ pub fn exe_dir() -> PathBuf {
 /// Override the active LRGEX Restore home directory for this process.
 /// Used by CLI mode (when invoked from an Inno install dir or via `LRGEX_RESTORE_HOME`).
 /// GUI/scheduled-task mode leaves this `None`.
-#[allow(dead_code)]
 pub fn set_home_override(path: Option<PathBuf>) {
     if let Ok(mut guard) = HOME_OVERRIDE.write() {
         *guard = path;
@@ -468,9 +467,39 @@ fn load_config_from(path: &Path) -> Config {
     cfg
 }
 
+/// Check whether `dir` is an initialized LRGEX Restore home WITHOUT creating `.lrgex`.
+pub fn is_home_dir(dir: &Path) -> bool {
+    dir.join(".lrgex").join("home").exists()
+}
+
 pub fn is_home() -> bool {
     // Check WITHOUT creating .lrgex (prevents stray folder on Desktop/Downloads).
-    script_dir().join(".lrgex").join("home").exists()
+    is_home_dir(&script_dir())
+}
+
+/// Resolve the active home directory for CLI mode WITHOUT creating any files or folders.
+/// - When `LRGEX_RESTORE_HOME` is present (tests), it is authoritative and never falls
+///   back to `exe_dir()` or the machine's HKCU registry `HomePath`.
+/// - Otherwise: `exe_dir()` if it is a real home, else registry `HomePath` if it is a
+///   real home, else `None`.
+pub fn resolve_cli_home() -> Option<PathBuf> {
+    if let Some(env_val) = std::env::var_os("LRGEX_RESTORE_HOME") {
+        if env_val.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(env_val);
+        return if is_home_dir(&p) { Some(p) } else { None };
+    }
+    let exe = exe_dir();
+    if is_home_dir(&exe) {
+        return Some(exe);
+    }
+    if let Some(reg_home) = canonical_home() {
+        if is_home_dir(&reg_home) {
+            return Some(reg_home);
+        }
+    }
+    None
 }
 
 /// True when running from an Inno Setup install directory (unins000.exe sits alongside the exe).
