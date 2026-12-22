@@ -88,18 +88,28 @@ fn has_save_files_inner(dir: &Path, visited: &mut usize) -> bool {
 /// PROTECTION LEVEL: numeric-ID paths must be protected at the level where the
 /// ID folders become DIRECT children — that's what keeps Save-ID migration
 /// (renumbering) working after a reinstall. Walks up to the parent of the
-/// TOPMOST numeric segment. No numeric segment → path unchanged.
-pub fn protection_level(path: &Path) -> PathBuf {
-    let parts: Vec<_> = path.components().collect();
-    // Find topmost numeric component (skip drive/root prefix)
-    let start = parts.iter().position(|c| !matches!(
-        c, std::path::Component::Prefix(_) | std::path::Component::RootDir
-    )).unwrap_or(0);
-    for i in start..parts.len() {
-        let name = parts[i].as_os_str().to_string_lossy().to_string();
+/// TOPMOST numeric segment BELOW `base`, so the result can never climb above
+/// `base` (e.g. a numeric Windows username `12345`, a `D:\2024\Steam` library,
+/// or a game folder named `140`). No numeric segment below `base` → path unchanged.
+pub fn protection_level(path: &Path, base: &Path) -> PathBuf {
+    let path_parts: Vec<_> = path.components().collect();
+    let base_parts: Vec<_> = base.components().collect();
+    if base_parts.is_empty() || path_parts.len() <= base_parts.len() {
+        return path.to_path_buf();
+    }
+    let under_base = base_parts.iter().zip(path_parts.iter()).all(|(b, p)| {
+        b.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&p.as_os_str().to_string_lossy())
+    });
+    if !under_base {
+        return path.to_path_buf();
+    }
+    for i in base_parts.len()..path_parts.len() {
+        let name = path_parts[i].as_os_str().to_string_lossy();
         if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
-            // parent of this numeric segment
-            return parts[..i].iter().collect();
+            // parent of this numeric segment (guaranteed >= base)
+            return path_parts[..i].iter().collect();
         }
     }
     path.to_path_buf()
@@ -117,8 +127,8 @@ pub struct FoundSave {
 /// Scan the known save neighborhoods of this PC. Bounded, read-only.
 pub fn find_game_saves(existing: &[String]) -> Vec<FoundSave> {
     let mut out: Vec<FoundSave> = Vec::new();
-    let mut push = |found: PathBuf, reason: &str, out: &mut Vec<FoundSave>| {
-        let protect = protection_level(&found);
+    let push = |found: PathBuf, base: &Path, reason: &str, out: &mut Vec<FoundSave>| {
+        let protect = protection_level(&found, base);
         if protect.to_string_lossy().is_empty() { return; }
         // Overlap check: skip anything equal to / inside / containing an
         // existing junction (nested protection is a trap, not a feature).
@@ -139,28 +149,30 @@ pub fn find_game_saves(existing: &[String]) -> Vec<FoundSave> {
     let home = std::env::var("USERPROFILE").unwrap_or_default();
     let docs = std::env::var("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")).unwrap_or_default();
 
-    // 1. %USERPROFILE%\Saved Games — always a save location
+    // 1. %USERPROFILE%\Saved Games — always a save location (base = Saved Games itself)
     let sg = PathBuf::from(&home).join("Saved Games");
     if sg.is_dir() && dir_nonempty(&sg) {
-        push(sg.clone(), "Windows Saved Games folder", &mut out);
+        push(sg.clone(), &sg, "Windows Saved Games folder", &mut out);
     }
 
-    // 2. Documents\My Games\<game> — every non-empty child is a candidate
+    // 2. Documents\My Games\<game> — every non-empty child is a candidate (base = game folder)
     let my_games = docs.join("My Games");
     if let Ok(entries) = std::fs::read_dir(&my_games) {
         for e in entries.flatten() {
-            if e.path().is_dir() && dir_nonempty(&e.path()) {
-                push(e.path(), "Documents/My Games", &mut out);
+            let game_dir = e.path();
+            if game_dir.is_dir() && dir_nonempty(&game_dir) {
+                push(game_dir.clone(), &game_dir, "Documents/My Games", &mut out);
             }
         }
     }
 
-    // 3. Documents\WB Games\<game>\... — protect at game level (numeric IDs below)
+    // 3. Documents\WB Games\<game>\... — protect at game level (base = game folder)
     let wb = docs.join("WB Games");
     if let Ok(entries) = std::fs::read_dir(&wb) {
         for e in entries.flatten() {
-            if e.path().is_dir() && dir_nonempty(&e.path()) {
-                push(e.path(), "WB Games", &mut out);
+            let game_dir = e.path();
+            if game_dir.is_dir() && dir_nonempty(&game_dir) {
+                push(game_dir.clone(), &game_dir, "WB Games", &mut out);
             }
         }
     }
@@ -178,27 +190,29 @@ pub fn find_game_saves(existing: &[String]) -> Vec<FoundSave> {
         let common = lib.join("steamapps").join("common");
         if let Ok(games) = std::fs::read_dir(&common) {
             for g in games.flatten() {
-                if !g.path().is_dir() { continue; }
+                let game_dir = g.path();
+                if !game_dir.is_dir() { continue; }
                 let name = g.file_name().to_string_lossy().to_string();
                 // look for save-shaped subdirs (BMGame/SaveData etc.) — bounded depth
-                if let Some(save_dir) = find_save_subdir(&g.path()) {
+                if let Some(save_dir) = find_save_subdir(&game_dir) {
                     // Only NOW check cloud (cheaper: manifest reads only for
                     // save-shaped games, not every installed game).
                     if !steam_cloud_active(&steam_root, lib, &name) {
-                        push(save_dir, "game install folder (save data only)", &mut out);
+                        push(save_dir, &game_dir, "game install folder (save data only)", &mut out);
                     } // else: Steam already syncs this game's saves — skip
                 }
             }
         }
     }
 
-    // 5. MS Store games: %LOCALAPPDATA%\Packages\<pkg>\SystemAppData\wgs
+    // 5. MS Store games: %LOCALAPPDATA%\Packages\<pkg>\SystemAppData\wgs (base = package folder)
     let pkgs = std::env::var("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Packages")).unwrap_or_default();
     if let Ok(entries) = std::fs::read_dir(&pkgs) {
         for e in entries.flatten() {
-            let wgs = e.path().join("SystemAppData").join("wgs");
+            let pkg_dir = e.path();
+            let wgs = pkg_dir.join("SystemAppData").join("wgs");
             if wgs.is_dir() && dir_nonempty(&wgs) {
-                push(e.path(), "Microsoft Store game saves (wgs)", &mut out);
+                push(pkg_dir.clone(), &pkg_dir, "Microsoft Store game saves (wgs)", &mut out);
             }
         }
     }
@@ -291,9 +305,14 @@ fn steam_cloud_active(steam_root: &Path, lib: &Path, game_dir_name: &str) -> boo
 
 fn find_save_subdir(game_dir: &Path) -> Option<PathBuf> {
     let mut visited = 0usize;
-    find_save_subdir_inner(game_dir, 0, &mut visited)
+    find_save_subdir_inner(game_dir, game_dir, 0, &mut visited)
 }
-fn find_save_subdir_inner(dir: &Path, depth: usize, visited: &mut usize) -> Option<PathBuf> {
+fn find_save_subdir_inner(
+    game_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<PathBuf> {
     if depth > 3 || *visited > 60 { return None; }
     *visited += 1;
     let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
@@ -302,8 +321,12 @@ fn find_save_subdir_inner(dir: &Path, depth: usize, visited: &mut usize) -> Opti
         if !p.is_dir() { continue; }
         let name = e.file_name().to_string_lossy().to_string();
         if crate::sync::should_skip_pub(&name.to_lowercase()) { continue; }
-        if is_game_path(&p.to_string_lossy()) && dir_nonempty(&p) {
-            return Some(p);
+        // Check only the path BELOW `game_dir` so a Steam library sitting inside
+        // a folder named "Saves" or "Profiles" does not match every subfolder.
+        if let Ok(rel) = p.strip_prefix(game_dir) {
+            if is_game_path(&rel.to_string_lossy()) && dir_nonempty(&p) {
+                return Some(p);
+            }
         }
     }
     for e in &entries {
@@ -311,7 +334,7 @@ fn find_save_subdir_inner(dir: &Path, depth: usize, visited: &mut usize) -> Opti
         if p.is_dir() {
             let name = e.file_name().to_string_lossy().to_lowercase();
             if crate::sync::should_skip_pub(&name) { continue; }
-            if let Some(found) = find_save_subdir_inner(&p, depth + 1, visited) {
+            if let Some(found) = find_save_subdir_inner(game_dir, &p, depth + 1, visited) {
                 return Some(found);
             }
         }
@@ -343,26 +366,157 @@ mod tests {
 
     #[test]
     fn test_protection_level_numeric_walkup() {
-        // numeric ID in path → protect at parent of the topmost numeric segment
-        let p = protection_level(Path::new(r"C:\Steam\userdata\12345\208650\remote"));
+        // numeric ID below base → protect at parent of the topmost numeric segment below base
+        let p = protection_level(
+            Path::new(r"C:\Steam\userdata\12345\208650\remote"),
+            Path::new(r"C:\Steam\userdata"),
+        );
         assert_eq!(p, Path::new(r"C:\Steam\userdata"));
-        let p = protection_level(Path::new(r"C:\Docs\WB Games\Batman Arkham Knight\313100\SaveData"));
+
+        let p = protection_level(
+            Path::new(r"C:\Docs\WB Games\Batman Arkham Knight\313100\SaveData"),
+            Path::new(r"C:\Docs\WB Games\Batman Arkham Knight"),
+        );
         assert_eq!(p, Path::new(r"C:\Docs\WB Games\Batman Arkham Knight"));
-        // no numeric → unchanged
-        let p = protection_level(Path::new(r"C:\Games\Batman\BmGame\SaveData"));
+
+        // Same Batman path even when the Windows user folder is numeric
+        let p = protection_level(
+            Path::new(r"C:\Users\12345\Documents\WB Games\Batman Arkham Knight\313100\SaveData"),
+            Path::new(r"C:\Users\12345\Documents\WB Games\Batman Arkham Knight"),
+        );
+        assert_eq!(
+            p,
+            Path::new(r"C:\Users\12345\Documents\WB Games\Batman Arkham Knight")
+        );
+
+        // Normal cases unchanged
+        let p = protection_level(
+            Path::new(r"C:\Games\Batman\BmGame\SaveData"),
+            Path::new(r"C:\Games\Batman"),
+        );
         assert_eq!(p, Path::new(r"C:\Games\Batman\BmGame\SaveData"));
-        // Saved Games (space, not numeric) → unchanged
-        let p = protection_level(Path::new(r"C:\Users\X\Saved Games"));
+
+        let p = protection_level(
+            Path::new(r"C:\Users\X\Saved Games"),
+            Path::new(r"C:\Users\X\Saved Games"),
+        );
         assert_eq!(p, Path::new(r"C:\Users\X\Saved Games"));
+
+        let p = protection_level(
+            Path::new(r"C:\Users\X\Documents\My Games\Cyberpunk"),
+            Path::new(r"C:\Users\X\Documents\My Games\Cyberpunk"),
+        );
+        assert_eq!(p, Path::new(r"C:\Users\X\Documents\My Games\Cyberpunk"));
+
+        let p = protection_level(
+            Path::new(r"C:\Users\X\AppData\Local\Packages\Studio.Game_abc"),
+            Path::new(r"C:\Users\X\AppData\Local\Packages\Studio.Game_abc"),
+        );
+        assert_eq!(
+            p,
+            Path::new(r"C:\Users\X\AppData\Local\Packages\Studio.Game_abc")
+        );
+    }
+
+    #[test]
+    fn test_protection_level_never_climbs_above_base() {
+        // Bad case 1: Windows username is all digits ("12345") — must NOT offer C:\Users
+        let sg = Path::new(r"C:\Users\12345\Saved Games");
+        assert_eq!(protection_level(sg, sg), sg);
+
+        let my_game = Path::new(r"C:\Users\12345\Documents\My Games\Skyrim");
+        assert_eq!(protection_level(my_game, my_game), my_game);
+
+        let ms_pkg = Path::new(r"C:\Users\12345\AppData\Local\Packages\Studio.Game_abc");
+        assert_eq!(protection_level(ms_pkg, ms_pkg), ms_pkg);
+
+        // Bad case 2: Steam library under a numeric folder ("D:\2024\Steam") — must NOT offer D:\
+        let lib_game = Path::new(r"D:\2024\Steam\steamapps\common\Batman");
+        let lib_save = Path::new(r"D:\2024\Steam\steamapps\common\Batman\BmGame\SaveData");
+        assert_eq!(protection_level(lib_save, lib_game), lib_save);
+
+        // Bad case 3: Steam game folder named "140" — must NOT offer steamapps\common
+        let game_140 = Path::new(r"D:\Steam\steamapps\common\140");
+        let save_140 = Path::new(r"D:\Steam\steamapps\common\140\SaveData");
+        assert_eq!(protection_level(save_140, game_140), save_140);
+
+        let save_140_nested_id = Path::new(r"D:\Steam\steamapps\common\140\313100\SaveData");
+        assert_eq!(protection_level(save_140_nested_id, game_140), game_140);
+
+        // Number-only game folder in Documents\My Games — must NOT offer My Games or C:\Users
+        let numeric_my_game = Path::new(r"C:\Users\Player\Documents\My Games\2048");
+        assert_eq!(protection_level(numeric_my_game, numeric_my_game), numeric_my_game);
+
+        let numeric_user_and_game = Path::new(r"C:\Users\12345\Documents\My Games\140");
+        assert_eq!(
+            protection_level(numeric_user_and_game, numeric_user_and_game),
+            numeric_user_and_game
+        );
+    }
+
+    #[test]
+    fn test_find_save_subdir_ignores_parent_library_name() {
+        let root = std::env::temp_dir().join(format!(
+            "lrgex_gamescan_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Steam library placed inside a folder named "Saves":
+        // 1. A game with NO save subdir must NOT match its Binaries folder.
+        let no_save_game = root
+            .join("Saves")
+            .join("Steam")
+            .join("steamapps")
+            .join("common")
+            .join("NoSaveGame");
+        let binaries = no_save_game.join("Binaries");
+        std::fs::create_dir_all(&binaries).unwrap();
+        std::fs::write(binaries.join("game.dll"), b"dll").unwrap();
+        assert_eq!(
+            find_save_subdir(&no_save_game),
+            None,
+            "parent library named 'Saves' must not make non-save subfolders look like saves"
+        );
+
+        // 2. A game in the same library that DOES have BmGame\SaveData must still find SaveData,
+        //    never its Binaries folder.
+        let real_game = root
+            .join("Saves")
+            .join("Steam")
+            .join("steamapps")
+            .join("common")
+            .join("Batman");
+        let real_bin = real_game.join("Binaries");
+        let real_save = real_game.join("BmGame").join("SaveData");
+        std::fs::create_dir_all(&real_bin).unwrap();
+        std::fs::create_dir_all(&real_save).unwrap();
+        std::fs::write(real_bin.join("game.dll"), b"dll").unwrap();
+        std::fs::write(real_save.join("slot1.sav"), b"save").unwrap();
+        assert_eq!(find_save_subdir(&real_game), Some(real_save));
+
+        // 3. Same check for a Steam library under "Profiles".
+        let prof_game = root
+            .join("Profiles")
+            .join("Steam")
+            .join("steamapps")
+            .join("common")
+            .join("PlainGame");
+        let assets = prof_game.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("tex.bin"), b"tex").unwrap();
+        assert_eq!(find_save_subdir(&prof_game), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn test_discovery_overlap_exclusion() {
         // Existing junction must suppress nested/overlapping candidates
         let existing = vec![r"C:\Users\X\Documents\My Games".to_string()];
-        let out: Vec<FoundSave> = Vec::new();
-        // simulate the push logic via find (single-point check)
-        let protect = protection_level(Path::new(r"C:\Users\X\Documents\My Games\Cyberpunk"));
+        let _ = &existing;
+        let game = Path::new(r"C:\Users\X\Documents\My Games\Cyberpunk");
+        let protect = protection_level(game, game);
         let pl = protect.to_string_lossy().to_lowercase();
         assert!(pl.starts_with(r"c:\users\x\documents\my games")); // would be inside existing → excluded by find_game_saves
     }

@@ -762,7 +762,7 @@ pub fn migrate_pair_key(source: &str) {
     }
 }
 
-/// v1.6.1 ORPHAN CLEANUP: when a migration rename failed (OneDrive lock), the
+/// v1.6.1 ORPHAN CLEANUP: when a migration rename failed (cloud drive lock), the
 /// sync created the keyed folder and the old leaf dir was abandoned forever —
 /// duplicate backups eating cloud space. This removes the superseded leaf dir
 /// when (and only when) the live keyed twin exists AND the leaf dir looks like
@@ -957,7 +957,7 @@ fn letter_of(path: &str) -> String {
 /// shared by short-path migration and drive-letter re-keying. Idempotent.
 /// - Never overwrites an existing `new_key` backup or versions dir.
 /// - Returns `true` if migrated (or nothing to move / `new_key` already exists),
-///   `false` if any rename failed (e.g. OneDrive lock) so the caller can retry
+///   `false` if any rename failed (e.g. cloud drive lock) so the caller can retry
 ///   next time without losing data.
 fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
     if old_key == new_key { return true; }
