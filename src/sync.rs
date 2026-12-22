@@ -1728,16 +1728,6 @@ pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
         Some(l) => l,
         None => return (false, "another LRGEX operation is running — try again in a moment".into()),
     };
-    if let Some(pm) = config::pending_move_for_source(source) {
-        let leaf = Path::new(source).file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        crate::synclog::write(&format!(
-            "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping version restore",
-            leaf, pm.old_key, pm.new_key
-        ));
-        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
-    }
     let leaf = Path::new(source).file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
