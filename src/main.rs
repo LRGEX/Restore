@@ -75,10 +75,8 @@ fn main() {
         sync::sweep_orphaned_temps(); // L7: headless machines never launch the GUI
         sync::sweep_orphaned_restore_dirs(&cfg_guard); // M-5
         let report = ops::sync_all(false);
-        if report.fail_count > 0 && report.ok_count == 0 && report.restored_count == 0 {
-            if config::load_config().unread {
-                std::process::exit(1);
-            }
+        if report.aborted {
+            std::process::exit(1);
         }
         return;
     }

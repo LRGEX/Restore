@@ -318,6 +318,33 @@ fn note_config_read_state(unread: bool, detail: &str) {
     }
 }
 
+/// One shared check for reading `junction-config.json` — distinguishes:
+/// - `Ok`: opened, read, and parsed cleanly
+/// - `Missing`: file does not exist (`NotFound`)
+/// - `Damaged`: file was opened and read, but contains invalid JSON
+/// - `LockedOrUnopenable`: file exists (or metadata failed for non-NotFound reason)
+///   and could not be opened/read (e.g. cloud drive lock or offline placeholder).
+enum PrimaryReadState {
+    Ok(Config, String),
+    Missing,
+    Damaged,
+    LockedOrUnopenable,
+}
+
+fn read_primary_config(path: &Path) -> PrimaryReadState {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+            match serde_json::from_str::<Config>(&clean) {
+                Ok(cfg) => PrimaryReadState::Ok(cfg, clean),
+                Err(_) => PrimaryReadState::Damaged,
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PrimaryReadState::Missing,
+        Err(_) => PrimaryReadState::LockedOrUnopenable,
+    }
+}
+
 /// Fail-closed existence check: `true` if `p` exists OR if metadata lookup failed
 /// for a reason other than `NotFound` (e.g. cloud drive offline / access denied).
 fn file_present_or_blocked(p: &Path) -> bool {
@@ -327,24 +354,65 @@ fn file_present_or_blocked(p: &Path) -> bool {
     }
 }
 
-/// Returns `true` when `home_dir` contains real backup data (`backup/` or
-/// `_versions/` with at least one entry). Distinguishes a brand-new empty home
-/// from a home whose folder list has not been downloaded by the cloud drive yet.
+/// Returns `true` ONLY when `home_dir` contains real LRGEX backup archives in
+/// the exact layout the app itself writes:
+/// - `backup/<key>/<key>.tar.zst`
+/// - `_versions/<key>/<YYYYMMDD_HHMMSS>/*.tar.zst`
+/// Arbitrary user folders or files like `desktop.ini` inside `backup/` do NOT match.
 pub fn home_has_backups(home_dir: &Path) -> bool {
-    let dir_has_entries = |p: &Path| {
-        p.is_dir()
-            && std::fs::read_dir(p)
-                .map(|mut d| d.next().is_some())
-                .unwrap_or(false)
-    };
-    dir_has_entries(&home_dir.join("backup")) || dir_has_entries(&home_dir.join("_versions"))
+    let backup_root = home_dir.join("backup");
+    if let Ok(entries) = std::fs::read_dir(&backup_root) {
+        for e in entries.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.is_empty() && dir.join(format!("{}.tar.zst", name)).is_file() {
+                return true;
+            }
+        }
+    }
+    let versions_root = home_dir.join("_versions");
+    if let Ok(keys) = std::fs::read_dir(&versions_root) {
+        for k in keys.flatten() {
+            let key_dir = k.path();
+            if !key_dir.is_dir() {
+                continue;
+            }
+            if let Ok(snaps) = std::fs::read_dir(&key_dir) {
+                for s in snaps.flatten() {
+                    let snap_dir = s.path();
+                    let snap_name = s.file_name().to_string_lossy().to_string();
+                    if !snap_dir.is_dir() || !crate::sync::is_snapshot_name(&snap_name) {
+                        continue;
+                    }
+                    if let Ok(files) = std::fs::read_dir(&snap_dir) {
+                        for f in files.flatten() {
+                            let p = f.path();
+                            if p.is_file()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .map(|n| n.to_lowercase().ends_with(".tar.zst"))
+                                    .unwrap_or(false)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Lightweight read-only peek for the GUI 500ms refresh timer (no healing, no
 /// writes, no log lines): returns `(is_unread, folder_count)`.
 pub fn peek_config_state() -> (bool, usize) {
     let path = config_path();
-    if let Some((cfg, _)) = parse_config_file(&path) {
+    let primary_state = read_primary_config(&path);
+    if let PrimaryReadState::Ok(cfg, _) = primary_state {
         return (false, cfg.junctions.len());
     }
     let bak = path.with_file_name("junction-config.json.bak");
@@ -352,7 +420,9 @@ pub fn peek_config_state() -> (bool, usize) {
         return (false, cfg.junctions.len());
     }
     let home_dir = script_dir();
-    if file_present_or_blocked(&path) || file_present_or_blocked(&bak) || home_has_backups(&home_dir)
+    if !matches!(primary_state, PrimaryReadState::Missing)
+        || file_present_or_blocked(&bak)
+        || home_has_backups(&home_dir)
     {
         (true, 0)
     } else {
@@ -360,11 +430,31 @@ pub fn peek_config_state() -> (bool, usize) {
     }
 }
 
+/// Handle returned by `archive_unreadable_config()` so callers can restore the
+/// original files verbatim if a subsequent save fails ("nothing changed").
+pub struct ArchivedConfigFiles {
+    /// `(original_path, archived_path, was_moved)`
+    entries: Vec<(PathBuf, PathBuf, bool)>,
+}
+
+impl ArchivedConfigFiles {
+    /// Put archived files back into their original locations (best-effort reverse order).
+    pub fn rollback(&self) {
+        for (orig, dst, was_moved) in self.entries.iter().rev() {
+            if *was_moved {
+                let _ = std::fs::rename(dst, orig);
+            } else {
+                let _ = std::fs::remove_file(dst);
+            }
+        }
+    }
+}
+
 /// Preserve any existing unreadable `junction-config.json` and `.bak` under a
 /// dated filename before replacing the list (via Import Config or explicit user
-/// confirmation to start a new list). Returns the archived path(s), or an error
-/// if an existing file could not be preserved.
-pub fn archive_unreadable_config() -> Result<Vec<PathBuf>, String> {
+/// confirmation to start a new list). If archiving fails partway through, rolls
+/// back any already-archived file so nothing on disk changed.
+pub fn archive_unreadable_config() -> Result<ArchivedConfigFiles, String> {
     let path = config_path();
     let bak = path.with_file_name("junction-config.json.bak");
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -389,34 +479,37 @@ pub fn archive_unreadable_config() -> Result<Vec<PathBuf>, String> {
         ))
     };
 
-    let mut archived = Vec::new();
+    let mut archived = ArchivedConfigFiles { entries: vec![] };
     for (src, ext) in [(&path, "json"), (&bak, "json.bak")] {
         if !file_present_or_blocked(src) {
             continue;
         }
         let dst = pick_dated_path(ext);
-        if std::fs::rename(src, &dst).is_err() {
-            // If rename failed (e.g. lock), fall back to copy so we never lose the old file.
-            if std::fs::copy(src, &dst).is_err() {
-                return Err(format!(
-                    "Could not preserve unreadable '{}' before replacing it — nothing changed.",
-                    src.display()
-                ));
-            }
-        }
+        let was_moved = if std::fs::rename(src, &dst).is_ok() {
+            true
+        } else if std::fs::copy(src, &dst).is_ok() {
+            false
+        } else {
+            archived.rollback();
+            return Err(format!(
+                "Could not preserve unreadable '{}' before replacing it — nothing changed.",
+                src.display()
+            ));
+        };
         crate::synclog::write(&format!(
             "[CONFIG-ARCHIVE] preserved unreadable '{}' as '{}'",
             src.display(),
             dst.display()
         ));
-        archived.push(dst);
+        archived.entries.push((src.to_path_buf(), dst, was_moved));
     }
     Ok(archived)
 }
 
 /// Save config with path contraction (absolute → portable).
-/// Always refuses to save an unread `Config` (`cfg.unread == true`) so a failed
-/// load can never overwrite a good `junction-config.json` or its `.bak`.
+/// Always refuses to save:
+/// - an unread `Config` (`cfg.unread == true`), OR
+/// - when `junction-config.json` currently exists but cannot be opened (locked/offline).
 pub fn save_config(cfg: &Config) -> bool {
     if cfg.unread {
         crate::synclog::write(
@@ -427,6 +520,12 @@ pub fn save_config(cfg: &Config) -> bool {
     // L5/M-T2: returns success AND logs on failure — a silently-dropped
     // junction (full disk, cloud drive lock) was invisible to the user.
     let path = config_path();
+    if matches!(read_primary_config(&path), PrimaryReadState::LockedOrUnopenable) {
+        crate::synclog::write(
+            "[CONFIG-REFUSE] refusing to replace junction-config.json while it exists but cannot be opened — existing file untouched",
+        );
+        return false;
+    }
     let mut cfg = cfg.clone();
     let now = now_unix_secs();
     for j in &mut cfg.junctions {
@@ -496,19 +595,23 @@ fn load_config_from(path: &Path) -> Config {
 }
 
 fn load_config_from_result(path: &Path) -> Result<Config, String> {
-    let (mut cfg, raw) = match parse_config_file(path) {
-        Some(ok) => ok,
-        None => {
-            let bak = path.with_file_name("junction-config.json.bak");
+    let bak = path.with_file_name("junction-config.json.bak");
+    let mut read_only_from_bak = false;
+    let (mut cfg, raw) = match read_primary_config(path) {
+        PrimaryReadState::Ok(cfg, clean) => (cfg, clean),
+        state @ (PrimaryReadState::Missing | PrimaryReadState::Damaged) => {
+            let primary_damaged = matches!(state, PrimaryReadState::Damaged);
             match parse_config_file(&bak) {
                 Some((recovered, clean)) => {
-                    crate::synclog::write("[CONFIG-RECOVER] junction-config.json unreadable/corrupt — recovered from .bak");
-                    // Restore primary atomically WITHOUT clobbering the good .bak
+                    // Only repair primary from .bak when primary is missing or was read and damaged.
+                    crate::synclog::write(
+                        "[CONFIG-RECOVER] junction-config.json missing/damaged — recovered from .bak",
+                    );
                     let _ = write_atomic(path, &clean, false);
                     (recovered, clean)
                 }
                 None => {
-                    if file_present_or_blocked(path) || file_present_or_blocked(&bak) {
+                    if primary_damaged || file_present_or_blocked(&bak) {
                         note_config_read_state(
                             true,
                             "junction-config.json and .bak could not be read or parsed — nothing changed",
@@ -539,9 +642,40 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                 }
             }
         }
+        PrimaryReadState::LockedOrUnopenable => {
+            // Primary file exists but cannot be opened (e.g. short cloud drive lock / offline).
+            // May read from .bak so syncing is not blocked, but MUST write nothing to disk.
+            match parse_config_file(&bak) {
+                Some((recovered, clean)) => {
+                    read_only_from_bak = true;
+                    (recovered, clean)
+                }
+                None => {
+                    note_config_read_state(
+                        true,
+                        "junction-config.json could not be opened and .bak is unavailable — nothing changed",
+                    );
+                    return Err(format!(
+                        "Could not open '{}' (and backup recovery failed). {}",
+                        path.display(),
+                        UNREAD_CONFIG_MSG
+                    ));
+                }
+            }
+        }
     };
     cfg.unread = false;
     note_config_read_state(false, "");
+
+    // Read-only fallback from .bak while main file is locked/unopenable: expand
+    // paths in memory only and write NOTHING (no backup migration, no healing save).
+    if read_only_from_bak {
+        for j in &mut cfg.junctions {
+            let expanded_raw = crate::pathutil::expand(&j.source_path);
+            j.source_path = crate::pathutil::expand_short_path(&expanded_raw);
+        }
+        return Ok(cfg);
+    }
     let mut needs_save = false;
     let now = now_unix_secs();
     let user_profile = std::env::var("USERPROFILE").unwrap_or_default();

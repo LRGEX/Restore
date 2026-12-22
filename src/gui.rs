@@ -833,6 +833,33 @@ fn show_unread_list_dialog() {
         .show();
 }
 
+/// Shared add-folder prompt & config-add step used by both Browse and Backup Folder.
+/// In normal use (`!unread`) calls `ops::add_folder_config`; in the unread state asks
+/// "Start a new folder list?" (default No) and calls `ops::start_new_list_and_add_folder`.
+/// Returns `None` if cancelled by the user.
+fn prompt_and_add_folder(
+    path: &str,
+    unread: bool,
+    ar_title: &str,
+    ar_prompt: &str,
+) -> Option<Result<ops::AddConfigOutcome, String>> {
+    if unread && !confirm_start_new_list() {
+        return None;
+    }
+    let ar = rfd::MessageDialog::new()
+        .set_title(ar_title)
+        .set_description(ar_prompt)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes;
+    let res = if unread {
+        ops::start_new_list_and_add_folder(path, ar, false)
+    } else {
+        ops::add_folder_config(path, ar, false)
+    };
+    Some(res)
+}
+
 use crate::{config, sync, health, synclog, ops};
 
 pub fn run() {
@@ -990,56 +1017,24 @@ pub fn run() {
                 // MessageDialog + config update on background thread (appears on top)
                 std::thread::spawn(move || {
                     let live_cfg = config::load_config();
-                    if live_cfg.unread {
-                        if !confirm_start_new_list() {
-                            return;
-                        }
+                    let already = !live_cfg.unread
+                        && live_cfg
+                            .junctions
+                            .iter()
+                            .any(|j| config::same_path(&j.source_path, &p));
+                    if !already {
                         let leaf = ops::leaf_name(&p);
-                        let ar = rfd::MessageDialog::new()
-                            .set_title("Add Folder")
-                            .set_description(&format!("Add '{}' to sync list?\n\nEnable auto-restore?", leaf))
-                            .set_buttons(rfd::MessageButtons::YesNo)
-                            .show() == rfd::MessageDialogResult::Yes;
-                        match ops::start_new_list_and_add_folder(&p, ar, false) {
+                        let prompt = format!("Add '{}' to sync list?\n\nEnable auto-restore?", leaf);
+                        let Some(add_res) = prompt_and_add_folder(&p, live_cfg.unread, "Add Folder", &prompt) else {
+                            return;
+                        };
+                        match add_res {
                             Ok(outcome) => {
                                 let msg = match ops::sync_one(&outcome.path, true) {
                                     Ok(r) => r.message,
                                     Err(e) => e,
                                 };
                                 let p_ui = outcome.path;
-                                w.upgrade_in_event_loop(move |a| {
-                                    a.set_source_text(p_ui.into());
-                                    a.set_status_text(msg.into());
-                                    refresh_folders(&a);
-                                }).ok();
-                            }
-                            Err(err) => {
-                                rfd::MessageDialog::new()
-                                    .set_title("Error")
-                                    .set_description(&err)
-                                    .set_buttons(rfd::MessageButtons::Ok)
-                                    .show();
-                            }
-                        }
-                        return;
-                    }
-                    let already = live_cfg
-                        .junctions
-                        .iter()
-                        .any(|j| config::same_path(&j.source_path, &p));
-                    if !already {
-                        let leaf = ops::leaf_name(&p);
-                        let ar = rfd::MessageDialog::new()
-                            .set_title("Add Folder")
-                            .set_description(&format!("Add '{}' to sync list?\n\nEnable auto-restore?", leaf))
-                            .set_buttons(rfd::MessageButtons::YesNo)
-                            .show() == rfd::MessageDialogResult::Yes;
-
-                        // Load/mutate config AFTER the Yes/No answer via shared ops::add_folder.
-                        match ops::add_folder(&p, ar, false, true) {
-                            Ok(res) => {
-                                let p_ui = res.path;
-                                let msg = res.message;
                                 w.upgrade_in_event_loop(move |a| {
                                     a.set_source_text(p_ui.into());
                                     a.set_status_text(msg.into());
@@ -1077,45 +1072,8 @@ pub fn run() {
                     return;
                 }
                 let cfg = config::load_config();
-                if cfg.unread {
-                    if !confirm_start_new_list() {
-                        return;
-                    }
-                    let leaf = ops::leaf_name(&path);
-                    let ar = rfd::MessageDialog::new()
-                        .set_title("Auto-Restore")
-                        .set_description(&format!("Enable auto-restore for '{}'?", leaf))
-                        .set_buttons(rfd::MessageButtons::YesNo)
-                        .show() == rfd::MessageDialogResult::Yes;
-                    let outcome = match ops::start_new_list_and_add_folder(&path, ar, false) {
-                        Ok(o) => o,
-                        Err(err) => {
-                            rfd::MessageDialog::new()
-                                .set_title("Error")
-                                .set_description(&err)
-                                .set_buttons(rfd::MessageButtons::Ok)
-                                .show();
-                            return;
-                        }
-                    };
-                    a.set_operation_running(true);
-                    a.set_status_text(format!("Compressing {}...", outcome.name).into());
-                    let w3 = w.clone();
-                    std::thread::spawn(move || {
-                        let msg = match ops::sync_one(&outcome.path, true) {
-                            Ok(r) => r.message,
-                            Err(e) => e,
-                        };
-                        w3.upgrade_in_event_loop(move |a| {
-                            refresh_folders(&a);
-                            a.set_operation_running(false);
-                            a.set_status_text(msg.into());
-                        }).ok();
-                    });
-                    return;
-                }
-                // L2: normalized dedup
-                if cfg.junctions.iter().any(|j| config::same_path(&j.source_path, &path)) {
+                // L2: normalized dedup (only when list is readable)
+                if !cfg.unread && cfg.junctions.iter().any(|j| config::same_path(&j.source_path, &path)) {
                     let leaf_name = ops::leaf_name(&path);
                     a.set_status_text(format!("Compressing {}...", leaf_name).into());
                     a.set_operation_running(true);
@@ -1132,12 +1090,11 @@ pub fn run() {
                     return;
                 }
                 let leaf = ops::leaf_name(&path);
-                let ar = rfd::MessageDialog::new()
-                    .set_title("Auto-Restore")
-                    .set_description(&format!("Enable auto-restore for '{}'?", leaf))
-                    .set_buttons(rfd::MessageButtons::YesNo)
-                    .show() == rfd::MessageDialogResult::Yes;
-                let outcome = match ops::add_folder_config(&path, ar, false) {
+                let prompt = format!("Enable auto-restore for '{}'?", leaf);
+                let Some(add_res) = prompt_and_add_folder(&path, cfg.unread, "Auto-Restore", &prompt) else {
+                    return;
+                };
+                let outcome = match add_res {
                     Ok(o) => o,
                     Err(err) => {
                         rfd::MessageDialog::new()
@@ -1267,6 +1224,11 @@ pub fn run() {
         let w = app.as_weak();
         app.on_toggle_clicked(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
+                let cfg = config::load_config();
+                if cfg.unread {
+                    show_unread_list_dialog();
+                    return;
+                }
                 let idx = a.get_selected_index();
                 if idx < 0 {
                     rfd::MessageDialog::new()
@@ -1276,7 +1238,6 @@ pub fn run() {
                         .show();
                     return;
                 }
-                let cfg = config::load_config();
                 let i = idx as usize;
                 if i >= cfg.junctions.len() { return; }
                 let source_path = cfg.junctions[i].source_path.clone();
@@ -1302,6 +1263,11 @@ pub fn run() {
         let w = app.as_weak();
         app.on_remove_clicked(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
+            let cfg = config::load_config();
+            if cfg.unread {
+                show_unread_list_dialog();
+                return;
+            }
             let idx = a.get_selected_index();
             if idx < 0 {
                 rfd::MessageDialog::new()
@@ -1311,7 +1277,6 @@ pub fn run() {
                     .show();
                 return;
             }
-            let cfg = config::load_config();
             let i = idx as usize;
             if i >= cfg.junctions.len() { return; }
             let source_path = cfg.junctions[i].source_path.clone();
@@ -1325,13 +1290,11 @@ pub fn run() {
             let (resolved_path, name, has_backup) = match ops::remove_folder_from_config(&source_path) {
                 Ok(v) => v,
                 Err(err) => {
-                    if err.contains("Could not save") {
-                        rfd::MessageDialog::new()
-                            .set_title("Error")
-                            .set_description(&err)
-                            .set_buttons(rfd::MessageButtons::Ok)
-                            .show();
-                    }
+                    rfd::MessageDialog::new()
+                        .set_title("Error")
+                        .set_description(&err)
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
                     return;
                 }
             };
@@ -1748,6 +1711,10 @@ pub fn run() {
         app.on_interval_clicked(move || {
             if let Some(a) = w.upgrade() {
                 let cfg = config::load_config();
+                if cfg.unread {
+                    show_unread_list_dialog();
+                    return;
+                }
                 a.set_input_title("Sync Interval".into());
                 a.set_input_mode(0);
                 a.set_input_prompt(format!("Current: {} min. Enter new interval (1+):", cfg.sync_interval_minutes).into());
@@ -1763,6 +1730,10 @@ pub fn run() {
         app.on_maxversions_clicked(move || {
             if let Some(a) = w.upgrade() {
                 let cfg = config::load_config();
+                if cfg.unread {
+                    show_unread_list_dialog();
+                    return;
+                }
                 a.set_input_title("Max Versions".into());
                 a.set_input_mode(1);
                 a.set_input_prompt(format!("Current: {}. Enter new limit (1+):", cfg.max_versions).into());
@@ -1778,6 +1749,10 @@ pub fn run() {
         app.on_exclusions_clicked(move || {
             if let Some(a) = w.upgrade() {
                 let cfg = config::load_config();
+                if cfg.unread {
+                    show_unread_list_dialog();
+                    return;
+                }
                 let current = cfg.excluded_names.join(", ");
                 a.set_input_title("Manage Exclusions".into());
                 a.set_input_mode(2);
@@ -1800,6 +1775,10 @@ pub fn run() {
         app.on_versions_clicked(move |idx| {
             let a = match w.upgrade() { Some(a) => a, None => return };
             let cfg = config::load_config();
+            if cfg.unread {
+                show_unread_list_dialog();
+                return;
+            }
             let i = idx as usize;
             if i >= cfg.junctions.len() { return; }
             let source = cfg.junctions[i].source_path.clone();

@@ -198,6 +198,7 @@ pub struct SyncReport {
     pub restored_count: usize,
     pub skipped_count: usize,
     pub fail_count: usize,
+    pub aborted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -816,9 +817,12 @@ pub fn add_folder_config(
 }
 
 /// Explicit recovery path when the folder list cannot be read and the user
-/// confirmed "Start a new folder list" (default No): preserves any unreadable
-/// `junction-config.json` / `.bak` under a dated filename first, then writes a
-/// fresh list containing only `raw_path`.
+/// confirmed "Start a new folder list" (default No):
+/// - First re-checks whether the list became readable while the confirmation
+///   dialog was open; if so, adds the folder normally and archives nothing.
+/// - Otherwise preserves any unreadable `junction-config.json` / `.bak` under a
+///   dated filename first, then saves a fresh list. If saving fails, puts the
+///   archived files back so nothing on disk changed.
 pub fn start_new_list_and_add_folder(
     raw_path: &str,
     auto_restore: bool,
@@ -833,7 +837,14 @@ pub fn start_new_list_and_add_folder(
         return Err(format!("Path is not a directory: {}", path_str));
     }
 
-    config::archive_unreadable_config()?;
+    // Re-check live config after the Yes answer: if the cloud drive finished
+    // downloading/unlocking the real list while the question was open, add to
+    // it the normal way and archive nothing.
+    if config::try_load_config().is_ok() {
+        return add_folder_config(raw_path, auto_restore, is_game);
+    }
+
+    let archived = config::archive_unreadable_config()?;
 
     let name = leaf_name(&path_str);
     let mut cfg = Config::default();
@@ -846,8 +857,9 @@ pub fn start_new_list_and_add_folder(
         waiting_since: None,
     });
     if !config::save_config(&cfg) {
+        archived.rollback();
         return Err(
-            "Could not save the new folder list (disk full or cloud drive lock?) — the folder was NOT added."
+            "Could not save the new folder list (disk full or cloud drive lock?) — nothing changed."
                 .into(),
         );
     }
@@ -1179,6 +1191,10 @@ pub fn sync_one_pair(
 /// Sync all configured pairs — identical logic to scheduled `-sync`, with
 /// optional `force` override and structured `SyncReport` output.
 pub fn sync_all(force: bool) -> SyncReport {
+    sync_all_with_hook(force, |_| {})
+}
+
+pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize)) -> SyncReport {
     let cfg = config::load_config();
     if cfg.unread {
         synclog::write("[SYNC-ABORT] folder list cannot be read — sync skipped, nothing changed");
@@ -1193,6 +1209,7 @@ pub fn sync_all(force: bool) -> SyncReport {
             restored_count: 0,
             skipped_count: 0,
             fail_count: 1,
+            aborted: true,
         };
     }
     let mut results: Vec<SyncPairResult> = Vec::with_capacity(cfg.junctions.len());
@@ -1200,6 +1217,7 @@ pub fn sync_all(force: bool) -> SyncReport {
     let mut fail = 0i32;
     let mut restored = 0i32;
     let mut lock_skipped = 0i32;
+    let mut aborted = false;
     let mut restored_names: Vec<String> = vec![];
 
     synclog::write("------------------------------------------------------------");
@@ -1209,13 +1227,14 @@ pub fn sync_all(force: bool) -> SyncReport {
     ));
     synclog::write_progress("");
 
-    for j in &cfg.junctions {
+    for (pair_idx, j) in cfg.junctions.iter().enumerate() {
         let leaf = leaf_name(&j.source_path);
         // M-5: re-validate against the LIVE config each iteration so a
         // mid-cycle Remove never resurrects a deleted backup.
         let live = config::load_config();
         if live.unread {
             synclog::write("[SYNC-ABORT] folder list became unreadable mid-cycle — stopping sync, nothing changed");
+            aborted = true;
             fail += 1;
             results.push(SyncPairResult {
                 name: leaf,
@@ -1345,9 +1364,14 @@ pub fn sync_all(force: bool) -> SyncReport {
                 });
             }
         }
+        after_pair(pair_idx);
     }
 
-    if ok + restored + fail == 0 && lock_skipped > 0 {
+    if aborted {
+        synclog::write(
+            "Sync aborted because folder list became unreadable — previous status and last-sync marker kept.",
+        );
+    } else if ok + restored + fail == 0 && lock_skipped > 0 {
         synclog::write(&format!(
             "Done: all {} skipped (lock held) — previous status kept.",
             lock_skipped
@@ -1370,6 +1394,7 @@ pub fn sync_all(force: bool) -> SyncReport {
         restored_count: restored as usize,
         skipped_count,
         fail_count: fail as usize,
+        aborted,
     }
 }
 
@@ -1387,6 +1412,7 @@ pub fn sync(target: Option<&str>, force: bool) -> Result<SyncReport, String> {
                 restored_count,
                 skipped_count,
                 fail_count,
+                aborted: false,
             })
         }
         None => Ok(sync_all(force)),
@@ -1905,11 +1931,16 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
         .map_err(|_| "Could not read configuration file. Invalid format.".to_string())?;
     // If the current home's folder list cannot be read, preserve any damaged
     // junction-config.json / .bak under a dated filename before replacing it.
-    if config::try_load_config().is_err() {
-        config::archive_unreadable_config()?;
-    }
+    let archived = if config::try_load_config().is_err() {
+        Some(config::archive_unreadable_config()?)
+    } else {
+        None
+    };
     let count = cfg.junctions.len();
     if !config::save_config(&cfg) {
+        if let Some(ref a) = archived {
+            a.rollback();
+        }
         return Err(
             "Import parsed but could not be saved (disk full or cloud drive lock?) — NOTHING changed."
                 .into(),
@@ -4073,5 +4104,228 @@ mod tests {
         let ok_lines = log.lines().filter(|l| l.contains("[CONFIG-OK]")).count();
         assert_eq!(err_lines, 1, "must log [CONFIG-ERROR] once, not flood:\n{}", log);
         assert_eq!(ok_lines, 1, "must log [CONFIG-OK] once on recovery:\n{}", log);
+    }
+
+    #[test]
+    fn test_start_new_list_rechecks_and_adds_normally_when_list_recovers_before_yes() {
+        let th = TempHome::new("start_new_recheck");
+        let existing = th.sources.join("ExistingSaves");
+        let added = th.sources.join("NewSaves");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::create_dir_all(&added).unwrap();
+
+        let _ = add_folder_config(&existing.to_string_lossy(), true, false).unwrap();
+        let cfg_path = config::config_path();
+        let good_raw = std::fs::read_to_string(&cfg_path).unwrap();
+
+        // List was temporarily unreadable when the dialog opened, then cloud drive finished
+        // downloading the good list BEFORE the user clicked Yes.
+        std::fs::write(&cfg_path, "{ temporarily unreadable").unwrap();
+        assert!(config::load_config().unread);
+        std::fs::write(&cfg_path, &good_raw).unwrap();
+
+        let out = start_new_list_and_add_folder(&added.to_string_lossy(), true, false)
+            .expect("should add normally once list is readable");
+        assert_eq!(out.name, "NewSaves");
+
+        // Both ExistingSaves AND NewSaves must be present, and NOTHING archived.
+        let final_cfg = config::load_config();
+        assert!(!final_cfg.unread);
+        assert_eq!(final_cfg.junctions.len(), 2, "must keep ExistingSaves and add NewSaves");
+        let archived_count = std::fs::read_dir(th.home.join(".lrgex"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("junction-config.unreadable-"))
+            .count();
+        assert_eq!(archived_count, 0, "must archive nothing when list recovered before Yes");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_locked_primary_uses_bak_readonly_without_overwriting_and_allows_sync() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let th = TempHome::new("locked_primary_bak");
+        let f_a = th.sources.join("FolderA");
+        let f_b = th.sources.join("FolderB");
+        std::fs::create_dir_all(&f_a).unwrap();
+        std::fs::create_dir_all(&f_b).unwrap();
+        std::fs::write(f_a.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(f_b.join("b.txt"), b"beta").unwrap();
+
+        // Save 1: [FolderA] -> primary has FolderA
+        let _ = add_folder_config(&f_a.to_string_lossy(), true, false).unwrap();
+        // Save 2: [FolderA, FolderB] -> .bak has OLDER [FolderA], primary has NEWER [FolderA, FolderB]
+        let _ = add_folder_config(&f_b.to_string_lossy(), true, false).unwrap();
+
+        let cfg_path = config::config_path();
+        let bak_path = cfg_path.with_file_name("junction-config.json.bak");
+        let newer_primary = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(newer_primary.contains("FolderA") && newer_primary.contains("FolderB"));
+        assert!(bak_path.exists());
+
+        // Hold an EXCLUSIVE lock (share_mode = 0) on junction-config.json so it exists
+        // but cannot be opened (simulating a short cloud drive lock).
+        let lock_primary = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&cfg_path)
+            .expect("exclusive lock on junction-config.json");
+
+        // 1. load_config may read from .bak (not unread), and must write NOTHING.
+        let cfg = config::load_config();
+        assert!(!cfg.unread, "readable .bak during short primary lock must not mark unread");
+        assert_eq!(cfg.junctions.len(), 1);
+        assert!(cfg.junctions[0].source_path.contains("FolderA"));
+
+        // 2. save_config must REFUSE to replace a primary that exists but cannot be opened.
+        assert!(
+            !config::save_config(&cfg),
+            "save_config must refuse to replace an unopenable primary file"
+        );
+        assert!(set_max_versions(9).is_err());
+
+        // 3. A short lock must NOT block syncing when .bak is readable.
+        let rep = sync_all(true);
+        assert!(!rep.aborted);
+        assert_eq!(rep.ok_count, 1);
+        assert_eq!(rep.fail_count, 0);
+
+        // 4. Release the lock -> the NEWER primary file must still be intact (not overwritten by .bak!).
+        drop(lock_primary);
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            newer_primary,
+            "locked primary must never be overwritten by older .bak or healing save"
+        );
+    }
+
+    #[test]
+    fn test_sync_all_mid_cycle_unread_aborts_without_writing_status_or_marker() {
+        let th = TempHome::new("mid_cycle_unread");
+        let f1 = th.sources.join("FirstFolder");
+        let f2 = th.sources.join("SecondFolder");
+        std::fs::create_dir_all(&f1).unwrap();
+        std::fs::create_dir_all(&f2).unwrap();
+        std::fs::write(f1.join("one.txt"), b"1").unwrap();
+        std::fs::write(f2.join("two.txt"), b"2").unwrap();
+
+        let _ = add_folder_config(&f1.to_string_lossy(), true, false).unwrap();
+        let _ = add_folder_config(&f2.to_string_lossy(), true, false).unwrap();
+        let cfg_path = config::config_path();
+        let bak_path = cfg_path.with_file_name("junction-config.json.bak");
+        let _ = std::fs::remove_file(&bak_path);
+        let _ = std::fs::remove_file(health::status_path());
+        let _ = std::fs::remove_file(config::last_sync_marker_path());
+
+        let rep = sync_all_with_hook(true, |idx| {
+            if idx == 0 {
+                // Corrupt config right after the first folder finishes
+                std::fs::write(&cfg_path, "{ unreadable mid-cycle").unwrap();
+            }
+        });
+
+        assert!(rep.aborted, "sync_all must set aborted = true when config becomes unread mid-cycle");
+        assert_eq!(rep.ok_count, 1);
+        assert_eq!(rep.fail_count, 1);
+        assert!(
+            !health::status_path().exists(),
+            "aborted mid-cycle sync must NOT write sync-status.json"
+        );
+        assert!(
+            !config::last_sync_marker_path().exists(),
+            "aborted mid-cycle sync must NOT write last-sync-complete marker"
+        );
+    }
+
+    #[test]
+    fn test_home_has_backups_ignores_user_files_and_desktop_ini_only_matches_real_archives() {
+        let th = TempHome::new("home_has_backups_strict");
+
+        // User's own backup/ folder with desktop.ini, photos, and non-matching files -> NOT LRGEX backups!
+        std::fs::create_dir_all(th.home.join("backup").join("MyPhotos")).unwrap();
+        std::fs::write(th.home.join("backup").join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        std::fs::write(th.home.join("backup").join("MyPhotos").join("pic.jpg"), b"jpg").unwrap();
+        std::fs::write(th.home.join("backup").join("random.tar.zst"), b"not-in-key-subdir").unwrap();
+        std::fs::create_dir_all(th.home.join("_versions").join("MyGame").join("not_a_stamp")).unwrap();
+        std::fs::write(th.home.join("_versions").join("desktop.ini"), b"ini").unwrap();
+        std::fs::write(
+            th.home
+                .join("_versions")
+                .join("MyGame")
+                .join("not_a_stamp")
+                .join("fake.tar.zst"),
+            b"fake",
+        )
+        .unwrap();
+
+        assert!(
+            !config::home_has_backups(&th.home),
+            "user backup folder and desktop.ini must NOT trigger unread state"
+        );
+        assert!(!config::load_config().unread);
+        let h = health::evaluate_health(true, false);
+        assert_eq!(h.status, "GREEN");
+        assert_eq!(h.label, "Ready — add a folder to start backing up");
+
+        // Real LRGEX backup layout: backup/<key>/<key>.tar.zst -> detected!
+        let real_bdir = th.home.join("backup").join("Saves_11223344");
+        std::fs::create_dir_all(&real_bdir).unwrap();
+        std::fs::write(real_bdir.join("Saves_11223344.tar.zst"), b"real-archive").unwrap();
+        assert!(config::home_has_backups(&th.home));
+        assert!(config::load_config().unread);
+
+        // Remove real backup/, add real LRGEX snapshot layout: _versions/<key>/<YYYYMMDD_HHMMSS>/*.tar.zst -> detected!
+        std::fs::remove_dir_all(&real_bdir).unwrap();
+        assert!(!config::home_has_backups(&th.home));
+        let real_vdir = th
+            .home
+            .join("_versions")
+            .join("Saves_11223344")
+            .join("20261222_083000");
+        std::fs::create_dir_all(&real_vdir).unwrap();
+        std::fs::write(real_vdir.join("Saves_11223344.tar.zst"), b"real-snap").unwrap();
+        assert!(config::home_has_backups(&th.home));
+        assert!(config::load_config().unread);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_archive_rollback_restores_old_files_when_archiving_fails_halfway() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let th = TempHome::new("archive_rollback");
+        let cfg_path = config::config_path();
+        let bak_path = cfg_path.with_file_name("junction-config.json.bak");
+        let damaged_primary = "{ damaged primary to keep";
+        let damaged_bak = "{ damaged bak locked";
+        std::fs::write(&cfg_path, damaged_primary).unwrap();
+        std::fs::write(&bak_path, damaged_bak).unwrap();
+
+        // Exclusively lock .bak so primary renames to dated file, then .bak rename+copy BOTH fail ->
+        // rollback MUST move primary right back to junction-config.json!
+        let lock_bak = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&bak_path)
+            .expect("exclusive lock on .bak");
+
+        assert!(config::archive_unreadable_config().is_err());
+        drop(lock_bak);
+
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            damaged_primary,
+            "primary file must be restored verbatim after mid-archive failure"
+        );
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), damaged_bak);
+        let leftover_archives = std::fs::read_dir(th.home.join(".lrgex"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("junction-config.unreadable-"))
+            .count();
+        assert_eq!(leftover_archives, 0, "rollback must leave no partial archived files behind");
     }
 }
