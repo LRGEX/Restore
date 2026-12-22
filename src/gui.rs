@@ -1546,7 +1546,7 @@ pub fn run() {
                 for (p, _reason) in &selected {
                     match ops::add_folder_config(p, true, true) {
                         Ok(outcome) if outcome.already_tracked => continue,
-                        Ok(outcome) => match ops::sync_one(&outcome.path, true) {
+                        Ok(outcome) => match ops::sync_one_pair(&outcome.path, true, false) {
                             Ok(r) if r.outcome == "ok" => added += 1,
                             _ => failed += 1,
                         },

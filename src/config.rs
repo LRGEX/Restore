@@ -243,7 +243,11 @@ pub fn save_config(cfg: &Config) -> bool {
                 j.volume_id = Some(g);
             }
         }
-        j.source_path = crate::pathutil::contract(&j.source_path);
+        if has_pending_short_migration(&j.source_path) {
+            j.source_path = crate::pathutil::contract_raw(&j.source_path);
+        } else {
+            j.source_path = crate::pathutil::contract(&j.source_path);
+        }
     }
     match serde_json::to_string_pretty(&cfg) {
         Ok(data) => {
@@ -344,14 +348,21 @@ fn load_config_from(path: &Path) -> Config {
 
         // v1.7 DRIVE HEALING: drive letters reshuffle after a format (E:→D:).
         // Volume GUIDs don't. Heal + re-key the backup so it follows the path.
+        // If rekey_backup fails (e.g. file lock), do NOT save the new path —
+        // keep the old path on disk so the next load retries cleanly.
         {
             let stored = j.volume_id.clone();
             if let Some(healed) = heal_drive_letter(&j.source_path, stored.as_deref()) {
-                rekey_backup(&j.source_path, &healed);
-                crate::synclog::write(&format!(
-                    "  [HEAL-DRIVE] {} -> {}", j.source_path, healed));
-                j.source_path = healed;
-                needs_save = true;
+                if rekey_backup(&j.source_path, &healed) {
+                    crate::synclog::write(&format!(
+                        "  [HEAL-DRIVE] {} -> {}", j.source_path, healed));
+                    j.source_path = healed;
+                    needs_save = true;
+                } else {
+                    crate::synclog::write(&format!(
+                        "  [HEAL-DRIVE-RETRY] {} -> {} deferred (backup move failed — will retry next load)",
+                        j.source_path, healed));
+                }
             }
         }
     }
@@ -366,7 +377,11 @@ fn load_config_from(path: &Path) -> Config {
             if let Some(ref raw_short) = deferred_short_raw[i] {
                 j.source_path = raw_short.clone();
             } else {
-                j.source_path = crate::pathutil::contract(&j.source_path);
+                if has_pending_short_migration(&j.source_path) {
+            j.source_path = crate::pathutil::contract_raw(&j.source_path);
+        } else {
+            j.source_path = crate::pathutil::contract(&j.source_path);
+        }
             }
         }
         if let Ok(new_raw) = serde_json::to_string_pretty(&contracted) {
@@ -504,12 +519,6 @@ pub fn safe_filename(name: &str) -> String {
     s
 }
 
-/// Collision-proof + reinstall-stable storage key for a junction source path.
-/// Hash base is the CONTRACTED form (pathutil::contract) — stable across
-/// username changes (the app's core purpose). The DISPLAY leaf comes from the
-/// EXPANDED path: a junction that IS a known-folder root (e.g. Saved Games →
-/// %KNOWNFOLDER:SavedGames%) has no trailing component, and taking the leaf
-/// from the token leaked a COLON into the folder name — Windows rejects it.
 /// Compute the pre-1.8.0 (1.7.5) pair key WITHOUT expanding 8.3 short paths.
 /// Used to locate and migrate existing 1.7.5 backups/versions created from
 /// short paths (e.g. `C:\PROGRA~2\Game\Saves`) to their expanded long-path key.
@@ -522,6 +531,60 @@ pub fn legacy_short_pair_key(raw_path: &str) -> String {
     format!("{}_{}", safe_filename(&leaf), fnv1a_hex(&contracted))
 }
 
+/// True when `source` contains an 8.3 short path whose pre-1.8.0 backup or
+/// `_versions` directory still resides under `legacy_short_pair_key(source)`
+/// and has not yet moved to `pair_key(source)`.
+pub fn has_pending_short_migration(source: &str) -> bool {
+    if !source.contains('~') {
+        return false;
+    }
+    let expanded = crate::pathutil::expand(source);
+    let long = crate::pathutil::expand_short_path(&expanded);
+    if long == expanded {
+        return false;
+    }
+    let old_key = legacy_short_pair_key(&expanded);
+    let new_key = pair_key(&long);
+    if old_key == new_key {
+        return false;
+    }
+    let old_b = script_dir().join("backup").join(&old_key);
+    let new_b = script_dir().join("backup").join(&new_key);
+    let old_v = trash_base().join(&old_key);
+    let new_v = trash_base().join(&new_key);
+    (old_b.is_dir() && !new_b.exists()) || (old_v.is_dir() && !new_v.exists())
+}
+
+/// If `source` has a pending 1.7.5 short-path migration, retry moving its backup
+/// and `_versions` using the shared `migrate_pair_dir` mechanism.
+/// Returns `true` when safe to operate on `pair_key(source)` (nothing pending or
+/// migration succeeded), or `false` if still blocked (callers must skip without
+/// creating or using the new-key directory).
+pub fn ensure_short_path_migrated(source: &str) -> bool {
+    if !has_pending_short_migration(source) {
+        return true;
+    }
+    let expanded = crate::pathutil::expand(source);
+    let long = crate::pathutil::expand_short_path(&expanded);
+    let old_key = legacy_short_pair_key(&expanded);
+    let new_key = pair_key(&long);
+    if migrate_pair_dir(&old_key, &new_key) {
+        crate::synclog::write(&format!(
+            "  [MIGRATE-SHORT] {} -> {} (key {} -> {})",
+            expanded, long, old_key, new_key
+        ));
+        true
+    } else {
+        false
+    }
+}
+
+/// Collision-proof + reinstall-stable storage key for a junction source path.
+/// Hash base is the CONTRACTED form (pathutil::contract) — stable across
+/// username changes (the app's core purpose). The DISPLAY leaf comes from the
+/// EXPANDED path: a junction that IS a known-folder root (e.g. Saved Games →
+/// %KNOWNFOLDER:SavedGames%) has no trailing component, and taking the leaf
+/// from the token leaked a COLON into the folder name — Windows rejects it.
 pub fn pair_key(source: &str) -> String {
     let long = crate::pathutil::expand_short_path(source);
     let contracted = crate::pathutil::contract(&long);
@@ -763,10 +826,21 @@ fn letter_of(path: &str) -> String {
 ///   next time without losing data.
 fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
     if old_key == new_key { return true; }
-    let mut all_ok = true;
+    let mut moved_backup = false;
 
     let old_dir = script_dir().join("backup").join(old_key);
     let new_dir = script_dir().join("backup").join(new_key);
+    let inner_pairs = [
+        (
+            new_dir.join(format!("{}.tar.zst", old_key)),
+            new_dir.join(format!("{}.tar.zst", new_key)),
+        ),
+        (
+            new_dir.join(format!("{}.tar.zst.size", old_key)),
+            new_dir.join(format!("{}.tar.zst.size", new_key)),
+        ),
+    ];
+
     if old_dir.is_dir() {
         if new_dir.exists() {
             crate::synclog::write(&format!(
@@ -776,18 +850,8 @@ fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
         } else {
             match std::fs::rename(&old_dir, &new_dir) {
                 Ok(()) => {
-                    let pairs = [
-                        (
-                            new_dir.join(format!("{}.tar.zst", old_key)),
-                            new_dir.join(format!("{}.tar.zst", new_key)),
-                        ),
-                        (
-                            new_dir.join(format!("{}.tar.zst.size", old_key)),
-                            new_dir.join(format!("{}.tar.zst.size", new_key)),
-                        ),
-                    ];
                     let mut inner_ok = true;
-                    for (from, to) in &pairs {
+                    for (from, to) in &inner_pairs {
                         if from.exists() && !to.exists() {
                             if let Err(e) = std::fs::rename(from, to) {
                                 crate::synclog::write(&format!(
@@ -800,28 +864,25 @@ fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
                         }
                     }
                     if !inner_ok {
-                        for (from, to) in &pairs {
+                        for (from, to) in &inner_pairs {
                             if to.exists() && !from.exists() {
                                 let _ = std::fs::rename(to, from);
                             }
                         }
                         let _ = std::fs::rename(&new_dir, &old_dir);
-                        all_ok = false;
+                        return false;
                     }
+                    moved_backup = true;
                 }
                 Err(e) => {
                     crate::synclog::write(&format!(
                         "  [MIGRATE-RETRY] backup rename {} -> {} failed ({}): will retry next load",
                         old_key, new_key, e
                     ));
-                    all_ok = false;
+                    return false;
                 }
             }
         }
-    }
-
-    if !all_ok {
-        return false;
     }
 
     let old_v = trash_base().join(old_key);
@@ -837,17 +898,27 @@ fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
                 "  [MIGRATE-RETRY] versions rename {} -> {} failed ({}): will retry next load",
                 old_key, new_key, e
             ));
-            all_ok = false;
+            // Roll back the backup rename we just performed so backup + versions stay together.
+            if moved_backup {
+                for (from, to) in &inner_pairs {
+                    if to.exists() && !from.exists() {
+                        let _ = std::fs::rename(to, from);
+                    }
+                }
+                let _ = std::fs::rename(&new_dir, &old_dir);
+            }
+            return false;
         }
     }
 
-    all_ok
+    true
 }
 
-/// DRIVE RE-KEY: after a healed path changes its drive letter, the pair key
-/// (hash of the contracted path) changes — move the backup so it follows.
-pub fn rekey_backup(old_source: &str, new_source: &str) {
-    let _ = migrate_pair_dir(&pair_key(old_source), &pair_key(new_source));
+/// DRIVE RE-KEY: after a healed path or Repair changes a folder's path, the pair
+/// key (hash of the contracted path) changes — move backup and versions so they
+/// follow. Returns `false` if any rename failed (callers must NOT save the new path).
+pub fn rekey_backup(old_source: &str, new_source: &str) -> bool {
+    migrate_pair_dir(&pair_key(old_source), &pair_key(new_source))
 }
 
 pub fn trash_path_for(source: &str) -> PathBuf {

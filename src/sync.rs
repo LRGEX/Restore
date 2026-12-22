@@ -1378,6 +1378,16 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    // Never create a new-key backup dir while a 1.7.5 short-path migration is
+    // still blocked (would permanently prevent the old backup from moving).
+    if !config::ensure_short_path_migrated(source) {
+        crate::synclog::write(&format!(
+            "  [SKIP] {}  -  short-path backup migration blocked (locked), will retry next sync",
+            leaf
+        ));
+        return (false, "short-path backup migration blocked by lock — will retry next sync".into());
+    }
+
     // Backup paths
     let backup_7z = config::backup_file_for(source);
     let sidecar = config::sidecar_for(source);
@@ -1648,6 +1658,13 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
         let leaf = std::path::Path::new(path).file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        if config::has_pending_short_migration(path) {
+            failures.push((
+                path.clone(),
+                "short-path backup migration blocked by lock — retry when unlocked".into(),
+            ));
+            continue;
+        }
         // L-1: do NOT migrate here — restore_pair_from_cloud migrates under the
         // lock; an unlocked rename from the pre-check violates C3 and converges
         // to a redundant re-backup at best, a lost race at worst.
@@ -1714,6 +1731,14 @@ pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
     let leaf = Path::new(source).file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+
+    if !config::ensure_short_path_migrated(source) {
+        crate::synclog::write(&format!(
+            "  [SKIP] {}  -  short-path backup migration blocked (locked), will retry when unlocked",
+            leaf
+        ));
+        return (false, "short-path backup migration blocked by lock — will retry when unlocked".into());
+    }
 
     // C2: migrate BEFORE resolving keyed paths — a fresh reinstall may run
     // restore before any sync ever fires (OneDrive carried the old leaf dirs).
