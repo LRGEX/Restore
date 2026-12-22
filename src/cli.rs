@@ -423,6 +423,8 @@ struct JsonInit {
     list_unreadable: bool,
     exe_updated: bool,
     schedule_registered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule_note: Option<&'static str>,
     right_click_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -2401,10 +2403,14 @@ fn cmd_init(
             };
             let unread_error = if res.list_unreadable {
                 Some(format!(
-                    "Connected to '{}', but {} Schedule was not registered.",
-                    res.home,
-                    config::UNREAD_CONFIG_MSG
+                    "Connected to '{}', but the folder list can't be read right now. Your backups are not deleted, and the schedule was not registered.",
+                    res.home
                 ))
+            } else {
+                None
+            };
+            let schedule_note = if !res.list_unreadable && !res.schedule_registered {
+                Some("Opening the LRGEX Restore window turns the schedule on again.")
             } else {
                 None
             };
@@ -2419,6 +2425,7 @@ fn cmd_init(
                     list_unreadable: res.list_unreadable,
                     exe_updated: res.exe_updated,
                     schedule_registered: res.schedule_registered,
+                    schedule_note,
                     right_click_enabled: res.right_click_enabled,
                     error: unread_error,
                     exit_code,
@@ -2463,7 +2470,7 @@ fn cmd_init(
                 } else if res.schedule_registered {
                     "registered"
                 } else {
-                    "skipped"
+                    "skipped (note: opening the LRGEX Restore window turns the schedule on again)"
                 }
             ));
             out.push_str(&format!(

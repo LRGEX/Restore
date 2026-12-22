@@ -998,6 +998,9 @@ pub fn try_set_canonical_home(path: &Path) -> Result<(), String> {
     #[cfg(debug_assertions)]
     if let Some(mut st) = test_os_seam::load() {
         if st.fail_registry {
+            // Simulate a half-finished write so tests prove the failed step itself is undone.
+            st.home_path = Some(format!("{}.partial", target));
+            let _ = test_os_seam::save(&st);
             return Err("Failed to write the HomePath registry entry.".into());
         }
         st.home_path = Some(target.clone());

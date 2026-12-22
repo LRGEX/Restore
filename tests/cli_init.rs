@@ -276,10 +276,38 @@ fn test_init_new_home_direct_relative_arabic_and_flags_text_and_json() {
         assert_eq!(j["list_unreadable"], false);
         assert_eq!(j["exe_updated"], true);
         assert_eq!(j["schedule_registered"], false);
+        assert!(
+            j["schedule_note"]
+                .as_str()
+                .unwrap()
+                .contains("opening the LRGEX Restore window turns the schedule on again")
+                || j["schedule_note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Opening the LRGEX Restore window turns the schedule on again"),
+            "JSON --no-schedule must explain opening window turns schedule on again: {}",
+            j
+        );
         assert_eq!(j["right_click_enabled"], false);
         assert!(!direct_dir.join("LRGEX-Restore").exists());
         assert!(direct_dir.join("LRGEXRestore.exe").is_file());
         assert!(direct_dir.join(".lrgex").join("home").is_file());
+
+        // Text mode --no-schedule note
+        let out_txt = env.run(&[
+            "init",
+            &direct_dir.to_string_lossy(),
+            "--direct",
+            "--no-schedule",
+            "--no-rightclick",
+            "--yes",
+        ]);
+        assert_eq!(out_txt.status.code(), Some(0));
+        assert!(
+            stdout_utf8(&out_txt).contains("opening the LRGEX Restore window turns the schedule on again"),
+            "text --no-schedule must explain opening window turns schedule on again:\n{}",
+            stdout_utf8(&out_txt)
+        );
 
         let st = env.read_os_state();
         assert!(same_path_ci(
@@ -456,6 +484,12 @@ fn test_init_reconnect_variants_full_list_marker_bak_backups_picked_self_and_cas
         assert!(txt.contains("Connected to existing home:"));
         assert!(!txt.contains("0 folder"), "must NEVER say '0 folders':\n{}", txt);
         assert!(err.contains("can't be read"), "stderr={}", err);
+        assert!(
+            !err.contains("Nothing was changed") && !txt.contains("Nothing was changed"),
+            "must NOT say Connected and Nothing was changed together:\nstdout={}\nstderr={}",
+            txt,
+            err
+        );
         assert!(home.join(".lrgex").join("home").is_file());
         assert!(
             !home.join(".lrgex").join("junction-config.json").exists(),
@@ -483,6 +517,11 @@ fn test_init_reconnect_variants_full_list_marker_bak_backups_picked_self_and_cas
         assert!(j["existing_folders"].is_null(), "existing_folders must be null");
         assert_eq!(j["schedule_registered"], false);
         assert!(j["error"].as_str().unwrap().contains("can't be read"));
+        assert!(
+            !j["error"].as_str().unwrap().contains("Nothing was changed"),
+            "JSON error must NOT say Connected and Nothing was changed together: {}",
+            j
+        );
     }
 
     // 5. Picked folder is ITSELF a home (must NOT create nested LRGEX-Restore)
@@ -916,4 +955,325 @@ fn test_init_hook_failures_and_uncreatable_folder_leave_pc_and_both_homes_unchan
             assert_eq!(std::fs::read(&blocker).unwrap(), b"not a directory");
         }
     }
+}
+
+#[test]
+fn test_init_switch_no_schedule_no_rightclick_unreadable_and_rollback() {
+    // 1. Switching from OldHome with --no-schedule --no-rightclick removes old task AND old right-click
+    {
+        let env = InitTestEnv::new("switch_remove_old_hooks");
+        let old_home = env.root.join("OldHome");
+        std::fs::create_dir_all(old_home.join(".lrgex")).unwrap();
+        std::fs::write(old_home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        let old_exe = old_home.join("LRGEXRestore.exe").to_string_lossy().to_string();
+        env.write_os_state(&OsState {
+            home_path: Some(old_home.to_string_lossy().to_string()),
+            task_registered: true,
+            task_exe: Some(old_exe.clone()),
+            task_interval: Some(60),
+            right_click_enabled: true,
+            right_click_exe: Some(old_exe),
+            ..OsState::default()
+        });
+
+        let new_parent = env.root.join("NewCloud");
+        std::fs::create_dir_all(&new_parent).unwrap();
+        let out = env.run(&[
+            "init",
+            new_parent.to_str().unwrap(),
+            "--no-schedule",
+            "--no-rightclick",
+            "--yes",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_utf8(&out));
+        let txt = stdout_utf8(&out);
+        assert!(
+            txt.contains("opening the LRGEX Restore window turns the schedule on again"),
+            "txt=\n{}",
+            txt
+        );
+
+        let st = env.read_os_state();
+        let expected_new = new_parent.join("LRGEX-Restore");
+        assert!(same_path_ci(
+            st.home_path.as_deref().unwrap(),
+            &expected_new.to_string_lossy()
+        ));
+        assert!(!st.task_registered, "old scheduled task must be removed when switching with --no-schedule");
+        assert!(st.task_exe.is_none());
+        assert!(!st.right_click_enabled, "old right-click pointing to old home must be removed");
+        assert!(st.right_click_exe.is_none());
+    }
+
+    // 2. Switching with --no-rightclick preserves an unrelated right-click entry NOT pointing to old home
+    {
+        let env = InitTestEnv::new("switch_keep_unrelated_rc");
+        let old_home = env.root.join("OldHome");
+        std::fs::create_dir_all(old_home.join(".lrgex")).unwrap();
+        std::fs::write(old_home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        let other_exe = env.root.join("Elsewhere").join("LRGEXRestore.exe").to_string_lossy().to_string();
+        env.write_os_state(&OsState {
+            home_path: Some(old_home.to_string_lossy().to_string()),
+            task_registered: true,
+            task_exe: Some(old_home.join("LRGEXRestore.exe").to_string_lossy().to_string()),
+            task_interval: Some(60),
+            right_click_enabled: true,
+            right_click_exe: Some(other_exe.clone()),
+            ..OsState::default()
+        });
+
+        let new_parent = env.root.join("NewCloud");
+        std::fs::create_dir_all(&new_parent).unwrap();
+        let out = env.run(&[
+            "init",
+            new_parent.to_str().unwrap(),
+            "--no-schedule",
+            "--no-rightclick",
+            "--yes",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(0));
+        let st = env.read_os_state();
+        assert!(!st.task_registered);
+        assert!(st.right_click_enabled, "unrelated right-click must not be removed");
+        assert_eq!(st.right_click_exe.as_deref(), Some(other_exe.as_str()));
+    }
+
+    // 3. Switching with --no-schedule --no-rightclick when registry fails rolls back BOTH removals
+    {
+        let env = InitTestEnv::new("switch_remove_rollback");
+        let old_home = env.root.join("OldHome");
+        std::fs::create_dir_all(old_home.join(".lrgex")).unwrap();
+        std::fs::write(old_home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        let old_exe = old_home.join("LRGEXRestore.exe").to_string_lossy().to_string();
+        let initial_os = OsState {
+            home_path: Some(old_home.to_string_lossy().to_string()),
+            task_registered: true,
+            task_exe: Some(old_exe.clone()),
+            task_interval: Some(60),
+            right_click_enabled: true,
+            right_click_exe: Some(old_exe),
+            fail_registry: true,
+            fail_schedule: false,
+            fail_right_click: false,
+        };
+        env.write_os_state(&initial_os);
+
+        let new_parent = env.root.join("NewCloud");
+        std::fs::create_dir_all(&new_parent).unwrap();
+        let old_before = snapshot_tree(&old_home);
+        let new_before = snapshot_tree(&new_parent);
+
+        let out = env.run(&[
+            "init",
+            new_parent.to_str().unwrap(),
+            "--no-schedule",
+            "--no-rightclick",
+            "--yes",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            env.read_os_state(),
+            initial_os,
+            "removed task and right-click must be restored when registry write fails"
+        );
+        assert_eq!(snapshot_tree(&old_home), old_before);
+        assert_eq!(snapshot_tree(&new_parent), new_before);
+    }
+
+    // 4. Switching to an unreadable new home (damaged config OR backups-only) is REFUSED — exit 1, nothing changed!
+    for kind in ["damaged", "backups_only"] {
+        let env = InitTestEnv::new(&format!("switch_unreadable_{}", kind));
+        let old_home = env.root.join("OldHome");
+        std::fs::create_dir_all(old_home.join(".lrgex")).unwrap();
+        std::fs::write(old_home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        let old_exe = old_home.join("LRGEXRestore.exe").to_string_lossy().to_string();
+        let initial_os = OsState {
+            home_path: Some(old_home.to_string_lossy().to_string()),
+            task_registered: true,
+            task_exe: Some(old_exe.clone()),
+            task_interval: Some(60),
+            right_click_enabled: true,
+            right_click_exe: Some(old_exe),
+            ..OsState::default()
+        };
+        env.write_os_state(&initial_os);
+
+        let new_home = env.root.join("UnreadableNew");
+        if kind == "damaged" {
+            std::fs::create_dir_all(new_home.join(".lrgex")).unwrap();
+            std::fs::write(new_home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+            std::fs::write(
+                new_home.join(".lrgex").join("junction-config.json"),
+                b"{broken-json",
+            )
+            .unwrap();
+        } else {
+            let bdir = new_home.join("backup").join("Saves_cafebabe");
+            std::fs::create_dir_all(&bdir).unwrap();
+            std::fs::write(bdir.join("Saves_cafebabe.tar.zst"), b"archive").unwrap();
+        }
+
+        let old_before = snapshot_tree(&old_home);
+        let new_before = snapshot_tree(&new_home);
+
+        // Text mode
+        let out_txt = env.run(&["init", new_home.to_str().unwrap(), "--yes"]);
+        assert_eq!(out_txt.status.code(), Some(1), "kind={}", kind);
+        assert_eq!(stdout_utf8(&out_txt), "", "kind={}", kind);
+        assert!(
+            stderr_utf8(&out_txt).contains("Cannot switch"),
+            "kind={} stderr={}",
+            kind,
+            stderr_utf8(&out_txt)
+        );
+        assert_eq!(env.read_os_state(), initial_os, "kind={} PC unchanged", kind);
+        assert_eq!(snapshot_tree(&old_home), old_before, "kind={} old home unchanged", kind);
+        assert_eq!(snapshot_tree(&new_home), new_before, "kind={} new home unchanged", kind);
+
+        // JSON mode
+        let out_j = env.run(&["init", new_home.to_str().unwrap(), "--yes", "--json"]);
+        assert_eq!(out_j.status.code(), Some(1), "kind={}", kind);
+        let j = parse_single_json(&out_j);
+        assert_eq!(j["exit_code"], 1);
+        assert!(j["error"].as_str().unwrap().contains("Cannot switch"));
+        assert_eq!(env.read_os_state(), initial_os);
+        assert_eq!(snapshot_tree(&old_home), old_before);
+        assert_eq!(snapshot_tree(&new_home), new_before);
+    }
+}
+
+#[test]
+fn test_init_fresh_pc_half_finished_hook_failure_is_completely_undone() {
+    // On a fresh PC (no prior home/task/right-click), the test seam simulates a
+    // half-finished write inside the failing step itself. Every failure must undo
+    // the half-written state back to the exact clean initial OsState!
+    for (tag, fail_sched, fail_rc, fail_reg) in [
+        ("fresh_half_sched", true, false, false),
+        ("fresh_half_rc", false, true, false),
+        ("fresh_half_reg", false, false, true),
+    ] {
+        let env = InitTestEnv::new(tag);
+        let initial_os = OsState {
+            home_path: None,
+            task_registered: false,
+            task_exe: None,
+            task_interval: None,
+            right_click_enabled: false,
+            right_click_exe: None,
+            fail_registry: fail_reg,
+            fail_schedule: fail_sched,
+            fail_right_click: fail_rc,
+        };
+        env.write_os_state(&initial_os);
+
+        let target_parent = env.root.join("FreshTarget");
+        std::fs::create_dir_all(&target_parent).unwrap();
+        let before_tree = snapshot_tree(&target_parent);
+
+        let out = env.run(&["init", target_parent.to_str().unwrap(), "--yes", "--json"]);
+        assert_eq!(out.status.code(), Some(1), "tag={}", tag);
+        let after_os = env.read_os_state();
+        assert_eq!(
+            after_os, initial_os,
+            "tag={}: half-finished failed step must be undone back to exact initial state",
+            tag
+        );
+        assert_eq!(snapshot_tree(&target_parent), before_tree, "tag={}", tag);
+    }
+
+    // Also test failing while removing old hooks during switch (--no-schedule / --no-rightclick)
+    for (tag, fail_sched, fail_rc) in [
+        ("switch_rm_sched_fail", true, false),
+        ("switch_rm_rc_fail", false, true),
+    ] {
+        let env = InitTestEnv::new(tag);
+        let old_home = env.root.join("OldHome");
+        std::fs::create_dir_all(old_home.join(".lrgex")).unwrap();
+        std::fs::write(old_home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        let old_exe = old_home.join("LRGEXRestore.exe").to_string_lossy().to_string();
+        let initial_os = OsState {
+            home_path: Some(old_home.to_string_lossy().to_string()),
+            task_registered: true,
+            task_exe: Some(old_exe.clone()),
+            task_interval: Some(60),
+            right_click_enabled: true,
+            right_click_exe: Some(old_exe),
+            fail_registry: false,
+            fail_schedule: fail_sched,
+            fail_right_click: fail_rc,
+        };
+        env.write_os_state(&initial_os);
+
+        let new_parent = env.root.join("NewCloud");
+        std::fs::create_dir_all(&new_parent).unwrap();
+        let new_before = snapshot_tree(&new_parent);
+
+        let out = env.run(&[
+            "init",
+            new_parent.to_str().unwrap(),
+            "--no-schedule",
+            "--no-rightclick",
+            "--yes",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(1), "tag={}", tag);
+        assert_eq!(
+            env.read_os_state(),
+            initial_os,
+            "tag={}: failed hook removal must be undone back to exact prior state",
+            tag
+        );
+        assert_eq!(snapshot_tree(&new_parent), new_before, "tag={}", tag);
+    }
+}
+
+#[test]
+fn test_init_refuses_when_lrgex_restore_home_env_is_set() {
+    let env = InitTestEnv::new("env_home_refuse");
+    let override_dir = env.root.join("EnvOverrideHome");
+    let target_parent = env.root.join("ShouldNotInit");
+    std::fs::create_dir_all(&override_dir).unwrap();
+    std::fs::create_dir_all(&target_parent).unwrap();
+
+    let target_before = snapshot_tree(&target_parent);
+    let os_before = env.read_os_state();
+
+    // Text mode with LRGEX_RESTORE_HOME set -> exit 1, clear error, zero files created
+    let out_txt = Command::new(BIN)
+        .args(["init", target_parent.to_str().unwrap(), "--yes"])
+        .env("LRGEX_RESTORE_HOME", &override_dir)
+        .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out_txt.status.code(), Some(1));
+    assert_eq!(stdout_utf8(&out_txt), "");
+    assert!(
+        stderr_utf8(&out_txt).contains("LRGEX_RESTORE_HOME"),
+        "stderr={}",
+        stderr_utf8(&out_txt)
+    );
+    assert_eq!(snapshot_tree(&target_parent), target_before);
+    assert_eq!(env.read_os_state(), os_before);
+
+    // JSON mode with LRGEX_RESTORE_HOME set (and even without LRGEX_TEST_OS_STATE) -> exit 1
+    let out_j = Command::new(BIN)
+        .args(["init", target_parent.to_str().unwrap(), "--yes", "--json"])
+        .env("LRGEX_RESTORE_HOME", &override_dir)
+        .env_remove("LRGEX_TEST_OS_STATE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out_j.status.code(), Some(1));
+    assert_eq!(stderr_utf8(&out_j), "");
+    let j = parse_single_json(&out_j);
+    assert_eq!(j["exit_code"], 1);
+    assert!(j["error"].as_str().unwrap().contains("LRGEX_RESTORE_HOME"));
+    assert_eq!(snapshot_tree(&target_parent), target_before);
 }

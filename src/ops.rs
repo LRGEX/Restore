@@ -2118,6 +2118,44 @@ fn get_rightclick_exe() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn get_rightclick_command() -> Option<String> {
+    #[cfg(debug_assertions)]
+    if let Some(st) = config::test_os_seam::load() {
+        return st
+            .right_click_exe
+            .map(|exe| format!("\"{}\" -link \"%V\"", exe));
+    }
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Classes\Directory\shell\LRGEXRestore\command")
+        .ok()
+        .and_then(|k| k.get_value::<String, _>("").ok())
+        .filter(|s| !s.is_empty())
+}
+
+fn rightclick_points_to_home(old_home: &Path) -> bool {
+    let exe_str = get_rightclick_exe().or_else(|| {
+        get_rightclick_command().and_then(|cmd| {
+            let trimmed = cmd.trim();
+            if let Some(rest) = trimmed.strip_prefix('"') {
+                rest.split('"').next().map(|s| s.to_string())
+            } else {
+                trimmed.split_whitespace().next().map(|s| s.to_string())
+            }
+        })
+    });
+    let Some(exe) = exe_str else {
+        return false;
+    };
+    let old_exe = old_home.join("LRGEXRestore.exe");
+    if config::same_path(&exe, &old_exe.to_string_lossy()) {
+        return true;
+    }
+    Path::new(&exe)
+        .parent()
+        .map(|p| config::same_path(&p.to_string_lossy(), &old_home.to_string_lossy()))
+        .unwrap_or(false)
+}
+
 pub fn set_rightclick_enabled(enable: bool, exe_override: Option<&Path>) -> bool {
     let exe = exe_override
         .map(|p| p.to_string_lossy().to_string())
@@ -2132,12 +2170,22 @@ pub fn set_rightclick_enabled(enable: bool, exe_override: Option<&Path>) -> bool
     if let Some(mut st) = config::test_os_seam::load() {
         if enable {
             if st.fail_right_click || exe.is_empty() {
+                // Simulate a half-written key so tests prove the failed step itself is undone.
+                st.right_click_enabled = true;
+                st.right_click_exe = None;
+                let _ = config::test_os_seam::save(&st);
                 return false;
             }
             st.right_click_enabled = true;
             st.right_click_exe = Some(exe);
             return config::test_os_seam::save(&st).is_ok() && is_rightclick_enabled();
         } else {
+            if st.fail_right_click {
+                // Simulate a half-finished removal so tests prove the failed step itself is undone.
+                st.right_click_exe = None;
+                let _ = config::test_os_seam::save(&st);
+                return true;
+            }
             st.right_click_enabled = false;
             st.right_click_exe = None;
             let _ = config::test_os_seam::save(&st);
@@ -2154,23 +2202,47 @@ pub fn set_rightclick_enabled(enable: bool, exe_override: Option<&Path>) -> bool
         if exe.is_empty() {
             return false;
         }
+        let prev_existed = is_rightclick_enabled();
+        let prev_icon = get_rightclick_exe();
+        let prev_cmd = get_rightclick_command();
+
         let Ok(shell) = shell else {
             return false;
         };
+        let restore_prev = || {
+            if prev_existed {
+                if let Ok((key, _)) = shell.create_subkey("LRGEXRestore") {
+                    let _ = key.set_value("", &"Add to LRGEX Restore");
+                    if let Some(ref ic) = prev_icon {
+                        let _ = key.set_value("Icon", ic);
+                    }
+                    if let Some(ref c) = prev_cmd {
+                        if let Ok((cmd, _)) = key.create_subkey("command") {
+                            let _ = cmd.set_value("", c);
+                        }
+                    }
+                }
+            } else {
+                let _ = shell.delete_subkey_all("LRGEXRestore");
+            }
+        };
+
         let Ok((key, _)) = shell.create_subkey("LRGEXRestore") else {
             return false;
         };
-        if key.set_value("", &"Add to LRGEX Restore").is_err() {
-            return false;
-        }
-        if key.set_value("Icon", &exe).is_err() {
+        if key.set_value("", &"Add to LRGEX Restore").is_err()
+            || key.set_value("Icon", &exe).is_err()
+        {
+            restore_prev();
             return false;
         }
         let Ok((cmd, _)) = key.create_subkey("command") else {
+            restore_prev();
             return false;
         };
         let cmd_str = format!("\"{}\" -link \"%V\"", exe);
         if cmd.set_value("", &cmd_str).is_err() {
+            restore_prev();
             return false;
         }
         // Verify the command entry was really written with the expected target.
@@ -2180,7 +2252,11 @@ pub fn set_rightclick_enabled(enable: bool, exe_override: Option<&Path>) -> bool
             .and_then(|k| k.get_value::<String, _>("").ok())
             .map(|v| v == cmd_str)
             .unwrap_or(false);
-        return verified && is_rightclick_enabled();
+        if !verified || !is_rightclick_enabled() {
+            restore_prev();
+            return false;
+        }
+        return true;
     } else if let Ok(shell) = shell {
         let _ = shell.delete_subkey_all("LRGEXRestore");
     }
@@ -2441,11 +2517,17 @@ fn copy_exe_atomic(cur_exe: &Path, dest_exe: &Path) -> Result<Option<PathBuf>, S
     Ok(prev_backup)
 }
 
+const INIT_WITH_ENV_HOME_ERR: &str =
+    "Cannot run 'init' while LRGEX_RESTORE_HOME is set. Unset LRGEX_RESTORE_HOME and try again.";
+
 /// Pure read-only planning for `init`: resolves `<picked>`, checks for an
 /// existing home at `<picked>` or `<picked>\LRGEX-Restore`, and detects whether
 /// this PC is already configured with a different home. Touches nothing on disk
 /// or in the registry.
 pub fn plan_init(picked: &Path, direct: bool) -> Result<InitPlan, String> {
+    if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+        return Err(INIT_WITH_ENV_HOME_ERR.into());
+    }
     if picked.to_string_lossy().trim().is_empty() {
         return Err("Destination folder path is empty.".into());
     }
@@ -2544,6 +2626,9 @@ impl InitFsRollback {
 ///   and both homes as before.
 /// Note: GUI first-run setup (`gui::setup_home`) remains separate and untouched.
 pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String> {
+    if opts.write_system_hooks && std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+        return Err(INIT_WITH_ENV_HOME_ERR.into());
+    }
     if picked.to_string_lossy().trim().is_empty() {
         return Err("Destination folder path is empty.".into());
     }
@@ -2581,8 +2666,7 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
     #[cfg(not(debug_assertions))]
     let seam_active = false;
 
-    let allow_hooks =
-        opts.write_system_hooks && (seam_active || std::env::var_os("LRGEX_RESTORE_HOME").is_none());
+    let allow_hooks = opts.write_system_hooks;
 
     // Snapshot previous OS hook state BEFORE modifying anything so any failure
     // restores the PC to its exact prior state.
@@ -2719,18 +2803,40 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
             Err(_) => (None, 0, true),
         };
 
+    // Refuse to switch away from an existing home if the new home's folder list
+    // cannot be read right now (connecting with an unreadable list is allowed
+    // ONLY when there is no other home configured).
+    if list_unreadable {
+        if let Some(ref old_home) = switched_from {
+            fs_rb.rollback();
+            return Err(format!(
+                "Cannot switch from '{}' to '{}' because the new home's folder list cannot be read right now. Nothing was changed.",
+                old_home,
+                home.display()
+            ));
+        }
+    }
+
     // 6. OS hooks — schedule, then right-click, then registry HomePath LAST.
-    //    If any hook fails, roll back all earlier hooks and newly created files.
+    //    If any step fails, undo the failed step itself as well as all earlier
+    //    hooks and newly created files so the PC and both homes stay as before.
     let mut schedule_registered = false;
     let mut right_click_enabled = false;
     let mut task_modified = false;
     let mut rc_modified = false;
 
-    let rollback_hooks = |task_mod: bool, rc_mod: bool| {
+    let rollback_hooks = |task_mod: bool, rc_mod: bool, reg_mod: bool| {
         #[cfg(debug_assertions)]
         if let Some(ref st) = prev_seam_state {
             let _ = config::test_os_seam::save(st);
             return;
+        }
+        if reg_mod {
+            if let Some(ref old_home) = prev_home {
+                let _ = config::try_set_canonical_home(old_home);
+            } else {
+                config::clear_canonical_home();
+            }
         }
         if rc_mod {
             if let Some(ref old_exe) = prev_rc_exe {
@@ -2751,30 +2857,58 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
     };
 
     if allow_hooks {
-        // 6a. Scheduled task (ONLY when list is readable — never guess an interval).
+        // 6a. Scheduled task:
+        // - Register for the new home when wanted and the list is readable.
+        // - When switching homes with no schedule wanted, remove the old task
+        //   so backups do not keep running against the old home.
         if opts.register_schedule && !list_unreadable {
             if !sync::register_sync_task_for_home(&home, interval_minutes) {
+                rollback_hooks(true, false, false);
                 fs_rb.rollback();
                 return Err("Failed to register the scheduled backup task.".into());
             }
             schedule_registered = true;
             task_modified = true;
+        } else if !opts.register_schedule
+            && switched_from.is_some()
+            && crate::health::task_exists()
+        {
+            if !sync::unregister_sync_task() {
+                rollback_hooks(true, false, false);
+                fs_rb.rollback();
+                return Err("Failed to remove the previous home's scheduled backup task.".into());
+            }
+            task_modified = true;
         }
 
-        // 6b. Right-click Explorer menu (points at <home>\LRGEXRestore.exe).
+        // 6b. Right-click Explorer menu:
+        // - Enable pointing at `<home>\LRGEXRestore.exe` when wanted.
+        // - When switching homes with no right-click wanted, remove the old
+        //   entry if it points to the old home.
         if opts.enable_right_click {
             if !set_rightclick_enabled(true, Some(&dest_exe)) {
-                rollback_hooks(task_modified, false);
+                rollback_hooks(task_modified, true, false);
                 fs_rb.rollback();
                 return Err("Failed to enable the Explorer right-click menu.".into());
             }
             right_click_enabled = true;
             rc_modified = true;
+        } else if let Some(ref old_home_str) = switched_from {
+            if is_rightclick_enabled() && rightclick_points_to_home(Path::new(old_home_str)) {
+                if set_rightclick_enabled(false, None) {
+                    rollback_hooks(task_modified, true, false);
+                    fs_rb.rollback();
+                    return Err(
+                        "Failed to remove the previous home's Explorer right-click menu.".into(),
+                    );
+                }
+                rc_modified = true;
+            }
         }
 
         // 6c. Registry HomePath — ALWAYS written LAST and verified on readback.
         if let Err(e) = config::try_set_canonical_home(&home) {
-            rollback_hooks(task_modified, rc_modified);
+            rollback_hooks(task_modified, rc_modified, true);
             fs_rb.rollback();
             return Err(e);
         }

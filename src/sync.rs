@@ -2043,6 +2043,11 @@ pub fn register_sync_task_for_home(home: &Path, interval_minutes: i32) -> bool {
     #[cfg(debug_assertions)]
     if let Some(mut st) = config::test_os_seam::load() {
         if st.fail_schedule {
+            // Simulate a half-finished task update so tests prove the failed step itself is undone.
+            st.task_registered = true;
+            st.task_exe = Some(home.join("LRGEXRestore.exe").to_string_lossy().to_string());
+            st.task_interval = None;
+            let _ = config::test_os_seam::save(&st);
             return false;
         }
         st.task_registered = true;
@@ -2181,10 +2186,17 @@ pub fn register_sync_task(interval_minutes: i32) -> bool {
     register_sync_task_for_home(&home, interval_minutes)
 }
 
-/// Remove the scheduled task (used to roll back a partially completed `init`).
+/// Remove the scheduled task (used when switching homes with `--no-schedule`
+/// or rolling back a partially completed `init`).
 pub fn unregister_sync_task() -> bool {
     #[cfg(debug_assertions)]
     if let Some(mut st) = config::test_os_seam::load() {
+        if st.fail_schedule {
+            // Simulate a half-finished removal so tests prove the failed step itself is undone.
+            st.task_interval = None;
+            let _ = config::test_os_seam::save(&st);
+            return false;
+        }
         st.task_registered = false;
         st.task_exe = None;
         st.task_interval = None;
