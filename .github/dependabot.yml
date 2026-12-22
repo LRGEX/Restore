@@ -5,7 +5,8 @@ updates:
     target-branch: "dev"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    # Paused until 1.8.0 ships (security updates still come in); set back to 5 after 1.8.0 release.
+    open-pull-requests-limit: 0
 
   - package-ecosystem: "github-actions"
     directory: "/"
