@@ -680,7 +680,7 @@ pub fn add_folder_config(
     });
     if !config::save_config(&cfg) {
         return Err(
-            "Could not save the config (disk full or OneDrive lock?) — the folder was NOT added."
+            "Could not save the config (disk full or cloud drive lock?) — the folder was NOT added."
                 .into(),
         );
     }
@@ -791,7 +791,7 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
     });
     if !config::save_config(&cfg) {
         return Err(
-            "Could not save the config (disk full or OneDrive lock?) — the folder was NOT added."
+            "Could not save the config (disk full or cloud drive lock?) — the folder was NOT added."
                 .into(),
         );
     }
@@ -1570,7 +1570,8 @@ pub fn set_interval(minutes: i32, register_task: bool) -> Result<(i32, bool), St
     cfg.sync_interval_minutes = minutes;
     if !config::save_config(&cfg) {
         return Err(
-            "Config could not be saved (disk full or OneDrive lock?) — interval NOT changed.".into(),
+            "Config could not be saved (disk full or cloud drive lock?) — interval NOT changed."
+                .into(),
         );
     }
     let registered = if register_task {
@@ -1629,7 +1630,7 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
     let count = cfg.junctions.len();
     if !config::save_config(&cfg) {
         return Err(
-            "Import parsed but could not be saved (disk full or OneDrive lock?) — NOTHING changed."
+            "Import parsed but could not be saved (disk full or cloud drive lock?) — NOTHING changed."
                 .into(),
         );
     }
@@ -2513,7 +2514,7 @@ mod tests {
         };
         write_short_cfg();
 
-        // Hold an open handle inside old_bdir so Windows refuses std::fs::rename (OneDrive lock simulation).
+        // Hold an open handle inside old_bdir so Windows refuses std::fs::rename (cloud drive lock simulation).
         let lock_handle = std::fs::File::open(&old_arch).expect("open handle to block dir rename");
         let _cfg_during_lock = config::load_config();
         assert!(old_arch.exists(), "failed move must keep old backup intact");

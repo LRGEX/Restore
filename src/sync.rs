@@ -1577,7 +1577,7 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
                 clean_versions(&versions_folder, max_versions as usize); // L1: after success
                 write_stored_manifest(&sidecar, &m);
             } else {
-                // Rename failed (OneDrive lock?) — try copy + delete
+                // Rename failed (cloud drive lock?) — try copy + delete
                 if std::fs::copy(&temp_7z, &backup_7z).is_ok() {
                     // M-2: copy is NOT atomic — verify size match + zstd decodability
                     // before trusting it. A torn copy with the OLD sidecar intact
