@@ -35,6 +35,12 @@ pub struct Config {
     pub excluded_names: Vec<String>,
     #[serde(default = "default_max_versions", rename = "MaxVersions")]
     pub max_versions: i32,
+    /// True ONLY when `load_config` could not read the real folder list (file/bak
+    /// corrupt or unreadable, OR backups exist with no config file). Never serialized.
+    /// `save_config` always refuses to save an unread `Config`. A fresh `Config::default()`
+    /// or imported `Config` has `unread = false`.
+    #[serde(skip)]
+    pub unread: bool,
 }
 
 fn default_interval() -> i32 { 1440 }
@@ -47,9 +53,14 @@ impl Default for Config {
             sync_interval_minutes: 1440,
             excluded_names: vec![],
             max_versions: 2,
+            unread: false,
         }
     }
 }
+
+/// Shared customer-facing message when `junction-config.json` cannot be read.
+pub const UNREAD_CONFIG_MSG: &str =
+    "Your folder list can't be read right now. Nothing was changed, and your backups are not deleted.";
 
 static HOME_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
@@ -274,8 +285,145 @@ fn record_waiting_since(slot: &mut Option<u64>, now: u64) -> bool {
     }
 }
 
+#[cfg(not(test))]
+static UNREAD_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_UNREAD_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Reset the unread-state log transition tracker in unit tests.
+#[cfg(test)]
+pub fn reset_test_unread_log_state() {
+    TEST_UNREAD_LOGGED.with(|c| c.set(false));
+}
+
+/// Log only on transitions into/out of the unread state so repeated health-timer
+/// ticks never flood `sync.log`.
+fn note_config_read_state(unread: bool, detail: &str) {
+    #[cfg(test)]
+    let prev = TEST_UNREAD_LOGGED.with(|c| {
+        let old = c.get();
+        c.set(unread);
+        old
+    });
+    #[cfg(not(test))]
+    let prev = UNREAD_LOGGED.swap(unread, std::sync::atomic::Ordering::AcqRel);
+
+    if unread && !prev {
+        crate::synclog::write(&format!("[CONFIG-ERROR] {}", detail));
+    } else if !unread && prev {
+        crate::synclog::write("[CONFIG-OK] folder list readable again");
+    }
+}
+
+/// Fail-closed existence check: `true` if `p` exists OR if metadata lookup failed
+/// for a reason other than `NotFound` (e.g. cloud drive offline / access denied).
+fn file_present_or_blocked(p: &Path) -> bool {
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Returns `true` when `home_dir` contains real backup data (`backup/` or
+/// `_versions/` with at least one entry). Distinguishes a brand-new empty home
+/// from a home whose folder list has not been downloaded by the cloud drive yet.
+pub fn home_has_backups(home_dir: &Path) -> bool {
+    let dir_has_entries = |p: &Path| {
+        p.is_dir()
+            && std::fs::read_dir(p)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false)
+    };
+    dir_has_entries(&home_dir.join("backup")) || dir_has_entries(&home_dir.join("_versions"))
+}
+
+/// Lightweight read-only peek for the GUI 500ms refresh timer (no healing, no
+/// writes, no log lines): returns `(is_unread, folder_count)`.
+pub fn peek_config_state() -> (bool, usize) {
+    let path = config_path();
+    if let Some((cfg, _)) = parse_config_file(&path) {
+        return (false, cfg.junctions.len());
+    }
+    let bak = path.with_file_name("junction-config.json.bak");
+    if let Some((cfg, _)) = parse_config_file(&bak) {
+        return (false, cfg.junctions.len());
+    }
+    let home_dir = script_dir();
+    if file_present_or_blocked(&path) || file_present_or_blocked(&bak) || home_has_backups(&home_dir)
+    {
+        (true, 0)
+    } else {
+        (false, 0)
+    }
+}
+
+/// Preserve any existing unreadable `junction-config.json` and `.bak` under a
+/// dated filename before replacing the list (via Import Config or explicit user
+/// confirmation to start a new list). Returns the archived path(s), or an error
+/// if an existing file could not be preserved.
+pub fn archive_unreadable_config() -> Result<Vec<PathBuf>, String> {
+    let path = config_path();
+    let bak = path.with_file_name("junction-config.json.bak");
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+
+    let pick_dated_path = |ext: &str| -> PathBuf {
+        let base = dir.join(format!("junction-config.unreadable-{}.{}", stamp, ext));
+        if !base.exists() {
+            return base;
+        }
+        for n in 1..1000u32 {
+            let cand = dir.join(format!("junction-config.unreadable-{}-{}.{}", stamp, n, ext));
+            if !cand.exists() {
+                return cand;
+            }
+        }
+        dir.join(format!(
+            "junction-config.unreadable-{}-{}.{}",
+            stamp,
+            std::process::id(),
+            ext
+        ))
+    };
+
+    let mut archived = Vec::new();
+    for (src, ext) in [(&path, "json"), (&bak, "json.bak")] {
+        if !file_present_or_blocked(src) {
+            continue;
+        }
+        let dst = pick_dated_path(ext);
+        if std::fs::rename(src, &dst).is_err() {
+            // If rename failed (e.g. lock), fall back to copy so we never lose the old file.
+            if std::fs::copy(src, &dst).is_err() {
+                return Err(format!(
+                    "Could not preserve unreadable '{}' before replacing it — nothing changed.",
+                    src.display()
+                ));
+            }
+        }
+        crate::synclog::write(&format!(
+            "[CONFIG-ARCHIVE] preserved unreadable '{}' as '{}'",
+            src.display(),
+            dst.display()
+        ));
+        archived.push(dst);
+    }
+    Ok(archived)
+}
+
 /// Save config with path contraction (absolute → portable).
+/// Always refuses to save an unread `Config` (`cfg.unread == true`) so a failed
+/// load can never overwrite a good `junction-config.json` or its `.bak`.
 pub fn save_config(cfg: &Config) -> bool {
+    if cfg.unread {
+        crate::synclog::write(
+            "[CONFIG-REFUSE] refusing to save an unread folder list — existing file untouched",
+        );
+        return false;
+    }
     // L5/M-T2: returns success AND logs on failure — a silently-dropped
     // junction (full disk, cloud drive lock) was invisible to the user.
     let path = config_path();
@@ -319,23 +467,32 @@ pub fn save_config(cfg: &Config) -> bool {
     }
 }
 
-/// Load config with path expansion and healing (GUI behavior: falls back to empty default on corrupt file).
+/// Load config with path expansion and healing.
+/// When loading fails (file/.bak corrupt or unreadable, OR backups exist with no
+/// list file), returns a default `Config` marked `unread = true` so `save_config`
+/// refuses to overwrite the real list and callers can react safely.
 pub fn load_config() -> Config {
     load_config_from(&config_path())
 }
 
-/// Strict config load for CLI / ops callers that must never treat a damaged or
-/// unreadable `junction-config.json` as an empty folder list.
-/// - Fresh home with no config file yet -> `Ok(Config::default())`.
+/// Strict config load for CLI / ops callers that must never treat a damaged,
+/// unreadable, or missing-with-backups folder list as an empty list.
+/// - Fresh home with no config file and no backups -> `Ok(Config::default())`.
 /// - Corrupt/unreadable primary with a valid `.bak` -> recovers from `.bak`.
-/// - Existing config (or `.bak`) that cannot be read or parsed -> `Err(...)`
-///   without overwriting or deleting the damaged file.
+/// - Existing config/.bak that cannot be read/parsed, or missing config when
+///   backups exist -> `Err(...)` without overwriting or deleting any file.
 pub fn try_load_config() -> Result<Config, String> {
     load_config_from_result(&config_path())
 }
 
 fn load_config_from(path: &Path) -> Config {
-    load_config_from_result(path).unwrap_or_default()
+    match load_config_from_result(path) {
+        Ok(cfg) => cfg,
+        Err(_) => Config {
+            unread: true,
+            ..Config::default()
+        },
+    }
 }
 
 fn load_config_from_result(path: &Path) -> Result<Config, String> {
@@ -351,18 +508,40 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                     (recovered, clean)
                 }
                 None => {
-                    if path.exists() || bak.exists() {
-                        crate::synclog::write("[CONFIG-ERROR] junction-config.json AND .bak both corrupt — using empty default");
+                    if file_present_or_blocked(path) || file_present_or_blocked(&bak) {
+                        note_config_read_state(
+                            true,
+                            "junction-config.json and .bak could not be read or parsed — nothing changed",
+                        );
                         return Err(format!(
-                            "Could not read or parse '{}' (and backup recovery failed). The damaged file was left untouched.",
-                            path.display()
+                            "Could not read or parse '{}' (and backup recovery failed). {}",
+                            path.display(),
+                            UNREAD_CONFIG_MSG
                         ));
                     }
+                    let home_dir = path
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .unwrap_or_else(|| Path::new("."));
+                    if home_has_backups(home_dir) {
+                        note_config_read_state(
+                            true,
+                            "junction-config.json and .bak are missing while backups exist (cloud drive may still be syncing) — nothing changed",
+                        );
+                        return Err(format!(
+                            "Folder list '{}' is missing while backups exist in this home (cloud drive may still be syncing). {}",
+                            path.display(),
+                            UNREAD_CONFIG_MSG
+                        ));
+                    }
+                    note_config_read_state(false, "");
                     return Ok(Config::default());
                 }
             }
         }
     };
+    cfg.unread = false;
+    note_config_read_state(false, "");
     let mut needs_save = false;
     let now = now_unix_secs();
     let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
@@ -755,6 +934,9 @@ pub fn pair_key(source: &str) -> String {
 /// only backup). Returns true when the leaf is exclusively this source's.
 fn leaf_is_unique(source: &str, leaf: &str) -> bool {
     let cfg = load_config();
+    if cfg.unread {
+        return false;
+    }
     let same = cfg.junctions.iter()
         .filter(|j| Path::new(&j.source_path).file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -816,6 +998,9 @@ pub fn migrate_pair_key(source: &str) {
 /// OUR backup (contains <leaf>.tar.zst) — never touches unknown/user folders.
 /// Idempotent + retried every sync until it succeeds.
 pub fn cleanup_pair_orphan(source: &str) {
+    if load_config().unread {
+        return;
+    }
     let leaf = match Path::new(source).file_name() {
         Some(n) => n.to_string_lossy().to_string(),
         None => return,

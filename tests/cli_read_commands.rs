@@ -896,6 +896,76 @@ fn test_corrupt_config_exits_1_without_touching_file_and_missing_config_is_empty
         corrupt_bak,
         "corrupt junction-config.json.bak must not be overwritten or deleted"
     );
+
+    // Part C: Home with real backup data in backup/ but NO junction-config.json and NO .bak
+    // (e.g. after Windows format before cloud drive downloads the list) -> CLI exits 1
+    let missing_with_backups = TempCliEnv::new("missing_cfg_with_backups", true);
+    let bdir = missing_with_backups
+        .home
+        .join("backup")
+        .join("SavedGame_12345678");
+    std::fs::create_dir_all(&bdir).unwrap();
+    std::fs::write(bdir.join("SavedGame_12345678.tar.zst"), b"real-backup").unwrap();
+
+    for cmd in cmds {
+        let out = missing_with_backups.run(cmd);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "missing-with-backups text cmd={:?}",
+            cmd
+        );
+        assert_eq!(stdout_utf8(&out), "");
+        assert!(!stderr_utf8(&out).trim().is_empty());
+
+        let mut json_args: Vec<&str> = cmd.to_vec();
+        json_args.push("--json");
+        let out = missing_with_backups.run(&json_args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "missing-with-backups json cmd={:?}",
+            json_args
+        );
+        let j = parse_single_json(&out);
+        assert_eq!(j["exit_code"], 1);
+    }
+    assert!(
+        !missing_with_backups
+            .home
+            .join(".lrgex")
+            .join("junction-config.json")
+            .exists(),
+        "CLI must not create an empty config when backups exist"
+    );
+
+    // Part D: Scheduled `-sync` and `-autorestore` on real exe in unread state exit 1,
+    // delete nothing, and write neither sync-status.json nor last-sync-complete.
+    let copied_exe = broken.home.join("LRGEXRestore.exe");
+    std::fs::copy(BIN, &copied_exe).unwrap();
+    let keep_backup = broken.home.join("backup").join("KeepMe");
+    std::fs::create_dir_all(&keep_backup).unwrap();
+    std::fs::write(keep_backup.join("KeepMe.tar.zst"), b"keep").unwrap();
+
+    for flag in ["-sync", "-autorestore"] {
+        let out = Command::new(&copied_exe)
+            .arg(flag)
+            .env_remove("LRGEX_RESTORE_HOME")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run legacy flag in unread state");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "real exe {} must exit 1 when folder list cannot be read",
+            flag
+        );
+    }
+    assert!(keep_backup.join("KeepMe.tar.zst").exists());
+    assert!(!broken.home.join(".lrgex").join("sync-status.json").exists());
+    assert!(!broken.home.join(".lrgex").join("last-sync-complete").exists());
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), corrupt_primary);
 }
 
 #[test]

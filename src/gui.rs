@@ -790,13 +790,60 @@ fn fmt_dur(secs: f64) -> String {
     let s = secs as u64;
     if s >= 60 { format!("{}m {}s", s / 60, s % 60) } else { format!("{}s", s) }
 }
+
+/// Native Windows Yes/No confirmation dialog with **No** as the default button
+/// (`MB_DEFBUTTON2`) so pressing Enter never accidentally starts a new list.
+fn confirm_start_new_list() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        const MB_YESNO: u32 = 0x0000_0004;
+        const MB_ICONWARNING: u32 = 0x0000_0030;
+        const MB_DEFBUTTON2: u32 = 0x0000_0100;
+        const MB_TOPMOST: u32 = 0x0004_0000;
+        const IDYES: i32 = 6;
+        let text = "Your folder list can't be read right now. Starting a new list will keep the unreadable file under a dated name and start fresh with only the folder you are adding.\n\nStart a new folder list?";
+        let caption = "Start New Folder List?";
+        let t: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().chain(std::iter::once(0)).collect();
+        let c: Vec<u16> = std::ffi::OsStr::new(caption).encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            MessageBoxW(
+                0,
+                t.as_ptr(),
+                c.as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST,
+            ) == IDYES
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn show_unread_list_dialog() {
+    rfd::MessageDialog::new()
+        .set_title("Folder List Unreadable")
+        .set_description(config::UNREAD_CONFIG_MSG)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
 use crate::{config, sync, health, synclog, ops};
 
 pub fn run() {
-    // Startup sweep: clean up orphaned temp files from killed compressions.
+    // Startup sweep: clean up orphaned temp files from killed compressions
+    // (skipped when the folder list cannot be read — Step 4a).
     config::migrate_to_data_dir();
-    sync::sweep_orphaned_temps();
-    sync::sweep_orphaned_restore_dirs(&config::load_config()); // M-5: killed-restore staging dirs
+    let startup_cfg = config::load_config();
+    if !startup_cfg.unread {
+        sync::sweep_orphaned_temps();
+        sync::sweep_orphaned_restore_dirs(&startup_cfg); // M-5: killed-restore staging dirs
+    }
 
     // First-run: relocate to home folder if needed
     if !config::is_home() {
@@ -880,13 +927,23 @@ pub fn run() {
     // Defender's behavior sensor (Behavior:Win32/Persistence.A!ml). The query
     // (task_exists) is a read and doesn't trip the sensor. Interval changes
     // re-register via the explicit settings dialog.
-    if !health::task_exists() {
+    if !cfg0.unread && !health::task_exists() {
         sync::register_sync_task(cfg0.sync_interval_minutes);
     }
-    config::ensure_versions_setup();
+    if !cfg0.unread {
+        config::ensure_versions_setup();
+    }
 
     let app = App::new().unwrap();
     app.set_app_version(env!("CARGO_PKG_VERSION").into());
+
+    // Track whether the unread-list dialog has been shown for the current occurrence.
+    // Resets automatically when the folder list becomes readable again.
+    let unread_notified = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if cfg0.unread {
+        unread_notified.store(true, std::sync::atomic::Ordering::Release);
+        std::thread::spawn(show_unread_list_dialog);
+    }
 
     // Initial state
     refresh_folders(&app);
@@ -932,7 +989,41 @@ pub fn run() {
                 let w = w.clone();
                 // MessageDialog + config update on background thread (appears on top)
                 std::thread::spawn(move || {
-                    let already = config::load_config()
+                    let live_cfg = config::load_config();
+                    if live_cfg.unread {
+                        if !confirm_start_new_list() {
+                            return;
+                        }
+                        let leaf = ops::leaf_name(&p);
+                        let ar = rfd::MessageDialog::new()
+                            .set_title("Add Folder")
+                            .set_description(&format!("Add '{}' to sync list?\n\nEnable auto-restore?", leaf))
+                            .set_buttons(rfd::MessageButtons::YesNo)
+                            .show() == rfd::MessageDialogResult::Yes;
+                        match ops::start_new_list_and_add_folder(&p, ar, false) {
+                            Ok(outcome) => {
+                                let msg = match ops::sync_one(&outcome.path, true) {
+                                    Ok(r) => r.message,
+                                    Err(e) => e,
+                                };
+                                let p_ui = outcome.path;
+                                w.upgrade_in_event_loop(move |a| {
+                                    a.set_source_text(p_ui.into());
+                                    a.set_status_text(msg.into());
+                                    refresh_folders(&a);
+                                }).ok();
+                            }
+                            Err(err) => {
+                                rfd::MessageDialog::new()
+                                    .set_title("Error")
+                                    .set_description(&err)
+                                    .set_buttons(rfd::MessageButtons::Ok)
+                                    .show();
+                            }
+                        }
+                        return;
+                    }
+                    let already = live_cfg
                         .junctions
                         .iter()
                         .any(|j| config::same_path(&j.source_path, &p));
@@ -986,6 +1077,43 @@ pub fn run() {
                     return;
                 }
                 let cfg = config::load_config();
+                if cfg.unread {
+                    if !confirm_start_new_list() {
+                        return;
+                    }
+                    let leaf = ops::leaf_name(&path);
+                    let ar = rfd::MessageDialog::new()
+                        .set_title("Auto-Restore")
+                        .set_description(&format!("Enable auto-restore for '{}'?", leaf))
+                        .set_buttons(rfd::MessageButtons::YesNo)
+                        .show() == rfd::MessageDialogResult::Yes;
+                    let outcome = match ops::start_new_list_and_add_folder(&path, ar, false) {
+                        Ok(o) => o,
+                        Err(err) => {
+                            rfd::MessageDialog::new()
+                                .set_title("Error")
+                                .set_description(&err)
+                                .set_buttons(rfd::MessageButtons::Ok)
+                                .show();
+                            return;
+                        }
+                    };
+                    a.set_operation_running(true);
+                    a.set_status_text(format!("Compressing {}...", outcome.name).into());
+                    let w3 = w.clone();
+                    std::thread::spawn(move || {
+                        let msg = match ops::sync_one(&outcome.path, true) {
+                            Ok(r) => r.message,
+                            Err(e) => e,
+                        };
+                        w3.upgrade_in_event_loop(move |a| {
+                            refresh_folders(&a);
+                            a.set_operation_running(false);
+                            a.set_status_text(msg.into());
+                        }).ok();
+                    });
+                    return;
+                }
                 // L2: normalized dedup
                 if cfg.junctions.iter().any(|j| config::same_path(&j.source_path, &path)) {
                     let leaf_name = ops::leaf_name(&path);
@@ -1042,6 +1170,10 @@ pub fn run() {
         let w = app.as_weak();
         app.on_restore_clicked(move || {
             let count_cfg = config::load_config();
+            if count_cfg.unread {
+                show_unread_list_dialog();
+                return;
+            }
             if count_cfg.junctions.is_empty() { return; }
 
             let a = match w.upgrade() { Some(a) => a, None => return };
@@ -1285,6 +1417,10 @@ pub fn run() {
     // --- Junction Health Check ---
     app.on_health_clicked(|| {
         let report = ops::health_check();
+        if report.config_unread {
+            show_unread_list_dialog();
+            return;
+        }
         if report.total == 0 {
             rfd::MessageDialog::new()
                 .set_title("Backup Health Check")
@@ -1391,6 +1527,10 @@ pub fn run() {
         app.on_repair_paths_clicked(move || {
             if w.upgrade().is_none() { return; }
             let cfg = config::load_config();
+            if cfg.unread {
+                show_unread_list_dialog();
+                return;
+            }
             let missing: Vec<String> = cfg.junctions.iter()
                 // EXPANDED form — stored paths are contracted (%USERPROFILE%\...)
                 // and would otherwise all be falsely flagged as missing.
@@ -1552,10 +1692,23 @@ pub fn run() {
             // Heavy work on a worker thread — reuses the add+backup loop
             let w2 = w.clone();
             std::thread::spawn(move || {
+                let mut start_new = false;
+                if config::load_config().unread {
+                    if !confirm_start_new_list() {
+                        return;
+                    }
+                    start_new = true;
+                }
                 let mut added = 0;
                 let mut failed = 0;
                 for (p, _reason) in &selected {
-                    match ops::add_folder_config(p, true, true) {
+                    let add_res = if start_new {
+                        start_new = false;
+                        ops::start_new_list_and_add_folder(p, true, true)
+                    } else {
+                        ops::add_folder_config(p, true, true)
+                    };
+                    match add_res {
                         Ok(outcome) if outcome.already_tracked => continue,
                         Ok(outcome) => match ops::sync_one_pair(&outcome.path, true, false) {
                             Ok(r) if r.outcome == "ok" => added += 1,
@@ -1935,24 +2088,55 @@ pub fn run() {
     {
         let w = app.as_weak();
         let cache = health_cache.clone();
+        let unread_notified_tick = unread_notified.clone();
         // v1.6.1 self-heal state: (heal_tried, heal_running) — one attempt per launch.
         let heal_state = std::sync::Arc::new(std::sync::Mutex::new((false, false)));
-        let cfg_path = config::config_path();
-        let mut last_folder_count: Option<usize> = None;
+        let mut last_cfg_state: Option<(bool, usize)> = Some((cfg0.unread, cfg0.junctions.len()));
         let mut spin: usize = 0;
         progress_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(500), move || {
             let Some(a) = w.upgrade() else { return };
 
-            // Folder-list refresh: reload only if the junction COUNT changed (folder added/removed).
-            // Watching mtime loops — load_config's portable-path migration re-saves the file
-            // every call for paths it can't contract (e.g. E:\), which flips the mtime.
-            let count = std::fs::read_to_string(&cfg_path).ok()
-                .and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
-                .and_then(|v| v.get("Junctions").and_then(|j| j.as_array()).map(|a| a.len()))
-                .unwrap_or(0);
-            if Some(count) != last_folder_count {
-                last_folder_count = Some(count);
+            // Folder-list refresh & automatic unread-state recovery (no restart needed).
+            // Lightweight read-only peek avoids triggering healing or mtime loops.
+            let state = config::peek_config_state();
+            if Some(state) != last_cfg_state {
+                let was_unread = last_cfg_state.map(|s| s.0).unwrap_or(false);
+                last_cfg_state = Some(state);
                 refresh_folders(&a);
+                if state.0 {
+                    let text: slint::SharedString = " ⚠ Folder list can't be read — nothing changed ".into();
+                    let red = slint::Color::from_rgb_u8(200, 30, 30);
+                    *cache.lock().unwrap() = (text.clone(), red);
+                    a.set_health_text(text);
+                    a.set_health_color(red);
+                    if !unread_notified_tick.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        std::thread::spawn(show_unread_list_dialog);
+                    }
+                } else if was_unread {
+                    // File became readable again (or user imported / started a new list):
+                    // reset notification latch and refresh health immediately without restart.
+                    unread_notified_tick.store(false, std::sync::atomic::Ordering::Release);
+                    let w_rec = w.clone();
+                    let cache_rec = cache.clone();
+                    std::thread::spawn(move || {
+                        let h = health::get_health();
+                        let text: slint::SharedString = if h.reason.is_empty() {
+                            format!(" {} ", h.label).into()
+                        } else {
+                            format!(" {} - {} ", h.label, h.reason).into()
+                        };
+                        let color = match h.status.as_str() {
+                            "GREEN" => slint::Color::from_rgb_u8(76, 175, 80),
+                            "AMBER" => slint::Color::from_rgb_u8(200, 140, 0),
+                            _ => slint::Color::from_rgb_u8(200, 30, 30),
+                        };
+                        let _ = w_rec.upgrade_in_event_loop(move |a| {
+                            *cache_rec.lock().unwrap() = (text.clone(), color);
+                            a.set_health_text(text);
+                            a.set_health_color(color);
+                        });
+                    });
+                }
             }
 
             spin = (spin + 1) % 8;
@@ -2304,7 +2488,8 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             let lrgex_dir = home.join(".lrgex");
             let _ = std::fs::create_dir_all(&lrgex_dir);
             let cfg_path = lrgex_dir.join("junction-config.json");
-            if !cfg_path.exists() {
+            let bak_path = lrgex_dir.join("junction-config.json.bak");
+            if !cfg_path.exists() && !bak_path.exists() && !config::home_has_backups(&home) {
                 if let Ok(data) = serde_json::to_string_pretty(&config::Config::default()) {
                     let _ = std::fs::write(&cfg_path, data);
                 }

@@ -47,6 +47,9 @@ pub fn sweep_orphaned_temps() {
 /// TO the user's source folders (not %TEMP%). Sweep them from every junction's
 /// parent at GUI/-sync startup. Depends on L-3 (ACCESS_DENIED = alive).
 pub fn sweep_orphaned_restore_dirs(cfg: &crate::config::Config) {
+    if cfg.unread {
+        return;
+    }
     for j in &cfg.junctions {
         let parent = match std::path::Path::new(&j.source_path).parent() {
             Some(p) => p.to_path_buf(),
@@ -2097,6 +2100,9 @@ pub fn run_migration_check() -> Vec<String> {
     };
     if !migration_pending() { return vec![]; }
     let cfg = config::load_config();
+    if cfg.unread {
+        return vec![];
+    }
     let mut all = Vec::new();
     for j in &cfg.junctions {
         if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
