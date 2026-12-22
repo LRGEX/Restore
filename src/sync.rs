@@ -851,6 +851,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(config::trash_path_for(&src_str));
         let _ = std::fs::remove_dir_all(&src);
     }
+
+    #[test]
+    fn test_copy_dir_merge_collision_rolls_back_and_typed_outcomes_filter_moved() {
+        let root = std::env::temp_dir().join(format!("lrgex_merge_unit_{}", tmp_tag()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let tgt = root.join("tgt");
+        std::fs::create_dir_all(src.join("aaa_dir")).unwrap();
+        std::fs::create_dir_all(src.join("zzz_dir")).unwrap();
+        std::fs::write(src.join("aaa_dir").join("ok.sav"), b"ok-data").unwrap();
+        std::fs::write(src.join("zzz_dir").join("need.sav"), b"need-data").unwrap();
+
+        // In target, `zzz_dir` already exists as a FILE (collision on directory create).
+        std::fs::create_dir_all(&tgt).unwrap();
+        std::fs::write(tgt.join("zzz_dir"), b"existing-file").unwrap();
+
+        let err = copy_dir_merge(&src, &tgt).expect_err("dir/file collision must fail");
+        assert!(err.contains("already exists"), "unexpected error: {}", err);
+        // Existing file untouched; newly created `aaa_dir` rolled back; zero temp files left.
+        assert_eq!(std::fs::read(tgt.join("zzz_dir")).unwrap(), b"existing-file");
+        assert!(!tgt.join("aaa_dir").exists(), "newly created subdir must be rolled back");
+        for entry in std::fs::read_dir(&tgt).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(!name.starts_with(".lrgex_mig_"), "no temp file may remain: {}", name);
+        }
+
+        // Typed outcome helper only exposes completed moves for the GUI health bar.
+        let moved = MigrationOutcome::Moved {
+            target_path: tgt.clone(),
+            message: "Game: 111 → 222".into(),
+        };
+        let refused = MigrationOutcome::Refused {
+            message: "REFUSED — ambiguous folder(s): 333".into(),
+        };
+        let failed = MigrationOutcome::Failed {
+            target_path: tgt.clone(),
+            parent_name: "Game".into(),
+            source_id: "111".into(),
+            target_id: "222".into(),
+            reason: "locked".into(),
+        };
+        assert_eq!(moved.moved_message(), Some("Game: 111 → 222"));
+        assert_eq!(refused.moved_message(), None);
+        assert_eq!(failed.moved_message(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Compress a source directory to a .tar.zst. Files are read in parallel batches
@@ -2068,7 +2115,87 @@ fn check_game_at_depth(dir: &Path, depth: usize, visited: &mut usize) -> bool {
     false
 }
 
-pub fn migrate_save_ids(folder: &Path) -> Vec<String> {
+/// Result of one save-ID migration check or copy attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationOutcome {
+    /// Complete copy from an old numeric ID folder to a fresh numeric ID folder.
+    /// `message` keeps the exact 1.7.5 display format: `<parent>: <src> → <tgt>`.
+    Moved {
+        target_path: PathBuf,
+        message: String,
+    },
+    /// Ambiguous numeric folders — migration refused conservatively.
+    Refused {
+        message: String,
+    },
+    /// Copying failed; anything created by this run in `target_path` was removed.
+    Failed {
+        target_path: PathBuf,
+        parent_name: String,
+        source_id: String,
+        target_id: String,
+        reason: String,
+    },
+}
+
+impl MigrationOutcome {
+    /// Display text for a completed migration (used by the GUI health bar).
+    /// Returns `None` for refused or failed outcomes so a failure is never
+    /// shown in the window as a finished move.
+    pub fn moved_message(&self) -> Option<&str> {
+        match self {
+            MigrationOutcome::Moved { message, .. } => Some(message.as_str()),
+            MigrationOutcome::Refused { .. } | MigrationOutcome::Failed { .. } => None,
+        }
+    }
+}
+
+/// Deduplicates repeated identical migration failures across timer retries so
+/// the 30-second GUI timer never floods `sync.log` while a file stays locked.
+static LAST_MIGRATION_FAILURES: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+    std::sync::Mutex::new(None);
+
+fn migration_failure_key(target_path: &Path) -> String {
+    target_path.to_string_lossy().to_lowercase()
+}
+
+fn log_migration_outcomes(outcomes: &[MigrationOutcome]) {
+    let mut guard = LAST_MIGRATION_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+
+    for outcome in outcomes {
+        match outcome {
+            MigrationOutcome::Moved { target_path, message } => {
+                map.remove(&migration_failure_key(target_path));
+                crate::synclog::write(&format!("  [MIGRATE] {}", message));
+            }
+            MigrationOutcome::Refused { message } => {
+                crate::synclog::write(&format!("  [MIGRATE] {}", message));
+            }
+            MigrationOutcome::Failed {
+                target_path,
+                parent_name,
+                source_id,
+                target_id,
+                reason,
+            } => {
+                let key = migration_failure_key(target_path);
+                if map.get(&key).map(|prev| prev.as_str()) == Some(reason.as_str()) {
+                    continue;
+                }
+                map.insert(key, reason.clone());
+                crate::synclog::write(&format!(
+                    "  [MIGRATE-FAIL] {}: {} → {} - {}",
+                    parent_name, source_id, target_id, reason
+                ));
+            }
+        }
+    }
+}
+
+pub fn migrate_save_ids(folder: &Path) -> Vec<MigrationOutcome> {
     let folder_str = folder.to_string_lossy();
     if let Some(pm) = config::pending_move_for_source(&folder_str) {
         let leaf = folder
@@ -2083,16 +2210,17 @@ pub fn migrate_save_ids(folder: &Path) -> Vec<String> {
     }
     let mut migrations = Vec::new();
     scan_for_id_folders(folder, &mut migrations);
+    log_migration_outcomes(&migrations);
     migrations
 }
 
 /// Lightweight check for GUI startup: only runs if marker exists.
-/// Returns migration messages (empty = nothing to do or no marker).
+/// Returns typed migration outcomes (empty = nothing to do or no marker).
 /// Mutex prevents concurrent migration runs (scheduled sync, post-launch check,
 /// health timer can all fire at once after a restore).
 static MIGRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn run_migration_check() -> Vec<String> {
+pub fn run_migration_check() -> Vec<MigrationOutcome> {
     // Only one migration run at a time — skip if another thread is already migrating
     let _lock = match MIGRATION_LOCK.try_lock() {
         Ok(guard) => guard,
@@ -2117,15 +2245,14 @@ pub fn run_migration_check() -> Vec<String> {
             continue;
         }
         let mig = migrate_save_ids(Path::new(&j.source_path));
-        for m in &mig { all.push(m.clone()); }
+        all.extend(mig);
     }
-    // Only clear marker if a real migration happened (not REFUSED, not empty).
-    // This way: first launch (games not installed yet) → marker stays →
-    // next launch (after games installed) → migration runs → marker cleared.
-    // Tradeoff: repeated scans on each launch until migration succeeds or
-    // 7-day expiry. Acceptable — runs on background thread, scans are lightweight.
-    let has_real_migration = all.iter().any(|m| !m.starts_with("REFUSED"));
-    if has_real_migration {
+    // Only clear marker if at least one real migration succeeded AND zero failed.
+    // If any game failed (even when another succeeded), keep the marker so the
+    // failed game is retried on the next check.
+    let has_moved = all.iter().any(|m| matches!(m, MigrationOutcome::Moved { .. }));
+    let has_failed = all.iter().any(|m| matches!(m, MigrationOutcome::Failed { .. }));
+    if has_moved && !has_failed {
         clear_migration_pending();
     }
     all
@@ -2135,7 +2262,7 @@ pub fn run_migration_check() -> Vec<String> {
 /// subdirectories. Works for users\<ID>, userdata\<ID>, <game-name>\<ID>, etc.
 /// Does NOT recurse into numeric subdirs (they're leaf ID folders, not nesting levels).
 /// Safety: source must have savedata\/remote\ with files, target must be empty (≤5 files).
-fn scan_for_id_folders(dir: &Path, migrations: &mut Vec<String>) {
+fn scan_for_id_folders(dir: &Path, migrations: &mut Vec<MigrationOutcome>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut numeric_subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
         let mut other_subdirs: Vec<std::path::PathBuf> = Vec::new();
@@ -2167,7 +2294,7 @@ fn scan_for_id_folders(dir: &Path, migrations: &mut Vec<String>) {
     }
 }
 
-fn try_migrate(parent: &Path, numeric: &[(std::path::PathBuf, String)], migrations: &mut Vec<String>) {
+fn try_migrate(parent: &Path, numeric: &[(std::path::PathBuf, String)], migrations: &mut Vec<MigrationOutcome>) {
     // Classify each numeric folder
     let mut classified: Vec<(&std::path::PathBuf, &String, SaveState, usize, u64, std::time::SystemTime)> = Vec::new();
 
@@ -2182,7 +2309,9 @@ fn try_migrate(parent: &Path, numeric: &[(std::path::PathBuf, String)], migratio
         .map(|(_, name, _, _, _, _)| name.as_str())
         .collect();
     if !unknown_names.is_empty() {
-        migrations.push(format!("REFUSED — ambiguous folder(s): {}", unknown_names.join(", ")));
+        migrations.push(MigrationOutcome::Refused {
+            message: format!("REFUSED — ambiguous folder(s): {}", unknown_names.join(", ")),
+        });
         return;
     }
 
@@ -2198,12 +2327,30 @@ fn try_migrate(parent: &Path, numeric: &[(std::path::PathBuf, String)], migratio
             .then_with(|| a.5.cmp(&b.5))  // mtime: newer = better
     }).unwrap();
 
+    let parent_name = parent
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
     for (_, tgt_name, _, _, _, _) in &targets {
         let target = parent.join(tgt_name);
-        copy_dir_merge(source.0, &target);
-        let msg = format!("{}: {} → {}", parent.file_name()
-            .map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), source.1, tgt_name);
-        migrations.push(msg);
+        match copy_dir_merge(source.0, &target) {
+            Ok(()) => {
+                migrations.push(MigrationOutcome::Moved {
+                    target_path: target,
+                    message: format!("{}: {} → {}", parent_name, source.1, tgt_name),
+                });
+            }
+            Err(reason) => {
+                migrations.push(MigrationOutcome::Failed {
+                    target_path: target,
+                    parent_name: parent_name.clone(),
+                    source_id: source.1.clone(),
+                    target_id: (*tgt_name).clone(),
+                    reason,
+                });
+            }
+        }
     }
 }
 
@@ -2387,25 +2534,191 @@ fn count_files_recursive(dir: &Path) -> (usize, std::time::SystemTime) {
     (count, newest)
 }
 
-fn copy_dir_merge(source: &Path, target: &Path) {
-    if let Ok(entries) = std::fs::read_dir(source) {
-        for entry in entries.flatten() {
-            let src_path = entry.path();
-            let name = entry.file_name();
-            let tgt_path = target.join(&name);
+enum RenameNoReplace {
+    Renamed,
+    AlreadyExists,
+}
 
-            if src_path.is_dir() {
-                if !tgt_path.exists() {
-                    let _ = std::fs::create_dir_all(&tgt_path);
+/// Atomically rename `from` to `to` without replacing an existing file.
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<RenameNoReplace> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(RenameNoReplace::Renamed);
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(
+        err.raw_os_error(),
+        Some(code) if code == ERROR_ALREADY_EXISTS as i32 || code == ERROR_FILE_EXISTS as i32
+    ) {
+        return Ok(RenameNoReplace::AlreadyExists);
+    }
+    Err(err)
+}
+
+/// Copy one file to a unique temporary file in the target folder, flush it,
+/// and rename it into place without ever overwriting an existing target file.
+/// Returns `Ok(true)` if a new file was placed at `tgt_path`, or `Ok(false)` if
+/// `tgt_path` already existed and was left untouched.
+fn copy_file_atomic_no_overwrite(src_path: &Path, tgt_path: &Path) -> Result<bool, String> {
+    let exists = tgt_path.try_exists().map_err(|e| {
+        format!("could not check target '{}': {}", tgt_path.display(), e)
+    })?;
+    if exists {
+        return Ok(false);
+    }
+
+    let mut src_file = std::fs::File::open(src_path).map_err(|e| {
+        format!("could not open source '{}': {}", src_path.display(), e)
+    })?;
+    let src_mtime = src_file.metadata().ok().and_then(|m| m.modified().ok());
+
+    let parent = tgt_path.parent().ok_or_else(|| {
+        format!("target '{}' has no parent directory", tgt_path.display())
+    })?;
+    static MIGRATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = MIGRATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".lrgex_mig_{}_{}.tmp", std::process::id(), seq));
+
+    let write_res: Result<(), String> = (|| {
+        let mut tmp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("could not create temp '{}': {}", tmp_path.display(), e))?;
+        std::io::copy(&mut src_file, &mut tmp_file).map_err(|e| {
+            format!("could not copy '{}' to '{}': {}", src_path.display(), tmp_path.display(), e)
+        })?;
+        tmp_file.flush().map_err(|e| {
+            format!("could not flush temp '{}': {}", tmp_path.display(), e)
+        })?;
+        if let Some(m) = src_mtime {
+            let _ = tmp_file.set_modified(m);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    match rename_no_replace(&tmp_path, tgt_path) {
+        Ok(RenameNoReplace::Renamed) => Ok(true),
+        Ok(RenameNoReplace::AlreadyExists) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Ok(false)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(format!("could not finalize '{}': {}", tgt_path.display(), e))
+        }
+    }
+}
+
+/// Tracks only the files and directories created by a single `copy_dir_merge` run
+/// so any failure rolls back only our work and never deletes pre-existing files.
+struct MergeRollback {
+    created_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl MergeRollback {
+    fn new() -> Self {
+        Self {
+            created_files: Vec::new(),
+            created_dirs: Vec::new(),
+        }
+    }
+
+    fn rollback(&self) {
+        for f in self.created_files.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        // Only remove empty directories we created (deepest-first); never remove_dir_all,
+        // so any file created by the game or customer can never be deleted.
+        for d in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(d);
+        }
+    }
+}
+
+fn copy_dir_merge(source: &Path, target: &Path) -> Result<(), String> {
+    let mut rollback = MergeRollback::new();
+    match copy_dir_merge_inner(source, target, &mut rollback) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            rollback.rollback();
+            Err(err)
+        }
+    }
+}
+
+fn copy_dir_merge_inner(
+    source: &Path,
+    target: &Path,
+    rollback: &mut MergeRollback,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(source).map_err(|e| {
+        format!("could not read source folder '{}': {}", source.display(), e)
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!("could not read entry in '{}': {}", source.display(), e)
+        })?;
+        let ft = entry.file_type().map_err(|e| {
+            format!("could not inspect '{}': {}", entry.path().display(), e)
+        })?;
+        if ft.is_symlink() {
+            continue;
+        }
+
+        let src_path = entry.path();
+        let name = entry.file_name();
+        let tgt_path = target.join(&name);
+
+        if ft.is_dir() {
+            let exists = tgt_path.try_exists().map_err(|e| {
+                format!("could not check target folder '{}': {}", tgt_path.display(), e)
+            })?;
+            if exists {
+                let meta = std::fs::metadata(&tgt_path).map_err(|e| {
+                    format!("could not inspect target '{}': {}", tgt_path.display(), e)
+                })?;
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "cannot create folder '{}': a file with that name already exists",
+                        tgt_path.display()
+                    ));
                 }
-                copy_dir_merge(&src_path, &tgt_path);
             } else {
-                // Never overwrite — preserves game's fresh screeninfo.cfg etc.
-                if !tgt_path.exists() {
-                    let _ = std::fs::copy(&src_path, &tgt_path);
+                match std::fs::create_dir(&tgt_path) {
+                    Ok(()) => rollback.created_dirs.push(tgt_path.clone()),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tgt_path.is_dir() => {
+                        // Created concurrently by the game — keep it and do not track for rollback.
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "could not create folder '{}': {}",
+                            tgt_path.display(),
+                            e
+                        ));
+                    }
                 }
+            }
+            copy_dir_merge_inner(&src_path, &tgt_path, rollback)?;
+        } else {
+            // Never overwrite — preserves game's fresh screeninfo.cfg etc.
+            if copy_file_atomic_no_overwrite(&src_path, &tgt_path)? {
+                rollback.created_files.push(tgt_path);
             }
         }
     }
+    Ok(())
 }
 

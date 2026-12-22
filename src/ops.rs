@@ -1305,10 +1305,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                     restored += 1;
                     restored_names.push(leaf.clone());
                     sync::set_migration_pending();
-                    let mig = sync::migrate_save_ids(Path::new(&j.source_path));
-                    for m in &mig {
-                        synclog::write(&format!("  [MIGRATE] {}", m));
-                    }
+                    let _ = sync::migrate_save_ids(Path::new(&j.source_path));
                     results.push(SyncPairResult {
                         name: leaf,
                         path: j.source_path.clone(),
@@ -1348,10 +1345,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 ok += 1;
                 synclog::write(&format!("  [ OK ] {}", leaf));
                 if sync::migration_pending() {
-                    let mig = sync::migrate_save_ids(Path::new(&j.source_path));
-                    for m in &mig {
-                        synclog::write(&format!("  [MIGRATE] {}", m));
-                    }
+                    let _ = sync::migrate_save_ids(Path::new(&j.source_path));
                 }
                 results.push(SyncPairResult {
                     name: leaf,
@@ -2116,6 +2110,10 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes tests that invoke `sync::run_migration_check()`, which uses a
+    /// process-wide non-blocking `MIGRATION_LOCK.try_lock()` in production.
+    static MIGRATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct TempHome {
         root: PathBuf,
@@ -3766,6 +3764,7 @@ mod tests {
         sync::set_migration_pending();
 
         // Both direct migrate_save_ids and run_migration_check must skip without touching wrong_dir!
+        let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let m1 = sync::migrate_save_ids(&wrong_dir);
         let m2 = sync::run_migration_check();
         assert!(m1.is_empty(), "migrate_save_ids must skip waiting folder: {:?}", m1);
@@ -3947,7 +3946,10 @@ mod tests {
             try_run_auto_restore().is_err(),
             "try_run_auto_restore must fail in unread state"
         );
-        assert!(sync::run_migration_check().is_empty());
+        {
+            let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(sync::run_migration_check().is_empty());
+        }
         assert!(
             sync::migration_pending(),
             "migration marker must remain intact when config is unread"
@@ -4434,6 +4436,248 @@ mod tests {
             log_ar_ok.contains("[RESTORE] GoodSaves  -  was missing, restored"),
             "try_run_auto_restore must log [RESTORE] on success:\n{}",
             log_ar_ok
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_save_move_locked_file_rolls_back_keeps_marker_dedups_log_then_retries_on_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let th = TempHome::new("save_move_locked");
+        let root = th.sources.join("Games");
+        let game = root.join("GameA");
+        let old_saves = game.join("111").join("savedata");
+        let new_id = game.join("222");
+        std::fs::create_dir_all(&old_saves).unwrap();
+        std::fs::create_dir_all(&new_id).unwrap();
+        std::fs::write(old_saves.join("aaa_first.sav"), b"first-save").unwrap();
+        let locked_src = old_saves.join("zzz_locked.sav");
+        std::fs::write(&locked_src, b"second-save").unwrap();
+
+        let _ = add_folder_config(&root.to_string_lossy(), true, true).unwrap();
+        sync::set_migration_pending();
+        let _ = std::fs::remove_file(synclog::log_path());
+
+        // Hold an exclusive lock on one source save file so copy fails mid-folder.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_src)
+            .expect("open source file exclusively");
+
+        let outcomes1 = sync::run_migration_check();
+        assert_eq!(outcomes1.len(), 1, "expected one failed outcome: {:?}", outcomes1);
+        assert!(
+            matches!(outcomes1[0], sync::MigrationOutcome::Failed { .. }),
+            "locked copy must report Failed: {:?}",
+            outcomes1
+        );
+        assert!(
+            outcomes1[0].moved_message().is_none(),
+            "failed outcome must never provide a moved display message"
+        );
+        // Target must be rolled back completely (no partial savedata dir, no temp files).
+        assert_eq!(
+            std::fs::read_dir(&new_id).unwrap().count(),
+            0,
+            "target must be back to its empty pre-run state after rollback"
+        );
+        // Source 111 must remain untouched.
+        assert_eq!(std::fs::read(old_saves.join("aaa_first.sav")).unwrap(), b"first-save");
+        assert!(sync::migration_pending(), "marker must be kept after failure");
+
+        let log1 = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert_eq!(
+            log1.matches("[MIGRATE-FAIL]").count(),
+            1,
+            "first failure must be logged once with reason:\n{}",
+            log1
+        );
+
+        // Second check while still locked (simulating 30s GUI timer): must NOT flood sync.log.
+        let outcomes2 = sync::run_migration_check();
+        assert_eq!(outcomes2.len(), 1);
+        assert!(matches!(outcomes2[0], sync::MigrationOutcome::Failed { .. }));
+        assert!(sync::migration_pending(), "marker must stay active on repeated failure");
+        let log2 = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert_eq!(
+            log2.matches("[MIGRATE-FAIL]").count(),
+            1,
+            "repeated identical failure must not flood sync.log:\n{}",
+            log2
+        );
+
+        // Unlock and retry: next run must move all files and clear the marker.
+        drop(lock);
+        let outcomes3 = sync::run_migration_check();
+        assert_eq!(outcomes3.len(), 1, "expected one moved outcome: {:?}", outcomes3);
+        assert_eq!(outcomes3[0].moved_message(), Some("GameA: 111 → 222"));
+        assert_eq!(
+            std::fs::read(new_id.join("savedata").join("aaa_first.sav")).unwrap(),
+            b"first-save"
+        );
+        assert_eq!(
+            std::fs::read(new_id.join("savedata").join("zzz_locked.sav")).unwrap(),
+            b"second-save"
+        );
+        // Source 111 still untouched.
+        assert_eq!(std::fs::read(&locked_src).unwrap(), b"second-save");
+        assert!(
+            !sync::migration_pending(),
+            "marker must be cleared once migration succeeds with zero failures"
+        );
+        let log3 = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(
+            log3.contains("[MIGRATE] GameA: 111 → 222"),
+            "successful retry must log [MIGRATE]:\n{}",
+            log3
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_save_move_preserves_game_created_target_files_on_failure_and_success() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let th = TempHome::new("save_move_preserve");
+        let root = th.sources.join("Games");
+        let game = root.join("GameB");
+        let old_id = game.join("111");
+        let new_id = game.join("222");
+        std::fs::create_dir_all(old_id.join("savedata")).unwrap();
+        std::fs::create_dir_all(old_id.join("extra")).unwrap();
+        std::fs::write(old_id.join("screeninfo.cfg"), b"old-1080p").unwrap();
+        std::fs::write(old_id.join("extra").join("bonus.dat"), b"bonus-bytes").unwrap();
+        std::fs::write(old_id.join("savedata").join("aaa.sav"), b"save-a").unwrap();
+        let locked_src = old_id.join("savedata").join("zzz.sav");
+        std::fs::write(&locked_src, b"save-z").unwrap();
+
+        // Game created screeninfo.cfg and an empty savedata folder in the new ID folder.
+        std::fs::create_dir_all(new_id.join("savedata")).unwrap();
+        std::fs::write(new_id.join("screeninfo.cfg"), b"fresh-1440p").unwrap();
+
+        let _ = add_folder_config(&root.to_string_lossy(), true, true).unwrap();
+        sync::set_migration_pending();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_src)
+            .expect("open source file exclusively");
+
+        let failed = sync::run_migration_check();
+        assert_eq!(failed.len(), 1);
+        assert!(matches!(failed[0], sync::MigrationOutcome::Failed { .. }));
+        // Pre-existing game file and pre-existing empty dir MUST be untouched after failure.
+        assert_eq!(
+            std::fs::read(new_id.join("screeninfo.cfg")).unwrap(),
+            b"fresh-1440p",
+            "game-created file in target must be untouched after failure"
+        );
+        assert!(
+            new_id.join("savedata").is_dir(),
+            "pre-existing savedata folder must not be removed by rollback"
+        );
+        assert_eq!(
+            std::fs::read_dir(new_id.join("savedata")).unwrap().count(),
+            0,
+            "only files copied by this run must be removed from pre-existing savedata folder"
+        );
+        assert!(
+            !new_id.join("extra").exists(),
+            "folder created by this run must be removed by rollback"
+        );
+        assert!(sync::migration_pending(), "marker must remain after failure");
+
+        // Unlock and verify success preserves the game's screeninfo.cfg too.
+        drop(lock);
+        let moved = sync::run_migration_check();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].moved_message(), Some("GameB: 111 → 222"));
+        assert_eq!(
+            std::fs::read(new_id.join("screeninfo.cfg")).unwrap(),
+            b"fresh-1440p",
+            "game-created file in target must never be overwritten on success"
+        );
+        assert_eq!(std::fs::read(new_id.join("savedata").join("aaa.sav")).unwrap(), b"save-a");
+        assert_eq!(std::fs::read(new_id.join("savedata").join("zzz.sav")).unwrap(), b"save-z");
+        assert_eq!(std::fs::read(new_id.join("extra").join("bonus.dat")).unwrap(), b"bonus-bytes");
+        assert!(!sync::migration_pending(), "marker must clear once all moves succeed");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_save_move_one_game_fails_another_succeeds_keeps_marker_until_all_done() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _mig_guard = MIGRATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let th = TempHome::new("save_move_mixed");
+        let root = th.sources.join("Games");
+
+        let game_fail = root.join("GameFail");
+        std::fs::create_dir_all(game_fail.join("111").join("savedata")).unwrap();
+        std::fs::create_dir_all(game_fail.join("222")).unwrap();
+        std::fs::write(game_fail.join("111").join("savedata").join("a.sav"), b"fail-a").unwrap();
+        let locked_src = game_fail.join("111").join("savedata").join("b.sav");
+        std::fs::write(&locked_src, b"fail-b").unwrap();
+
+        let game_ok = root.join("GameOk");
+        std::fs::create_dir_all(game_ok.join("333").join("savedata")).unwrap();
+        std::fs::create_dir_all(game_ok.join("444")).unwrap();
+        std::fs::write(game_ok.join("333").join("savedata").join("slot1.sav"), b"ok-save").unwrap();
+
+        let _ = add_folder_config(&root.to_string_lossy(), true, true).unwrap();
+        sync::set_migration_pending();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_src)
+            .expect("open source file exclusively");
+
+        let outcomes1 = sync::run_migration_check();
+        assert_eq!(outcomes1.len(), 2, "expected 1 Moved + 1 Failed: {:?}", outcomes1);
+        assert!(
+            outcomes1.iter().any(|o| matches!(o, sync::MigrationOutcome::Failed { parent_name, .. } if parent_name == "GameFail")),
+            "GameFail must report Failed: {:?}",
+            outcomes1
+        );
+        assert!(
+            outcomes1.iter().any(|o| o.moved_message() == Some("GameOk: 333 → 444")),
+            "GameOk must report Moved: {:?}",
+            outcomes1
+        );
+        // GameOk was moved completely; GameFail was rolled back cleanly.
+        assert_eq!(
+            std::fs::read(game_ok.join("444").join("savedata").join("slot1.sav")).unwrap(),
+            b"ok-save"
+        );
+        assert_eq!(std::fs::read_dir(game_fail.join("222")).unwrap().count(), 0);
+        // Marker MUST stay because GameFail still needs a retry!
+        assert!(
+            sync::migration_pending(),
+            "marker must be kept when one game fails even if another game moved fine"
+        );
+
+        // Unlock GameFail and retry: GameOk is already migrated, GameFail now succeeds and marker clears.
+        drop(lock);
+        let outcomes2 = sync::run_migration_check();
+        assert_eq!(outcomes2.len(), 1, "only GameFail should remain to migrate: {:?}", outcomes2);
+        assert_eq!(outcomes2[0].moved_message(), Some("GameFail: 111 → 222"));
+        assert_eq!(
+            std::fs::read(game_fail.join("222").join("savedata").join("a.sav")).unwrap(),
+            b"fail-a"
+        );
+        assert_eq!(
+            std::fs::read(game_fail.join("222").join("savedata").join("b.sav")).unwrap(),
+            b"fail-b"
+        );
+        assert!(
+            !sync::migration_pending(),
+            "marker must be cleared after the remaining failed game succeeds"
         );
     }
 }
