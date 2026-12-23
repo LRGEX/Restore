@@ -4893,8 +4893,10 @@ mod tests {
         let cfg_path = config::config_path();
         let good_raw = std::fs::read_to_string(&cfg_path).unwrap();
 
-        // Corrupt primary (no .bak) -> enters unread state
-        std::fs::write(&cfg_path, "{ temporarily broken").unwrap();
+        // Corrupt primary and its copy -> enters unread state
+        for file in [&cfg_path, &cfg_path.with_file_name("junction-config.json.bak")] {
+            std::fs::write(file, "{ temporarily broken").unwrap();
+        }
         assert_eq!(config::peek_config_state(), (true, 0));
 
         // Simulate 10 repeated health-timer ticks while unreadable
@@ -4938,7 +4940,9 @@ mod tests {
 
         // List was temporarily unreadable when the dialog opened, then cloud drive finished
         // downloading the good list BEFORE the user clicked Yes.
-        std::fs::write(&cfg_path, "{ temporarily unreadable").unwrap();
+        for file in [&cfg_path, &cfg_path.with_file_name("junction-config.json.bak")] {
+            std::fs::write(file, "{ temporarily unreadable").unwrap();
+        }
         assert!(config::load_config().unread);
         std::fs::write(&cfg_path, &good_raw).unwrap();
 
