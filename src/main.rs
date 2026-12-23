@@ -10,9 +10,21 @@ mod gamescan;
 mod crashlog;
 mod ops;
 mod cli;
+mod cmdline;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let typed = match cmdline::Typed::read() {
+        Ok(t) => t,
+        Err(msg) => {
+            cli::ensure_console_if_unattached();
+            std::process::exit(cli::refuse_unclear(&msg));
+        }
+    };
+    let mut args = typed.args;
+    // `lr` alone shows the help page. `LRGEXRestore.exe` alone opens the window.
+    if typed.via_lr && args.len() <= 1 {
+        args.push("help".into());
+    }
 
     // Route CLI commands BEFORE crashlog::capture_stderr() so stderr stays attached
     // to the caller's pipe/console and no stray .lrgex folder is created next to the exe.
@@ -25,7 +37,7 @@ fn main() {
                 crate::synclog::write(&msg);
             }
         }));
-        let code = cli::run(&args[1..]);
+        let code = cli::run(&args[1..], &typed.unsure);
         std::process::exit(code);
     }
 

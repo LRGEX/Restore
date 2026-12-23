@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use crate::cmdline;
 use crate::config;
 use crate::ops;
 use crate::synclog;
@@ -25,7 +26,7 @@ const NOT_INIT_MSG: &str = "Run 'lr init <backup-folder>' or open LRGEX Restore.
 /// Returns `true` when `args` (including `argv[0]`) should be handled by the CLI
 /// rather than the 1.7.5 GUI / `-sync` / `-autorestore` / `-link` paths.
 ///
-/// - No arguments -> `false` (GUI).
+/// - No arguments -> `false` (GUI). `lr` alone shows the help page instead (`main.rs`).
 /// - Pure 1.7.5 legacy flags (`-sync`, `-autorestore`, `-link <path>`) -> `false`.
 /// - Anything else (known CLI commands, `--help`, `--version`, or unknown args) -> `true`
 ///   so unknown commands exit `2` instead of opening the GUI.
@@ -522,7 +523,7 @@ const BACKUP_FOLDER_NOTE: &str =
     "Your backup folder is one folder (for example in OneDrive or Google Drive)\nthat holds the app, your backups, and your settings.";
 
 const TARGET_HELP: &str =
-    "<target> can be a folder name (like \"Saves\"), a relative path, or a full\npath. If two folders have the same name, both paths are shown so you can\nuse the full path instead.";
+    "<target> can be a folder name (like \"Saves\"), a relative path, or a full\npath. If two folders have the same name, both paths are shown so you can\nuse the full path instead. Always put paths in quotes.";
 
 const HELP_GROUPS: &[&str] = &["Start", "Back up", "Restore", "Settings", "Information"];
 
@@ -963,15 +964,15 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Settings",
         short_usage: "config set exclusions <a,b,c>",
         usage: "lr config set exclusions <a,b,c>",
-        summary: "Names to skip (\"\" to clear)",
-        description: "Set a comma-separated list of file or folder names that should be\nskipped when backing up. Pass \"\" to clear all exclusions.",
+        summary: "Names to skip (\" \" to clear)",
+        description: "Set a comma-separated list of file or folder names that should be\nskipped when backing up. Pass \" \" (a space in\nquotes) to clear all exclusions.",
         options: &[],
         warning: None,
         good_to_know: None,
         uses_target: false,
         examples: &[
             r#"lr config set exclusions "cache,temp,logs""#,
-            r#"lr config set exclusions """#,
+            r#"lr config set exclusions " ""#,
         ],
     },
     HelpSpec {
@@ -1947,12 +1948,84 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, (String, i32, bool)>
     }
 }
 
+impl ParsedCommand {
+    /// Every path or target of this command, and whether it is a file.
+    fn typed_paths(&self) -> (Vec<&str>, bool) {
+        match self {
+            Self::Add { path, .. } => (vec![path], false),
+            Self::Remove { target, .. }
+            | Self::Versions { target, .. }
+            | Self::VersionsRestore { target, .. }
+            | Self::ConfigSetAutoRestore { target, .. } => (vec![target], false),
+            Self::Sync { target, .. } | Self::Restore { target, .. } => {
+                (target.as_deref().into_iter().collect(), false)
+            }
+            Self::Repair { target, new_path, .. } => (vec![target, new_path], false),
+            Self::Init { folder, .. } => (vec![folder], false),
+            Self::ConfigExport { file, .. } | Self::ConfigImport { file, .. } => (vec![file], true),
+            Self::Help { .. }
+            | Self::Version { .. }
+            | Self::Status { .. }
+            | Self::List { .. }
+            | Self::Log { .. }
+            | Self::ConfigShow { .. }
+            | Self::ConfigSetInterval { .. }
+            | Self::ConfigSetMaxVersions { .. }
+            | Self::ConfigSetExclusions { .. }
+            | Self::Scan { .. } => (Vec::new(), false),
+        }
+    }
+}
+
+/// Stop before anything is touched when CMD may have cut a path that was typed without
+/// quotes and another folder could be the one that was meant (`C:\R` and `C:\R&D`).
+fn refuse_cut_path(parsed: &ParsedCommand, unsure: &[String]) -> Result<(), String> {
+    let (paths, files_too) = parsed.typed_paths();
+    let paths: Vec<&str> = paths
+        .into_iter()
+        .filter(|p| unsure.iter().any(|u| u == p))
+        .collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    // `init` picks a new home, so the list of the current one says nothing about it.
+    let list = match (parsed, config::resolve_cli_home()) {
+        (ParsedCommand::Init { .. }, _) | (_, None) => Vec::new(),
+        (_, Some(home)) => {
+            config::set_home_override(Some(home));
+            config::try_load_config()
+                .map(|cfg| cfg.junctions.into_iter().map(|j| j.source_path).collect())
+                .unwrap_or_default()
+        }
+    };
+    for path in paths {
+        if let Some(meant) = cmdline::find_cut_path(path, &list, files_too) {
+            return Err(format!(
+                "Did you mean \"{}\"? Put the path in quotes and try again. If you mean \"{}\", put that in quotes. Nothing was changed.",
+                meant.display(),
+                path
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The command line could not be read for sure: say so and touch nothing.
+pub fn refuse_unclear(msg: &str) -> i32 {
+    emit_error(msg, EXIT_USAGE, false)
+}
+
 /// Entry point for CLI commands (`args` excludes `argv[0]`). Returns the process exit code.
-pub fn run(args: &[String]) -> i32 {
+/// `unsure`: arguments that CMD may have cut (see `cmdline::Typed`).
+pub fn run(args: &[String], unsure: &[String]) -> i32 {
     let parsed = match parse_cli_args(args) {
         Ok(cmd) => cmd,
         Err((msg, code, json)) => return emit_error(&msg, code, json),
     };
+    if let Err(msg) = refuse_cut_path(&parsed, unsure) {
+        let json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
+        return emit_error(&msg, EXIT_USAGE, json);
+    }
 
     match parsed {
         ParsedCommand::Help { topic, json } => cmd_help(topic.as_deref(), json),
