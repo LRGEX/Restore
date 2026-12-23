@@ -965,7 +965,7 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         short_usage: "config set exclusions <a,b,c>",
         usage: "lr config set exclusions <a,b,c>",
         summary: "Names to skip (\" \" to clear)",
-        description: "Set a comma-separated list of file or folder names that should be\nskipped when backing up. Pass \" \" (a space in\nquotes) to clear all exclusions.",
+        description: "Set a comma-separated list of file or folder names that should be\nskipped when backing up. Pass \" \" (a space in quotes) to clear all\nexclusions.",
         options: &[],
         warning: None,
         good_to_know: None,
