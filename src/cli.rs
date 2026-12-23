@@ -1975,11 +1975,25 @@ impl ParsedCommand {
             | Self::Scan { .. } => (Vec::new(), false),
         }
     }
+
+    /// `--yes` was given, so nobody sees the question with the full path.
+    fn skips_question(&self) -> bool {
+        matches!(
+            self,
+            Self::Restore { yes: true, .. }
+                | Self::VersionsRestore { yes: true, .. }
+                | Self::Remove { yes: true, .. }
+                | Self::ConfigImport { yes: true, .. }
+                | Self::Init { yes: true, .. }
+        )
+    }
 }
 
 /// Stop before anything is touched when CMD may have cut a path that was typed without
 /// quotes and another folder could be the one that was meant (`C:\R` and `C:\R&D`).
-fn refuse_cut_path(parsed: &ParsedCommand, unsure: &[String]) -> Result<(), String> {
+/// When `R&D` no longer exists anywhere, nothing shows that the path was cut. So with
+/// `--yes`, `lr` (`via_lr`) takes a path only in quotes.
+fn refuse_cut_path(parsed: &ParsedCommand, unsure: &[String], via_lr: bool) -> Result<(), String> {
     let (paths, files_too) = parsed.typed_paths();
     let paths: Vec<&str> = paths
         .into_iter()
@@ -1998,7 +2012,7 @@ fn refuse_cut_path(parsed: &ParsedCommand, unsure: &[String]) -> Result<(), Stri
                 .unwrap_or_default()
         }
     };
-    for path in paths {
+    for path in &paths {
         if let Some(meant) = cmdline::find_cut_path(path, &list, files_too) {
             return Err(format!(
                 "Did you mean \"{}\"? Put the path in quotes and try again. If you mean \"{}\", put that in quotes. Nothing was changed.",
@@ -2006,6 +2020,12 @@ fn refuse_cut_path(parsed: &ParsedCommand, unsure: &[String]) -> Result<(), Stri
                 path
             ));
         }
+    }
+    if via_lr && parsed.skips_question() {
+        return Err(format!(
+            "With --yes, put the path in quotes: \"{}\". Without quotes, CMD can cut a path, and --yes skips the question. Nothing was changed.",
+            paths[0]
+        ));
     }
     Ok(())
 }
@@ -2016,13 +2036,13 @@ pub fn refuse_unclear(msg: &str) -> i32 {
 }
 
 /// Entry point for CLI commands (`args` excludes `argv[0]`). Returns the process exit code.
-/// `unsure`: arguments that CMD may have cut (see `cmdline::Typed`).
-pub fn run(args: &[String], unsure: &[String]) -> i32 {
+/// `unsure` and `via_lr`: see `cmdline::Typed`.
+pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
     let parsed = match parse_cli_args(args) {
         Ok(cmd) => cmd,
         Err((msg, code, json)) => return emit_error(&msg, code, json),
     };
-    if let Err(msg) = refuse_cut_path(&parsed, unsure) {
+    if let Err(msg) = refuse_cut_path(&parsed, unsure, via_lr) {
         let json = args.iter().take_while(|a| *a != "--").any(|a| a == "--json");
         return emit_error(&msg, EXIT_USAGE, json);
     }

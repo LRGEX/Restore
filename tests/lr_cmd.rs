@@ -244,6 +244,47 @@ fn test_cmd_without_quotes_stops_and_touches_nothing() {
     assert!(!env.work.join("a").exists());
 }
 
+/// `R&D` was deleted and is not in the list, so nothing shows that the path was cut.
+#[test]
+fn test_cmd_with_yes_needs_quotes_even_when_nothing_shows_the_cut() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let env = Env::new("app");
+    protected(&env, &["R"]);
+    let (list, backups) = (env.list(), env.backups());
+    let w = env.work.to_string_lossy().to_string();
+    std::fs::write(env.work.join("a"), r#"{"Junctions":[]}"#).unwrap();
+
+    for typed in [
+        format!(r"lr restore --yes {w}\R&D"),
+        r"lr restore -y R&D".into(),
+        format!(r"lr remove --delete-backup --yes {w}\R&D"),
+        r"lr remove --yes R&D".into(),
+        format!(r"lr versions restore --yes {w}\R 20260101_000000&D"),
+        format!(r"lr config import --yes {w}\a&b.json"),
+        format!(r"lr init --yes --no-schedule --no-rightclick {w}\R&D"),
+        // Without --yes there is a question with the full path. Nobody is there to answer it.
+        format!(r"lr restore {w}\R&D"),
+    ] {
+        let shown = env.cmd(&[&typed]);
+        let want = if typed.starts_with("lr restore ") && !typed.contains(" --yes ") && !typed.contains(" -y ") {
+            "Re-run with --yes to confirm."
+        } else {
+            "With --yes, put the path in quotes"
+        };
+        assert!(shown.contains(want), "{typed}\n{shown}");
+        println!("CMD  {}  -> stopped", typed.replace(&w, "."));
+        assert_eq!((env.list(), env.backups()), (list.clone(), backups.clone()), "{typed}");
+        assert_eq!(env.text("R"), "newer", "{typed}");
+    }
+    assert_eq!(env.cmd_c(&format!(r"lr restore --yes {w}\R")).status.code(), Some(2));
+
+    // In quotes it works, also with --yes.
+    env.cmd(&[&format!(r#"lr restore --yes "{w}\R""#)]);
+    assert_eq!(env.text("R"), "backup");
+    env.cmd(&[r#"lr remove --delete-backup --yes "R""#]);
+    assert!(env.list().is_empty() && env.backups().is_empty());
+}
+
 fn stop_line(shown: &str) -> String {
     shown
         .lines()

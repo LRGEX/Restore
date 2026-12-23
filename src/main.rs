@@ -37,7 +37,7 @@ fn main() {
                 crate::synclog::write(&msg);
             }
         }));
-        let code = cli::run(&args[1..], &typed.unsure);
+        let code = cli::run(&args[1..], &typed.unsure, typed.via_lr);
         std::process::exit(code);
     }
 
