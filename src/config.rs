@@ -180,7 +180,7 @@ pub fn config_path() -> PathBuf {
 /// Write `data` atomically via PID+sequence-suffixed temp file + rename.
 /// When `keep_bak` is true and `path` already exists, snapshots the previous
 /// file to `<filename>.bak` before replacing.
-pub fn write_atomic(path: &Path, data: &str, keep_bak: bool) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>, keep_bak: bool) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -197,7 +197,7 @@ pub fn write_atomic(path: &Path, data: &str, keep_bak: bool) -> std::io::Result<
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
-        if let Err(e) = f.write_all(data.as_bytes()).and_then(|_| f.sync_all()) {
+        if let Err(e) = f.write_all(data.as_ref()).and_then(|_| f.sync_all()) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }

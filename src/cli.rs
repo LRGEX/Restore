@@ -680,7 +680,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         ],
         warning: None,
         good_to_know: Some(
-            "\"Maybe a game\" means that only one sign was found. --add leaves these\nout, add them with 'lr add <path>' if you want them. Saves inside a folder\nof a game store (Steam, Ubisoft, Game Pass) are not shown, the store\nkeeps them.",
+            "\"Maybe a game\" means that only one sign was found. --add leaves these\nout, add them with 'lr add <path>' if you want them. Saves inside a folder\nof a game store (Steam, Ubisoft, GOG Galaxy, Game Pass) are not shown,\nthe store keeps them.",
         ),
         uses_target: false,
         examples: &["lr scan", "lr scan --add --yes"],

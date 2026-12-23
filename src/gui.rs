@@ -2294,6 +2294,7 @@ pub fn run() {
     let update_timer = slint::Timer::default();
     update_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_secs(2), || {
         crate::update::check_for_updates();
+        crate::games_list::update_in_background();
     });
 
     // --- Unlink from Windows ---
