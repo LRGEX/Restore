@@ -621,7 +621,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         short_usage: "add <path>",
         usage: "lr add <path> [--no-sync] [--no-ar]",
         summary: "Protect a folder and back it up now",
-        description: "Add a folder on this PC to your protected list and back it up right\naway. Auto-restore is turned on by default so the folder can be\nrestored automatically if it is missing later.",
+        description: "Add a folder on this PC to your protected list and back it up right\naway. Auto-restore is turned on by default so the folder can be\nrestored automatically if it is missing or empty later.",
         options: &[
             HelpOption {
                 flag: "--no-sync",
@@ -649,11 +649,11 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         description: "Back up every protected folder, or only the one you name. By default,\nfolders whose files have not changed since the last backup are skipped.",
         options: &[HelpOption {
             flag: "--force",
-            description: "Back up even if unchanged, or save an empty folder",
+            description: "Back up even if nothing changed",
         }],
         warning: None,
         good_to_know: Some(
-            "Plain 'lr sync' already backs up everything that changed, so --force is\nrarely needed. Your own files on this PC are never touched.\nWith --force, lr also backs up folders where nothing changed. Each\nforced backup takes one of your older version places, so running it many\ntimes in a row can replace older versions with copies of the same files.\nOn an empty folder, --force saves an empty backup, and the backup before\nit stays as an older version.",
+            "Plain 'lr sync' already backs up everything that changed, so --force is\nrarely needed. Your existing files on this PC are never overwritten or\ndeleted.\nWith --force, lr also backs up folders where nothing changed. Each\nforced backup takes one of your older version places, so running it many\ntimes in a row can replace older versions with copies of the same files.\nWhen all folders are backed up ('lr sync'), a missing or empty folder\nwith auto-restore on gets its files back from the backup, also with\n--force. 'lr sync <target> --force' (or 'lr sync --force' when\nauto-restore is off) saves an empty folder as empty, and the backup\nbefore it stays as an older version.",
         ),
         uses_target: true,
         examples: &["lr sync", r#"lr sync "Saves" --force"#],
@@ -980,7 +980,7 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         short_usage: "config set auto-restore <target> on|off",
         usage: "lr config set auto-restore <target> on|off",
         summary: "Auto-restore for one folder",
-        description: "Choose whether one protected folder is restored automatically when it\nis missing on this PC (pass 'on' or 'off').",
+        description: "Choose whether one protected folder is restored automatically when it\nis missing or empty on this PC (pass 'on' or 'off').",
         options: &[],
         warning: None,
         good_to_know: None,
@@ -3818,9 +3818,20 @@ mod tests {
             }
         }
 
-        // 5c. Calm "Good to know" note on `lr help sync` (not a scary Warning, no --yes).
+        // 5c. Calm "Good to know" note on `lr help sync` (not a scary Warning, no --yes),
+        //     honest --force option line, and "missing or empty" on add & auto-restore.
         {
             let spec = find_help_spec("sync").expect("sync in help table");
+            let force_opt = spec
+                .options
+                .iter()
+                .find(|o| o.flag == "--force")
+                .expect("--force option on sync");
+            assert!(
+                !force_opt.description.to_ascii_lowercase().contains("empty"),
+                "--force option summary must only say it backs up even if nothing changed: {}",
+                force_opt.description
+            );
             let note = spec
                 .good_to_know
                 .expect("sync must have a Good to know note");
@@ -3830,9 +3841,21 @@ mod tests {
             assert!(!rendered.contains("--yes"), "sync must not mention --yes");
             let note_lc = note.to_ascii_lowercase();
             assert!(note_lc.contains("rarely needed"));
-            assert!(note_lc.contains("never touched"));
+            assert!(note_lc.contains("never overwritten or"));
             assert!(note_lc.contains("older version"));
-            assert!(note_lc.contains("empty"));
+            assert!(note_lc.contains("missing or empty"));
+            assert!(note_lc.contains("auto-restore on"));
+            assert!(note_lc.contains("lr sync <target> --force"));
+
+            for cmd in ["add", "config set auto-restore"] {
+                let s = find_help_spec(cmd).expect("auto-restore command in help table");
+                assert!(
+                    s.description.to_ascii_lowercase().contains("missing or empty"),
+                    "help for '{}' must say 'missing or empty':\n{}",
+                    cmd,
+                    s.description
+                );
+            }
         }
 
         // 6. Single-source usage: parser error messages use the exact usage string from the table.
