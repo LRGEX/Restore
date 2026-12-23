@@ -2,6 +2,7 @@
 mod config;
 mod pathutil;
 mod sync;
+mod restored_ids;
 mod synclog;
 mod health;
 mod gui;

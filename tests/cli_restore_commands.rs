@@ -726,3 +726,41 @@ fn test_restore_unread_list_not_initialized_and_closed_pipe() {
         .unwrap_or_default();
     assert!(!log.contains("CRASH:"), "closed pipe panicked:\n{}", log);
 }
+
+/// The whole way, with the real app and the real list of games: Sekiro keeps its files
+/// directly in the folder of the player ID.
+#[test]
+fn test_restored_save_moves_to_the_new_player_id() {
+    let env = TempCliEnv::new("new_id", true);
+    let profile = env.root.join("profile");
+    let game = profile.join("AppData").join("Roaming").join("Sekiro");
+    let old = game.join("76561190000000001");
+    let new = game.join("76561190000000002");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("S0000.sl2"), b"my save").unwrap();
+    let profile = profile.to_string_lossy().to_string();
+    let run = |args: &[&str]| {
+        let out = env.run_with_env(args, &[("LRGEX_TEST_SCAN_PROFILE", &profile)]);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}{}", stdout_utf8(&out), stderr_utf8(&out));
+    };
+    let game_path = game.to_string_lossy().to_string();
+    run(&["add", &game_path]);
+
+    // A new PC: the folder is gone, comes back, and the game creates a new ID
+    std::fs::remove_dir_all(&game).unwrap();
+    run(&["restore", "--all", "--yes"]);
+    assert_eq!(std::fs::read(old.join("S0000.sl2")).unwrap(), b"my save");
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(new.join("GraphicsConfig.xml"), b"new").unwrap();
+    // While another test holds the sync lock of this PC, the save waits for the next sync
+    for _ in 0..30 {
+        run(&["sync"]);
+        if new.join("S0000.sl2").exists() {
+            break;
+        }
+    }
+
+    assert_eq!(std::fs::read(new.join("S0000.sl2")).unwrap(), b"my save");
+    assert_eq!(std::fs::read(new.join("GraphicsConfig.xml")).unwrap(), b"new");
+    assert_eq!(std::fs::read(old.join("S0000.sl2")).unwrap(), b"my save");
+}

@@ -15,6 +15,7 @@ use crate::config::{self, Config, Junction};
 use crate::gamescan;
 use crate::health;
 use crate::pathutil;
+use crate::restored_ids;
 use crate::sync;
 use crate::synclog;
 
@@ -1423,7 +1424,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 AutoRestoreOutcome::Restored => {
                     restored += 1;
                     restored_names.push(leaf.clone());
-                    sync::set_migration_pending();
+                    restored_ids::remember(&[&j.source_path]);
                     let _ = sync::migrate_save_ids(Path::new(&j.source_path));
                     results.push(SyncPairResult {
                         name: leaf,
@@ -1667,8 +1668,9 @@ where
         });
     }
 
-    if ok_count > 0 {
-        sync::set_migration_pending();
+    let restored: Vec<&str> = results.iter().filter(|r| r.ok).map(|r| r.path.as_str()).collect();
+    if !restored.is_empty() {
+        restored_ids::remember(&restored);
     }
 
     RestoreReport {

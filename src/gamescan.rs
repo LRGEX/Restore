@@ -384,6 +384,42 @@ fn known(protect: &Path, seen: &Path, game: &Game, place: Place) -> FoundSave {
     }
 }
 
+/// For each folder: does the list say that the folders in it are the IDs of players?
+#[cfg(windows)]
+pub fn are_player_id_folders(parents: &[PathBuf]) -> Vec<bool> {
+    if parents.is_empty() {
+        return Vec::new();
+    }
+    let places = Places::of_this_pc();
+    let games = games_list::load(places.local.as_deref());
+    parents.iter().map(|p| is_player_id_folder(p, &places, &games)).collect()
+}
+
+fn is_player_id_folder(parent: &Path, places: &Places, games: &[Game]) -> bool {
+    let parent = comparable(&parent.to_string_lossy());
+    let fits_in = |root: &Path, above_id: &[String]| {
+        let root = comparable(&root.to_string_lossy());
+        let below: Vec<&str> = match parent.strip_prefix(&root).and_then(|b| b.strip_prefix('\\')) {
+            Some(below) => below.split('\\').collect(),
+            None => return false,
+        };
+        below.len() == above_id.len()
+            && above_id.iter().zip(below).all(|(pattern, name)| games_list::fits(pattern, name))
+    };
+    games.iter().any(|game| {
+        game.saves.iter().any(|save| {
+            let Some(id) = save.parts.iter().position(|p| p == games_list::PLAYER_ID) else {
+                return false;
+            };
+            if save.place != Place::Game {
+                return places.dir(save.place).is_some_and(|root| fits_in(root, &save.parts[..id]));
+            }
+            let mut dirs = places.games.iter().filter(|g| game.folders.contains(&lower_name(&g.dir)));
+            dirs.any(|g| fits_in(&g.dir, &save.parts[..id]))
+        })
+    })
+}
+
 /// Do two other games save deeper in this folder? Then it is a folder for many games, like
 /// `My Games` or the one of a company, and not the save of this game.
 fn is_shared(dir: &Path, root: &Path, place: Place, game: &Game, games: &[Game]) -> bool {
@@ -1040,6 +1076,32 @@ mod tests {
             ("Documents/Company/42".to_string(), "Number".to_string(), true),
             ("Documents/Company/One".to_string(), "One".to_string(), true),
         ]);
+    }
+
+    #[test]
+    fn test_player_id_folders() {
+        let t = TestDir::new("player_id");
+        let mut places = Places::of_profile(&t.path(""));
+        places.games = vec![InstalledGame { dir: t.path("Games/Thing"), in_steam_cloud: true }];
+        let games = [
+            listed("Game", &[(Place::Local, "game/users/<id>/slot*.dat")]),
+            listed("Slots", &[(Place::Local, "slots/*/save.dat")]),
+            listed("Thing", &[(Place::Game, "profiles/<id>")]),
+            listed("Not Installed", &[(Place::Game, "users/<id>")]),
+        ];
+        for (dir, expected) in [
+            ("AppData/Local/Game/Users", true),
+            ("AppData/Local/Game", false),
+            ("AppData/Local/Game/Users/deeper", false),
+            ("AppData/Roaming/Game/Users", false),
+            // A number here can be a save slot
+            ("AppData/Local/Slots", false),
+            ("Games/Thing/profiles", true),
+            ("Games/Thing/users", false),
+            ("Other/Game/Users", false),
+        ] {
+            assert_eq!(is_player_id_folder(&t.path(dir), &places, &games), expected, "{dir}");
+        }
     }
 
     #[test]
