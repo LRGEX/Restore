@@ -2,3 +2,4 @@ taskkill_im=0
 unpinned_action=0
 raw_ignore=0
 private_tracked=0
+ci_secret=0

@@ -27,6 +27,7 @@ taskkill_im=0
 unpinned_action=0
 raw_ignore=0
 private_tracked=0
+ci_secret=0
 EOF
   cat > "$dir/src/clean.rs" <<'EOF'
 pub fn ok() -> bool { true }
@@ -110,6 +111,21 @@ make_scratch "$S5"
 rm -f "$S5/scripts/restore-lint-baseline.txt"
 printf '%s\nfn skipped() {}\n' "$IGN" > "$S5/src/bad_test.rs"
 expect_fail "probe missing baseline fails closed" "$S5" "FAIL \[raw_ignore\]"
+
+# Probe 6: a secret in the workflow of the robot test, in each way to write it
+N=0
+while IFS= read -r line; do
+  N=$((N + 1))
+  S6="$TMP_DIR/s6_$N"
+  make_scratch "$S6"
+  printf 'name: CI\n%s\n' "$line" > "$S6/.github/workflows/ci.yml"
+  expect_fail "probe ci_secret $N" "$S6" "FAIL \[ci_secret\]"
+done <<'EOF'
+key: ${{ secrets.SIGNING_KEY }}
+key: ${{ secrets['SIGNING_KEY'] }}
+all: ${{ toJSON(secrets) }}
+secrets: inherit
+EOF
 
 # Control: real repository must pass cleanly
 expect_pass "control clean repo" "$REPO_ROOT"
