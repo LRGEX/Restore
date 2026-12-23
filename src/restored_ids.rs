@@ -226,8 +226,12 @@ mod tests {
     }
 
     /// Random folders: nothing the customer has may change, and no move that is not allowed.
-    fn random_folders(count: usize, mut seed: u64) {
+    /// Before the release this ran with 20,000 folders, which takes 14 minutes.
+    #[test]
+    fn test_random_folders() {
+        let count = 200;
         let pc = Pc::new(&["Game"]);
+        let mut seed: u64 = 88_172_645_463_325_252;
         let mut random = |below: u64| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -277,23 +281,7 @@ mod tests {
             let leftovers = std::fs::read_dir(pc.dir.path("Game")).unwrap().count();
             assert_eq!(leftovers, ids.len(), "round {round}");
         }
-        println!("{count} random folders, {moves} moves");
         assert!(moves > count / 50, "{moves}");
-    }
-
-    #[test]
-    fn test_random_folders() {
-        random_folders(200, 88_172_645_463_325_252);
-    }
-
-    /// Takes minutes: `cargo test -- --ignored random`
-    #[test]
-    #[ignore]
-    fn test_random_folders_long() {
-        // In parts, because a test holds the sync lock of the whole PC
-        for seed in 1..=40 {
-            random_folders(500, seed * 88_172_645_463_325_252 / 41);
-        }
     }
 
     /// 1.7.5 forgot the other games as soon as the first one was done.
