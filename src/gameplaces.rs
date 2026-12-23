@@ -1,5 +1,6 @@
 //! Where games keep their saves on this PC: the user folders and the installed games.
 //! `gamescan` decides what in these places is a save.
+use crate::games_list::Place;
 use std::path::{Path, PathBuf};
 
 /// The places to search. A place that does not exist on this PC is `None` or simply empty.
@@ -12,6 +13,7 @@ pub struct Places {
     pub local: Option<PathBuf>,
     pub roaming: Option<PathBuf>,
     pub program_data: Option<PathBuf>,
+    pub home: Option<PathBuf>,
     pub games: Vec<InstalledGame>,
 }
 
@@ -45,6 +47,7 @@ impl Places {
             local_low: local.as_ref().map(|p| p.with_file_name("LocalLow")),
             local,
             roaming: env("APPDATA"),
+            home: env("USERPROFILE"),
             games: installed_games(program_data.as_deref()),
             program_data,
         }
@@ -62,8 +65,25 @@ impl Places {
             local: Some(app_data.join("Local")),
             roaming: Some(app_data.join("Roaming")),
             program_data: Some(profile.join("ProgramData")),
+            home: Some(profile.to_path_buf()),
             games: Vec::new(),
         }
+    }
+
+    /// `None` for `Place::Game`: that is a folder for each game, see `games`.
+    pub fn dir(&self, place: Place) -> Option<&Path> {
+        match place {
+            Place::SavedGames => &self.saved_games,
+            Place::Documents => &self.documents,
+            Place::PublicDocuments => &self.public_documents,
+            Place::LocalLow => &self.local_low,
+            Place::Local => &self.local,
+            Place::Roaming => &self.roaming,
+            Place::ProgramData => &self.program_data,
+            Place::Home => &self.home,
+            Place::Game => &None,
+        }
+        .as_deref()
     }
 
     /// Every folder that is too big to be offered: the places themselves and whole games.
@@ -76,6 +96,7 @@ impl Places {
             &self.local,
             &self.roaming,
             &self.program_data,
+            &self.home,
         ]
         .into_iter()
         .filter_map(|p| p.as_deref())

@@ -1,16 +1,18 @@
 //! Game-save detection & discovery.
 //!
-//! Path patterns distilled from community save-location data (path SHAPES only —
-//! no game names, no database shipped; shapes are non-copyrightable facts).
+//! Path patterns distilled from community save-location data.
 //! Two consumers:
 //!   1. Lamp classification — is this protected folder game saves?
 //!   2. "Find Game Saves" — search the save places of this PC (`gameplaces`). A folder needs
 //!      two signs of a save, for example a save-like name and files in it. With one sign it
-//!      is offered, but not selected.
+//!      is offered, but not selected. The list of known games (`games_list`) comes first, then
+//!      the patterns here find the games that are not in it.
 
 use crate::gameplaces::Places;
-use std::collections::VecDeque;
+use crate::games_list::{self, Game, Place, SavePath};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 // ==================== PATTERN KNOWLEDGE ====================
 
@@ -53,12 +55,14 @@ const SAVE_FILE_NAMES: &[&str] = &[
     "autosave", "quicksave",
 ];
 
-/// Folders in the user's places that belong to Windows, stores and big programs. The saves
-/// inside a store's own folder are kept by that store.
+/// Folders in AppData that belong to a store. The saves in them are kept by that store.
+const STORE_FOLDERS: &[&str] =
+    &["packages", "epicgameslauncher", "gog.com", "origin", "ea desktop", "ubisoft game launcher"];
+
+/// Folders in the user's places that belong to Windows and big programs.
 const NOT_GAMES: &[&str] = &[
-    "microsoft", "packages", "programs", "temp", "google", "mozilla", "adobe", "apple",
-    "nvidia", "nvidia corporation", "epic", "epicgameslauncher", "unrealengine", "origin",
-    "ea desktop", "ubisoft game launcher",
+    "microsoft", "programs", "temp", "google", "mozilla", "adobe", "apple",
+    "nvidia", "nvidia corporation", "epic", "unrealengine",
 ];
 
 /// Folders inside a program that never hold saves. Skipping them keeps the search fast.
@@ -157,21 +161,19 @@ pub struct FoundSave {
 /// that must not be offered again, also not a part of them or a folder around them.
 #[cfg(windows)]
 pub fn find_game_saves(taken: &[String]) -> Vec<FoundSave> {
-    find_in(&Places::of_this_pc(), taken)
+    let places = Places::of_this_pc();
+    let games = games_list::load(places.local.as_deref());
+    find_in(&places, &games, taken)
 }
 
-fn find_in(places: &Places, taken: &[String]) -> Vec<FoundSave> {
+fn find_in(places: &Places, games: &[Game], taken: &[String]) -> Vec<FoundSave> {
     let mut all = Vec::new();
+    // The list first: it knows the real name of the game
+    known_games(places, games, &mut all);
     saved_games(places, &mut all);
-    for (place, label) in [
-        (&places.documents, "Documents"),
-        (&places.public_documents, "Public Documents"),
-        (&places.local, "AppData\\Local"),
-        (&places.roaming, "AppData\\Roaming"),
-        (&places.program_data, "ProgramData"),
-    ] {
-        if let Some(place) = place {
-            search_place(place, label, &mut all);
+    for place in [Place::Documents, Place::PublicDocuments, Place::Local, Place::Roaming, Place::ProgramData] {
+        if let Some(dir) = places.dir(place) {
+            search_place(dir, label(place), &mut all);
         }
     }
     if let Some(place) = &places.local_low {
@@ -185,10 +187,25 @@ fn find_in(places: &Places, taken: &[String]) -> Vec<FoundSave> {
     without_overlaps(all, taken)
 }
 
+/// Where it was found, for the customer.
+fn label(place: Place) -> &'static str {
+    match place {
+        Place::SavedGames => "Windows Saved Games folder",
+        Place::Documents => "Documents",
+        Place::PublicDocuments => "Public Documents",
+        Place::LocalLow => "AppData\\LocalLow",
+        Place::Local => "AppData\\Local",
+        Place::Roaming => "AppData\\Roaming",
+        Place::ProgramData => "ProgramData",
+        Place::Home => "User folder",
+        Place::Game => "game install folder (save data only)",
+    }
+}
+
 /// Saved Games as a whole, as in 1.7.5.
 fn saved_games(places: &Places, all: &mut Vec<FoundSave>) {
     if let Some(dir) = places.saved_games.as_deref().filter(|d| dir_nonempty(d)) {
-        all.push(found(dir, dir, dir, "Windows Saved Games folder", true));
+        all.push(found(dir, dir, dir, label(Place::SavedGames), true));
     }
 }
 
@@ -196,7 +213,7 @@ fn saved_games(places: &Places, all: &mut Vec<FoundSave>) {
 fn search_place(place: &Path, label: &str, all: &mut Vec<FoundSave>) {
     for app in subdirs(place) {
         let name = lower_name(&app);
-        if NOT_GAMES.contains(&name.as_str()) || crate::sync::should_skip_pub(&name) {
+        if is_no_game(&name) || crate::sync::should_skip_pub(&name) {
             continue;
         }
         // Folders that hold one folder for each game
@@ -234,9 +251,9 @@ fn search_place(place: &Path, label: &str, all: &mut Vec<FoundSave>) {
 /// `AppData\LocalLow\<company>\<game>` is where games made with Unity keep everything. The
 /// save can be any file in it, so the whole game folder is offered.
 fn unity_games(local_low: &Path, all: &mut Vec<FoundSave>) {
-    let label = "AppData\\LocalLow";
+    let label = label(Place::LocalLow);
     for company in subdirs(local_low) {
-        if NOT_GAMES.contains(&lower_name(&company).as_str()) {
+        if is_no_game(&lower_name(&company)) {
             continue;
         }
         let mut games = subdirs(&company);
@@ -260,7 +277,7 @@ fn unity_games(local_low: &Path, all: &mut Vec<FoundSave>) {
 /// The save folders inside the folder of an installed game. Never the game itself.
 fn game_folder(game: &Path, all: &mut Vec<FoundSave>) {
     for save in find_save_subdirs(game) {
-        let mut save = found(&save, &save, game, "game install folder (save data only)", true);
+        let mut save = found(&save, &save, game, label(Place::Game), true);
         // Folders inside a game have technical names, like `BmGame`
         save.name = folder_name(game);
         if save.protect == game {
@@ -269,6 +286,10 @@ fn game_folder(game: &Path, all: &mut Vec<FoundSave>) {
         }
         all.push(save);
     }
+}
+
+fn is_no_game(name: &str) -> bool {
+    NOT_GAMES.contains(&name) || STORE_FOLDERS.contains(&name)
 }
 
 /// `base` is the folder of the game or program: nothing above it is ever offered.
@@ -298,6 +319,144 @@ fn game_name(save: &Path, base: &Path) -> String {
         .take_while(|p| p.starts_with(base))
         .find(|p| !says_nothing(&lower_name(p)));
     folder_name(named.unwrap_or(base))
+}
+
+// ==================== KNOWN GAMES ====================
+
+/// Search the places of the games in the list. It is written by many people, so it is never
+/// trusted: a folder must really have a save in it and must belong to this game alone.
+fn known_games(places: &Places, games: &[Game], all: &mut Vec<FoundSave>) {
+    let mut disk = Disk::default();
+    let mut hits = Vec::new();
+    for game in games {
+        for save in &game.saves {
+            if let Some(dir) = places.dir(save.place) {
+                known_save(dir, game, save, games, &mut disk, &mut hits);
+            }
+        }
+    }
+    let installed: HashSet<String> = places.games.iter().map(|g| lower_name(&g.dir)).collect();
+    for game in games_list::installed_games(games, &installed) {
+        let dirs = places.games.iter().filter(|g| game.folders.contains(&lower_name(&g.dir)));
+        for dir in dirs.filter(|g| !g.in_steam_cloud) {
+            for save in game.saves.iter().filter(|s| s.place == Place::Game) {
+                known_save(&dir.dir, game, save, games, &mut disk, &mut hits);
+            }
+        }
+        if !game.is_save_known {
+            named_like_game(places, game, &mut disk, &mut hits);
+        }
+    }
+    // Two editions of a game can share a folder. The short name fits both.
+    hits.sort_by_key(|f| f.name.len());
+    all.extend(hits);
+}
+
+/// Look for one path of the list below `root`.
+fn known_save(root: &Path, game: &Game, save: &SavePath, games: &[Game], disk: &mut Disk, hits: &mut Vec<FoundSave>) {
+    if STORE_FOLDERS.contains(&save.parts[0].as_str()) {
+        return;
+    }
+    // Up to the first part that can be anything, for example the ID of the player. Protecting
+    // the folder above it also protects the next ID.
+    let fixed = save.parts.iter().take_while(|p| !games_list::is_pattern(p)).count();
+    for (path, is_dir) in disk.find(root, &save.parts) {
+        if is_dir && !has_file(&path) {
+            continue;
+        }
+        let dir = if is_dir { path.as_path() } else { path.parent().unwrap_or(root) };
+        let above = path.ancestors().nth(save.parts.len() - fixed).unwrap_or(dir);
+        let above_number = protection_level(above, root);
+        let offer = [above_number.as_path(), above, dir]
+            .into_iter()
+            .filter(|d| dir.starts_with(d) && *d != root)
+            .find(|d| save.place == Place::Game || !is_shared(d, root, save.place, game, games));
+        if let Some(offer) = offer {
+            hits.push(known(offer, dir, game, save.place));
+        }
+    }
+}
+
+fn known(protect: &Path, seen: &Path, game: &Game, place: Place) -> FoundSave {
+    FoundSave {
+        protect: protect.to_path_buf(),
+        found: seen.to_path_buf(),
+        name: game.name.clone(),
+        reason: label(place).to_string(),
+        sure: true,
+    }
+}
+
+/// Do two other games save deeper in this folder? Then it is a folder for many games, like
+/// `My Games` or the one of a company, and not the save of this game.
+fn is_shared(dir: &Path, root: &Path, place: Place, game: &Game, games: &[Game]) -> bool {
+    let Ok(below) = dir.strip_prefix(root) else {
+        return true;
+    };
+    let parts: Vec<String> = below.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+    let is_deeper = |s: &SavePath| s.place == place && s.parts.len() > parts.len() && s.parts.starts_with(&parts);
+    games.iter().filter(|g| g.name != game.name && g.saves.iter().any(is_deeper)).take(2).count() == 2
+}
+
+/// The list knows this installed game, but not where it saves: a folder with its name. That can
+/// also be a folder full of logs and downloads, so the customer decides.
+fn named_like_game(places: &Places, game: &Game, disk: &mut Disk, hits: &mut Vec<FoundSave>) {
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let names: Vec<String> = game.folders.iter().map(|f| letters(f)).filter(|n| !n.is_empty()).collect();
+    for place in [Place::Documents, Place::Local, Place::Roaming, Place::ProgramData] {
+        let Some(root) = places.dir(place) else { continue };
+        for (name, dir, is_dir) in disk.list(root).iter() {
+            if *is_dir && names.contains(&letters(name)) && !is_no_game(name) && has_file(dir) {
+                let hit = found(dir, dir, dir, label(place), false);
+                hits.push(FoundSave { name: game.name.clone(), ..hit });
+            }
+        }
+    }
+}
+
+/// The folders that were already opened. Thousands of games share a few places, so this
+/// makes the search of the whole list fast.
+#[derive(Default)]
+struct Disk(HashMap<PathBuf, Rc<Entries>>);
+
+/// (name in small letters, path, is it a folder)
+type Entries = Vec<(String, PathBuf, bool)>;
+
+impl Disk {
+    /// Everything in `dir`, without links.
+    fn list(&mut self, dir: &Path) -> Rc<Entries> {
+        if let Some(known) = self.0.get(dir) {
+            return known.clone();
+        }
+        let entries = std::fs::read_dir(dir).map(|entries| -> Entries {
+            entries
+                .flatten()
+                .filter_map(|e| {
+                    let kind = e.file_type().ok()?;
+                    let path = e.path();
+                    (kind.is_dir() || kind.is_file()).then(|| (lower_name(&path), path, kind.is_dir()))
+                })
+                .collect()
+        });
+        let list = Rc::new(entries.unwrap_or_default());
+        self.0.insert(dir.to_path_buf(), list.clone());
+        list
+    }
+
+    /// Everything below `root` that fits `parts`, and if it is a folder.
+    fn find(&mut self, root: &Path, parts: &[String]) -> Vec<(PathBuf, bool)> {
+        let mut found = vec![(root.to_path_buf(), true)];
+        for part in parts {
+            let mut next = Vec::new();
+            for (dir, _) in found.into_iter().filter(|(_, is_dir)| *is_dir) {
+                let entries = self.list(&dir);
+                let fitting = entries.iter().filter(|(name, _, _)| games_list::fits(part, name));
+                next.extend(fitting.map(|(_, path, is_dir)| (path.clone(), *is_dir)));
+            }
+            found = next;
+        }
+        found
+    }
 }
 
 // ==================== SIGNS OF A SAVE ====================
@@ -622,13 +781,17 @@ mod tests {
     }
 
     fn search_with_games(t: &TestDir, games: &[(&str, bool)], taken: &[&str]) -> Vec<(String, String, bool)> {
+        search_with_list(t, games, &[], taken)
+    }
+
+    fn search_with_list(t: &TestDir, games: &[(&str, bool)], list: &[Game], taken: &[&str]) -> Vec<(String, String, bool)> {
         let mut places = Places::of_profile(&t.path(""));
         places.games = games
             .iter()
             .map(|(dir, in_steam_cloud)| InstalledGame { dir: t.path(dir), in_steam_cloud: *in_steam_cloud })
             .collect();
         let taken: Vec<String> = taken.iter().map(|p| t.path(p).to_string_lossy().to_string()).collect();
-        let mut found: Vec<_> = find_in(&places, &taken)
+        let mut found: Vec<_> = find_in(&places, list, &taken)
             .into_iter()
             .map(|f| {
                 let below = f.protect.strip_prefix(t.path("")).unwrap().to_string_lossy().replace('\\', "/");
@@ -827,5 +990,127 @@ mod tests {
         for dir in ["Documents/Game", "AppData/Local/Game", "Games/One/Saves", "Other"] {
             assert!(!is_too_big(&t.path(dir), &places), "{dir}");
         }
+    }
+
+    fn listed(name: &str, saves: &[(Place, &str)]) -> Game {
+        Game {
+            name: name.to_string(),
+            folders: vec![name.to_lowercase()],
+            saves: saves
+                .iter()
+                .map(|(place, path)| SavePath { place: *place, parts: path.split('/').map(String::from).collect() })
+                .collect(),
+            is_save_known: !saves.is_empty(),
+        }
+    }
+
+    #[test]
+    fn test_known_games() {
+        for (save, file, dir) in [
+            // Nothing in these names says that it is a save
+            ((Place::Documents, "studio/thing"), "Documents/Studio/Thing/world.x", "Documents/Studio/Thing"),
+            ((Place::Home, ".thing"), ".thing/world.x", ".thing"),
+            // A file: its folder
+            ((Place::Roaming, "thing/world.x"), "AppData/Roaming/Thing/World.x", "AppData/Roaming/Thing"),
+            ((Place::Local, "thing/data/w*.x"), "AppData/Local/Thing/data/world.x", "AppData/Local/Thing/data"),
+            // The folder above the ID, also when the ID is not a number
+            ((Place::Local, "thing/*/data"), "AppData/Local/Thing/a1b2/data/w.x", "AppData/Local/Thing"),
+            ((Place::Documents, "thing/765/data"), "Documents/Thing/765/data/w.x", "Documents/Thing"),
+        ] {
+            let t = TestDir::new("known");
+            t.file(file, "x");
+            assert_eq!(search_with_list(&t, &[], &[listed("The Thing", &[save])], &[]), one(dir, "The Thing", true), "{save:?}");
+        }
+    }
+
+    #[test]
+    fn test_wrong_or_dangerous_paths_in_the_list_are_not_offered() {
+        for (save, file) in [
+            // A whole place, because the file is directly in it
+            ((Place::Documents, "world.x"), "Documents/world.x"),
+            ((Place::Home, "*/world.x"), "Documents/world.x"),
+            ((Place::Home, "appdata"), "AppData/Local/a.x"),
+            // A store keeps these
+            ((Place::Local, "packages/thing/systemappdata/wgs"), "AppData/Local/Packages/Thing/SystemAppData/wgs/a"),
+            // Not there, or nothing in it
+            ((Place::Documents, "thing"), "Documents/Other/world.x"),
+            ((Place::Documents, "thing"), "Documents/Thing/desktop.ini"),
+        ] {
+            let t = TestDir::new("wrong");
+            t.file(file, "x");
+            assert_eq!(search_with_list(&t, &[], &[listed("Thing", &[save])], &[]), [], "{save:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_folder_of_many_games_is_not_offered() {
+        let t = TestDir::new("shared");
+        t.file("Documents/Company/One/a.x", "x");
+        t.file("Documents/Company/Tax/a.x", "x");
+        let one_game = |name: &str| listed(name, &[(Place::Documents, &format!("company/{}", name.to_lowercase()))]);
+        let mut list = vec![listed("Wrong", &[(Place::Documents, "company")]), one_game("One")];
+        // One other game can be another edition of the same game
+        assert_eq!(search_with_list(&t, &[], &list, &[]), one("Documents/Company", "Wrong", true));
+        // The same with a number as the folder: the folder above it belongs to others
+        t.file("Documents/Company/42/a.x", "x");
+        let number = listed("Number", &[(Place::Documents, "company/42")]);
+        list.push(one_game("Two"));
+        list.push(number);
+        assert_eq!(search_with_list(&t, &[], &list, &[]), [
+            ("Documents/Company/42".to_string(), "Number".to_string(), true),
+            ("Documents/Company/One".to_string(), "One".to_string(), true),
+        ]);
+    }
+
+    #[test]
+    fn test_known_games_in_the_install_folder() {
+        let t = TestDir::new("known_installed");
+        t.file("Games/Thing/slots/a.x", "x");
+        t.file("Games/Whole/world.x", "x");
+        t.file("Games/Cloudy/slots/a.x", "x");
+        t.file("Games/Player/777/data/a.x", "x");
+        let list = [
+            listed("Thing", &[(Place::Game, "slots")]),
+            listed("Whole", &[(Place::Game, "*.x")]),
+            listed("Cloudy", &[(Place::Game, "slots")]),
+            listed("Player", &[(Place::Game, "*/data")]),
+            listed("Not Installed", &[(Place::Game, "slots")]),
+        ];
+        let games = [("Games/Thing", false), ("Games/Whole", false), ("Games/Cloudy", true), ("Games/Player", false)];
+        assert_eq!(search_with_list(&t, &games, &list, &[]), [
+            ("Games/Player/777/data".to_string(), "Player".to_string(), true),
+            ("Games/Thing/slots".to_string(), "Thing".to_string(), true),
+        ]);
+    }
+
+    #[test]
+    fn test_folder_named_like_an_installed_game() {
+        let t = TestDir::new("named");
+        t.file("AppData/Roaming/BigGame/a.x", "x");
+        t.file("AppData/Roaming/Drawing Tool/a.x", "x");
+        t.file("AppData/Roaming/Elsewhere/a.x", "x");
+        t.file("AppData/Roaming/Removed Game/a.x", "x");
+        let list = [
+            listed("Big Game", &[]),
+            listed("Removed Game", &[]),
+            // The list knows that the save is not in this folder
+            listed("Elsewhere", &[(Place::Documents, "elsewhere")]),
+        ];
+        // Steam also sells programs, they are not in the list
+        let games = [("Games/Big Game", true), ("Games/Drawing Tool", false), ("Games/Elsewhere", false)];
+        assert_eq!(search_with_list(&t, &games, &list, &[]), one("AppData/Roaming/BigGame", "Big Game", false));
+    }
+
+    #[test]
+    fn test_the_list_gives_the_name_and_protected_folders_stay_hidden() {
+        let t = TestDir::new("list_name");
+        t.file("AppData/Local/ReadyOrNot/Saved/SaveGames/a.sav", "x");
+        let list = [
+            listed("Ready or Not: Long Edition", &[(Place::Local, "readyornot/saved/savegames")]),
+            listed("Ready or Not", &[(Place::Local, "readyornot/saved/savegames")]),
+        ];
+        let dir = "AppData/Local/ReadyOrNot/Saved/SaveGames";
+        assert_eq!(search_with_list(&t, &[], &list, &[]), one(dir, "Ready or Not", true));
+        assert_eq!(search_with_list(&t, &[], &list, &["AppData/Local/ReadyOrNot"]), []);
     }
 }

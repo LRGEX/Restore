@@ -10,10 +10,11 @@
 - A path with special characters like `R&D` never leads to another folder: `lr` works on the exact folder, or it stops
 
 ### Find Game Saves finds many more games
+- It knows the save places of more than 12,000 games (Ludusavi Manifest, data from PCGamingWiki) and shows the real name of the game. The app downloads this public list from GitHub, at most once a day, and sends nothing about you or your files
 - It also searches AppData, all of Documents, ProgramData, and the folders of Epic, GOG and Ubisoft games, and finds every save folder of a game
 - Shows the size of each folder. No limit of 20 results
 - When only one sign says that it is a game, it is shown as "Maybe a game" and is not selected
-- Game Pass and Microsoft Store saves are no longer offered, the store keeps them itself. Folders you already protect stay protected
+- Game Pass, Microsoft Store and GOG Galaxy saves are not offered, the store keeps them itself. Folders you already protect stay protected
 
 ### Safer backups
 - The folder list is never saved over when it could not be read (for example while the cloud drive is offline)

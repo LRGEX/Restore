@@ -148,3 +148,7 @@ end;
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
+; The list of games that the app downloaded
+Type: files; Name: "{localappdata}\LRGEX\Restore\games-list.zst"
+Type: dirifempty; Name: "{localappdata}\LRGEX\Restore"
+Type: dirifempty; Name: "{localappdata}\LRGEX"

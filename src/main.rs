@@ -7,6 +7,7 @@ mod health;
 mod gui;
 mod update;
 mod gameplaces;
+mod games_list;
 mod gamescan;
 mod crashlog;
 mod ops;

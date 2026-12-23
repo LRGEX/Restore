@@ -90,7 +90,7 @@ Every item in **Tools**, what it does, and when to use it:
 | Tool | What it does | When to use it |
 |---|---|---|
 | **Junction Health Check** | Lists every protected folder with its backup size, last-backup age, and source status — a full checkup of your protection | Anytime you want to verify everything is healthy |
-| **Find Game Saves…** | Searches your PC for game saves (Saved Games, Documents, AppData, ProgramData and the folders of your Steam, Epic, GOG and Ubisoft games) and offers to protect what it finds, with the size of each folder. "Maybe a game" is not selected, so you decide. Saves that a store keeps itself (Steam Cloud, Ubisoft, Game Pass) are skipped | After installing the app — find your game saves in one click instead of hunting for them manually |
+| **Find Game Saves…** | Searches your PC for game saves (Saved Games, Documents, AppData, ProgramData and the folders of your Steam, Epic, GOG and Ubisoft games) and offers to protect what it finds, with the size of each folder. It knows the save places of more than 12,000 games and also recognizes games it does not know. "Maybe a game" is not selected, so you decide. Saves that a store keeps itself (Steam Cloud, Ubisoft, GOG Galaxy, Game Pass) are skipped | After installing the app — find your game saves in one click instead of hunting for them manually |
 | **Repair Missing Folders…** | If a protected folder's drive was replaced, reformatted, or its path can't be found, this lets you pick the folder's new location — the backup follows automatically | After a format where a drive letter changed in a way auto-healing couldn't resolve, or after swapping a dead drive |
 | **Set Sync Interval…** | How often the scheduled backup runs — from 1 minute to 31 days (default: 24 hours) | If you want more or less frequent backups |
 | **Set Max Versions…** | How many historical snapshots to keep per folder (default: 2) | If you want deeper history to roll back to |
@@ -164,3 +164,9 @@ These are the app's core features, not malware behavior. The source code is full
 ## License
 
 GNU General Public License v3. See [LICENSE](LICENSE) and [TRADEMARK.md](TRADEMARK.md).
+
+### The list of games
+
+Find Game Saves uses the [Ludusavi Manifest](https://github.com/mtkennerly/ludusavi-manifest) (MIT license). Its data comes from [PCGamingWiki](https://www.pcgamingwiki.com), license [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/), and from Steam. The app contains an unchanged, compressed copy (`assets/games-list.zst`), which stays under that license and not under the GPL.
+
+The app downloads a public list of games from GitHub, at most once a day. It sends nothing about you or your files.
