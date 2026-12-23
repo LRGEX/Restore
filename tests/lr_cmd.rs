@@ -246,19 +246,27 @@ fn test_cmd_without_quotes_stops_and_touches_nothing() {
 
 /// `R&D` was deleted and is not in the list, so nothing shows that the path was cut.
 #[test]
-fn test_cmd_with_yes_needs_quotes_even_when_nothing_shows_the_cut() {
+fn test_cmd_needs_quotes_even_when_nothing_shows_the_cut() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let env = Env::new("app");
     protected(&env, &["R"]);
     let (list, backups) = (env.list(), env.backups());
     let w = env.work.to_string_lossy().to_string();
-    std::fs::write(env.work.join("a"), r#"{"Junctions":[]}"#).unwrap();
+    let before = r#"{"Junctions":[]}"#;
+    std::fs::write(env.work.join("a"), before).unwrap();
+    env.folder("New", "x");
 
     for typed in [
         format!(r"lr restore --yes {w}\R&D"),
         r"lr restore -y R&D".into(),
         format!(r"lr remove --delete-backup --yes {w}\R&D"),
         r"lr remove --yes R&D".into(),
+        format!(r"lr remove {w}\R&D"),
+        r"lr remove R&D".into(),
+        format!(r#"lr repair {w}\R "{w}\New""#),
+        format!(r#"lr repair "{w}\R" {w}\New&More"#),
+        format!(r"lr config export {w}\a&x.json"),
+        format!(r"lr config export {w}\list&x.json"),
         format!(r"lr versions restore --yes {w}\R 20260101_000000&D"),
         format!(r"lr config import --yes {w}\a&b.json"),
         format!(r"lr init --yes --no-schedule --no-rightclick {w}\R&D"),
@@ -269,16 +277,20 @@ fn test_cmd_with_yes_needs_quotes_even_when_nothing_shows_the_cut() {
         let want = if typed.starts_with("lr restore ") && !typed.contains(" --yes ") && !typed.contains(" -y ") {
             "Re-run with --yes to confirm."
         } else {
-            "With --yes, put the path in quotes"
+            "Put it in quotes: \""
         };
         assert!(shown.contains(want), "{typed}\n{shown}");
         println!("CMD  {}  -> stopped", typed.replace(&w, "."));
         assert_eq!((env.list(), env.backups()), (list.clone(), backups.clone()), "{typed}");
         assert_eq!(env.text("R"), "newer", "{typed}");
+        assert_eq!(std::fs::read_to_string(env.work.join("a")).unwrap(), before, "{typed}");
+        assert!(!env.work.join("list").exists(), "{typed}");
     }
     assert_eq!(env.cmd_c(&format!(r"lr restore --yes {w}\R")).status.code(), Some(2));
 
     // In quotes it works, also with --yes.
+    env.cmd(&[&format!(r#"lr config export "{w}\a&x.json""#)]);
+    assert!(env.work.join("a&x.json").exists());
     env.cmd(&[&format!(r#"lr restore --yes "{w}\R""#)]);
     assert_eq!(env.text("R"), "backup");
     env.cmd(&[r#"lr remove --delete-backup --yes "R""#]);

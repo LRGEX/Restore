@@ -1976,13 +1976,15 @@ impl ParsedCommand {
         }
     }
 
-    /// `--yes` was given, so nobody sees the question with the full path.
-    fn skips_question(&self) -> bool {
+    /// Changes something without showing a question with the full path first.
+    fn needs_quotes(&self) -> bool {
         matches!(
             self,
             Self::Restore { yes: true, .. }
                 | Self::VersionsRestore { yes: true, .. }
-                | Self::Remove { yes: true, .. }
+                | Self::Remove { .. }
+                | Self::Repair { .. }
+                | Self::ConfigExport { .. }
                 | Self::ConfigImport { yes: true, .. }
                 | Self::Init { yes: true, .. }
         )
@@ -1991,8 +1993,8 @@ impl ParsedCommand {
 
 /// Stop before anything is touched when CMD may have cut a path that was typed without
 /// quotes and another folder could be the one that was meant (`C:\R` and `C:\R&D`).
-/// When `R&D` no longer exists anywhere, nothing shows that the path was cut. So with
-/// `--yes`, `lr` (`via_lr`) takes a path only in quotes.
+/// When `R&D` no longer exists anywhere, nothing shows that the path was cut. So `lr`
+/// (`via_lr`) takes a path only in quotes when no question shows it first.
 fn refuse_cut_path(parsed: &ParsedCommand, unsure: &[String], via_lr: bool) -> Result<(), String> {
     let (paths, files_too) = parsed.typed_paths();
     let paths: Vec<&str> = paths
@@ -2021,10 +2023,11 @@ fn refuse_cut_path(parsed: &ParsedCommand, unsure: &[String], via_lr: bool) -> R
             ));
         }
     }
-    if via_lr && parsed.skips_question() {
+    if via_lr && parsed.needs_quotes() {
+        let quoted: Vec<String> = paths.iter().map(|p| format!("\"{}\"", p)).collect();
         return Err(format!(
-            "With --yes, put the path in quotes: \"{}\". Without quotes, CMD can cut a path, and --yes skips the question. Nothing was changed.",
-            paths[0]
+            "Put it in quotes: {}. Without quotes, CMD can cut it. Nothing was changed.",
+            quoted.join(" ")
         ));
     }
     Ok(())
