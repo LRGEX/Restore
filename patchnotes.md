@@ -23,6 +23,7 @@
 - As always: copied only, nothing is overwritten or deleted
 
 ### Safer backups
+- When the folder list file gets damaged, the newest folder is not lost any more. The spare copy was always one change behind, now it is up to date
 - The folder list is never saved over when it could not be read (for example while the cloud drive is offline)
 - A folder that waits for a locked backup is shown honestly, and turns the light red after 1 day
 - Moving saves to a new account number after a restore is all or nothing, and a failure is never shown as done
