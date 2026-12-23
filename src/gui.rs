@@ -947,6 +947,9 @@ pub fn run() {
         }
     }
 
+    // After an update inside the app, or with the portable file, `lr` is not there yet.
+    std::thread::spawn(|| crate::lr_path::ensure(&config::script_dir()));
+
     // Self-heal: register task using canonical home (never current_exe)
     let cfg0 = config::load_config();
     // v1.7.1: only register when MISSING — re-running `schtasks /Create /F`

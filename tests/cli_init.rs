@@ -1277,3 +1277,27 @@ fn test_init_refuses_when_lrgex_restore_home_env_is_set() {
     assert!(j["error"].as_str().unwrap().contains("LRGEX_RESTORE_HOME"));
     assert_eq!(snapshot_tree(&target_parent), target_before);
 }
+
+/// `lr init` makes `lr` work: one PATH entry for the current home, also after a switch.
+#[test]
+fn test_init_puts_lr_in_path_once_and_a_switch_replaces_it() {
+    let env = InitTestEnv::new("lr_path");
+    let mut st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&env.os_state_path).unwrap()).unwrap();
+    st["user_path"] = r"C:\Tools;%USERPROFILE%\bin".into();
+    std::fs::write(&env.os_state_path, st.to_string()).unwrap();
+    let path = || -> String {
+        let raw = std::fs::read_to_string(&env.os_state_path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        v["user_path"].as_str().unwrap().to_string()
+    };
+    for name in ["one", "one", "two"] {
+        let home = env.root.join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.to_string_lossy().to_string();
+        let out = env.run(&["init", &home, "--direct", "--yes"]);
+        assert_eq!(out.status.code(), Some(0), "{}{}", stdout_utf8(&out), stderr_utf8(&out));
+        assert_eq!(path(), format!(r"C:\Tools;%USERPROFILE%\bin;{home}"));
+        assert!(Path::new(&home).join("lr.cmd").is_file());
+    }
+}
