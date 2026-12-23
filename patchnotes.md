@@ -16,6 +16,12 @@
 - When only one sign says that it is a game, it is shown as "Maybe a game" and is not selected
 - Game Pass, Microsoft Store and GOG Galaxy saves are not offered, the store keeps them itself. Folders you already protect stay protected
 
+### Your saves follow you to a new player ID, for many more games
+- After a restore on a new PC, some games create a new ID folder. The save is copied into it, now also for games that keep their files directly in that folder (known from the list of games)
+- Restored several games? Each one is handled when you start it, within 7 days. Before, the first game that was done switched this off for the others
+- When more than one player ID was restored, nothing is moved: the app does not guess whose save it is
+- As always: copied only, nothing is overwritten or deleted
+
 ### Safer backups
 - The folder list is never saved over when it could not be read (for example while the cloud drive is offline)
 - A folder that waits for a locked backup is shown honestly, and turns the light red after 1 day

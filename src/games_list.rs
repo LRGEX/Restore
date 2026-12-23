@@ -13,6 +13,9 @@ const URL: &str =
 /// that the app wrote (`file_in`).
 const BUILT_IN: &[u8] = include_bytes!("../assets/games-list.zst");
 
+/// A part that is the ID of the player and nothing else. `*` can also be a save slot.
+pub const PLAYER_ID: &str = "<id>";
+
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// The list has 18 MB. More than this is not the list.
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
@@ -35,7 +38,7 @@ pub enum Place {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavePath {
     pub place: Place,
-    /// In small letters. `*` and `?` stand for anything, also for the ID of a player.
+    /// In small letters. `*` and `?` stand for anything, `PLAYER_ID` too.
     pub parts: Vec<String>,
 }
 
@@ -263,6 +266,9 @@ fn save_path(path: &str) -> Option<SavePath> {
 
 /// `<storeUserId>` and the like can be anything.
 fn without_placeholders(part: &str) -> String {
+    if part == "<storeuserid>" {
+        return PLAYER_ID.to_string();
+    }
     let mut out = String::new();
     let mut rest = part;
     while let Some((before, after)) = rest.split_once('<') {
@@ -285,6 +291,9 @@ pub fn fits(pattern: &str, name: &str) -> bool {
             _ => false,
         }
     }
+    if pattern == PLAYER_ID {
+        return true;
+    }
     if !is_pattern(pattern) {
         return pattern == name;
     }
@@ -293,7 +302,7 @@ pub fn fits(pattern: &str, name: &str) -> bool {
 }
 
 pub fn is_pattern(part: &str) -> bool {
-    part.contains(['*', '?'])
+    part == PLAYER_ID || part.contains(['*', '?'])
 }
 
 /// The games whose folder is in `installed` (small letters).
@@ -361,7 +370,7 @@ Unknown Game:
         assert_eq!(games[0].folders, ["\"quoted\": game", "quotedgame"]);
         assert_eq!(games[0].saves, [
             path(Place::Game, &["saves"]),
-            path(Place::LocalLow, &["studio", "game", "*", "slot?.dat"]),
+            path(Place::LocalLow, &["studio", "game", PLAYER_ID, "slot?.dat"]),
             path(Place::Documents, &["both"]),
         ]);
         assert!(games[1].saves.is_empty() && games[2].saves.is_empty());
@@ -403,6 +412,7 @@ Unknown Game:
             ("save*.dat", "save_01.data", false),
             ("slot?", "slot1", true),
             ("slot?", "slot", false),
+            (PLAYER_ID, "765", true),
             ("*a*b", "xxaxxb", true),
             ("حفظ?", "حفظ1", true),
         ] {

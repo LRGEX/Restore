@@ -1,4 +1,5 @@
 use crate::config;
+use crate::restored_ids::{self, RestoredIds};
 use rayon::prelude::*;
 use std::io::{BufWriter, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -2270,18 +2271,20 @@ pub fn should_skip_pub(name: &str) -> bool {
     should_skip(name)
 }
 
-/// Marker file: set after restore so syncs know to check for new game ID folders.
-/// Auto-expires after 7 days. Cleared after successful migration.
+/// The marker as 1.7.5 wrote it. Today `restored_ids::remember` writes it.
+#[cfg(test)]
 pub fn set_migration_pending() {
-    let _ = std::fs::write(config::data_dir().join("migration-pending"), "");
+    let _ = std::fs::write(restored_ids::marker_file(), "");
 }
 
 pub fn clear_migration_pending() {
-    let _ = std::fs::remove_file(config::data_dir().join("migration-pending"));
+    let _ = std::fs::remove_file(restored_ids::marker_file());
 }
 
+/// Marker file: set after restore so syncs know to check for new game ID folders.
+/// Auto-expires after 7 days. Cleared when every restored game is done.
 pub fn migration_pending() -> bool {
-    let marker = config::data_dir().join("migration-pending");
+    let marker = restored_ids::marker_file();
     if !marker.exists() { return false; }
     if let Ok(meta) = std::fs::metadata(&marker) {
         if let Ok(mtime) = meta.modified() {
@@ -2297,7 +2300,7 @@ pub fn migration_pending() -> bool {
 /// Cheap check (file existence only) for the health timer.
 /// Avoids spawning a thread every 30s when no restore has happened.
 pub fn migration_marker_exists() -> bool {
-    config::data_dir().join("migration-pending").exists()
+    restored_ids::marker_file().exists()
 }
 
 /// Shallow-ish check: does this folder contain game saves at any reasonable depth?
@@ -2402,6 +2405,21 @@ impl MigrationOutcome {
             MigrationOutcome::Refused { .. } | MigrationOutcome::Failed { .. } => None,
         }
     }
+
+    /// The folder with the ID folders, when the save was moved.
+    fn moved_parent(&self) -> Option<&Path> {
+        match self {
+            MigrationOutcome::Moved { target_path, .. } => target_path.parent(),
+            _ => None,
+        }
+    }
+
+    fn failed_parent(&self) -> Option<&Path> {
+        match self {
+            MigrationOutcome::Failed { target_path, .. } => target_path.parent(),
+            _ => None,
+        }
+    }
 }
 
 /// Deduplicates repeated identical migration failures across timer retries so
@@ -2426,7 +2444,10 @@ fn log_migration_outcomes(outcomes: &[MigrationOutcome]) {
                 crate::synclog::write(&format!("  [MIGRATE] {}", message));
             }
             MigrationOutcome::Refused { message } => {
-                crate::synclog::write(&format!("  [MIGRATE] {}", message));
+                // Once, not every 30 seconds
+                if map.insert(message.clone(), message.clone()).is_none() {
+                    crate::synclog::write(&format!("  [MIGRATE] {}", message));
+                }
             }
             MigrationOutcome::Failed {
                 target_path,
@@ -2469,8 +2490,15 @@ pub fn migrate_save_ids(folder: &Path) -> Vec<MigrationOutcome> {
         return vec![];
     }
     let mut migrations = Vec::new();
-    scan_for_id_folders(folder, &mut migrations);
+    let restored = restored_ids::load();
+    scan_for_id_folders(folder, restored.as_deref(), &mut migrations);
     log_migration_outcomes(&migrations);
+    let failed: Vec<&Path> = migrations.iter().filter_map(MigrationOutcome::failed_parent).collect();
+    for parent in migrations.iter().filter_map(MigrationOutcome::moved_parent) {
+        if !failed.contains(&parent) {
+            restored_ids::mark_moved(parent);
+        }
+    }
     migrations
 }
 
@@ -2504,12 +2532,17 @@ pub fn run_migration_check() -> Vec<MigrationOutcome> {
         let mig = migrate_save_ids(Path::new(&j.source_path));
         all.extend(mig);
     }
-    // Only clear marker if at least one real migration succeeded AND zero failed.
-    // If any game failed (even when another succeeded), keep the marker so the
-    // failed game is retried on the next check.
-    let has_moved = all.iter().any(|m| matches!(m, MigrationOutcome::Moved { .. }));
-    let has_failed = all.iter().any(|m| matches!(m, MigrationOutcome::Failed { .. }));
-    if has_moved && !has_failed {
+    // Keep the marker while a restored game still waits for its new ID, or a move failed.
+    // The customer starts his games one after the other, often on different days.
+    let is_done = match restored_ids::load() {
+        Some(restored) => restored.iter().all(|r| r.moved),
+        // Marker of 1.7.5: it does not say which games were restored
+        None => {
+            all.iter().any(|m| m.moved_parent().is_some())
+                && all.iter().all(|m| m.failed_parent().is_none())
+        }
+    };
+    if is_done {
         clear_migration_pending();
     }
     all
@@ -2519,7 +2552,12 @@ pub fn run_migration_check() -> Vec<MigrationOutcome> {
 /// subdirectories. Works for users\<ID>, userdata\<ID>, <game-name>\<ID>, etc.
 /// Does NOT recurse into numeric subdirs (they're leaf ID folders, not nesting levels).
 /// Safety: source must have savedata\/remote\ with files, target must be empty (≤5 files).
-fn scan_for_id_folders(dir: &Path, migrations: &mut Vec<MigrationOutcome>) {
+/// `restored` is `None` for a marker of 1.7.5: then every such directory is checked.
+fn scan_for_id_folders(
+    dir: &Path,
+    restored: Option<&[RestoredIds]>,
+    migrations: &mut Vec<MigrationOutcome>,
+) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut numeric_subdirs: Vec<(std::path::PathBuf, String)> = Vec::new();
         let mut other_subdirs: Vec<std::path::PathBuf> = Vec::new();
@@ -2546,13 +2584,96 @@ fn scan_for_id_folders(dir: &Path, migrations: &mut Vec<MigrationOutcome>) {
 
         // If this directory has 2+ numeric subdirs, check for migration
         if numeric_subdirs.len() >= 2 {
-            try_migrate(dir, &numeric_subdirs, migrations);
+            match restored {
+                None => try_migrate(dir, &numeric_subdirs, migrations),
+                Some(all) => {
+                    let here = all.iter().find(|r| !r.moved && restored_ids::is_same(&r.parent, dir));
+                    if let Some(restored) = here {
+                        move_restored(restored, &numeric_subdirs, migrations);
+                    }
+                }
+            }
         }
 
         // Only recurse into non-numeric subdirs
         for path in &other_subdirs {
-            scan_for_id_folders(path, migrations);
+            scan_for_id_folders(path, restored, migrations);
         }
+    }
+}
+
+/// Move the save of a restored ID into the new ID that the game created.
+fn move_restored(
+    restored: &RestoredIds,
+    numeric: &[(PathBuf, String)],
+    migrations: &mut Vec<MigrationOutcome>,
+) {
+    let is_new = |id: &String| !restored.ids.contains(id);
+    if restored.ids.len() > 1 {
+        // Whose save belongs to the new ID? Never guess between two players.
+        if numeric.iter().any(|(_, id)| is_new(id)) {
+            migrations.push(MigrationOutcome::Refused {
+                message: format!(
+                    "REFUSED — more than one ID was restored in {}: {}",
+                    restored.parent.display(),
+                    restored.ids.join(", ")
+                ),
+            });
+        }
+        return;
+    }
+    let before = migrations.len();
+    try_migrate(&restored.parent, numeric, migrations);
+    let is_finished = |m: &MigrationOutcome| m.moved_parent().or(m.failed_parent()).is_some();
+    if migrations[before..].iter().any(is_finished) {
+        return;
+    }
+    // `try_migrate` needs a save folder like `savedata` inside the ID. Many games save their
+    // files directly in it, so here the list of known games must say that it is a player ID.
+    let [a, b] = numeric else { return };
+    let (old, new) = if is_new(&a.1) { (b, a) } else { (a, b) };
+    if restored.is_player_id && is_new(&new.1) && !is_new(&old.1) && is_unused_id(&new.0, &old.0) {
+        migrations.truncate(before);
+        migrations.push(move_save(&restored.parent, old, new));
+    }
+}
+
+/// The game has just created `new`: a few files at most, and none that the old ID has too.
+fn is_unused_id(new: &Path, old: &Path) -> bool {
+    let (new, old) = (relative_files(new), relative_files(old));
+    !old.is_empty() && new.len() <= 5 && new.is_disjoint(&old)
+}
+
+/// Every file below `dir`, in small letters.
+fn relative_files(dir: &Path) -> std::collections::HashSet<String> {
+    fn walk(base: &Path, dir: &Path, files: &mut std::collections::HashSet<String>) {
+        for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                walk(base, &path, files);
+            } else if let Ok(relative) = path.strip_prefix(base) {
+                files.insert(relative.to_string_lossy().to_lowercase());
+            }
+        }
+    }
+    let mut files = std::collections::HashSet::new();
+    walk(dir, dir, &mut files);
+    files
+}
+
+fn move_save(parent: &Path, old: &(PathBuf, String), new: &(PathBuf, String)) -> MigrationOutcome {
+    let parent_name = parent.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    match copy_dir_merge(&old.0, &new.0) {
+        Ok(()) => MigrationOutcome::Moved {
+            target_path: new.0.clone(),
+            message: format!("{}: {} → {}", parent_name, old.1, new.1),
+        },
+        Err(reason) => MigrationOutcome::Failed {
+            target_path: new.0.clone(),
+            parent_name,
+            source_id: old.1.clone(),
+            target_id: new.1.clone(),
+            reason,
+        },
     }
 }
 
@@ -2589,30 +2710,9 @@ fn try_migrate(parent: &Path, numeric: &[(std::path::PathBuf, String)], migratio
             .then_with(|| a.5.cmp(&b.5))  // mtime: newer = better
     }).unwrap();
 
-    let parent_name = parent
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    for (_, tgt_name, _, _, _, _) in &targets {
-        let target = parent.join(tgt_name);
-        match copy_dir_merge(source.0, &target) {
-            Ok(()) => {
-                migrations.push(MigrationOutcome::Moved {
-                    target_path: target,
-                    message: format!("{}: {} → {}", parent_name, source.1, tgt_name),
-                });
-            }
-            Err(reason) => {
-                migrations.push(MigrationOutcome::Failed {
-                    target_path: target,
-                    parent_name: parent_name.clone(),
-                    source_id: source.1.clone(),
-                    target_id: (*tgt_name).clone(),
-                    reason,
-                });
-            }
-        }
+    let old = (source.0.clone(), source.1.clone());
+    for (target, id, _, _, _, _) in &targets {
+        migrations.push(move_save(parent, &old, &((*target).clone(), (*id).clone())));
     }
 }
 
