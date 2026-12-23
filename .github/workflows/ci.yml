@@ -5,6 +5,8 @@ on:
     branches: [dev, master]
   push:
     branches: [dev, master]
+  # The button "Run workflow" on GitHub: everything, with the robot test
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -56,10 +58,13 @@ jobs:
           fi
           echo "PASS: PR description includes Before and After sections."
 
-  build-test:
-    name: Build, Test & Installer
-    runs-on: windows-latest
+  # The jobs below run at the same time, each on its own computer:
+  #   changes -> tests (2 computers) and installer -> robot test
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
     outputs:
+      run_build: ${{ steps.gate.outputs.run_build }}
       run_robot: ${{ steps.robot.outputs.run_robot }}
     steps:
       - name: Checkout
@@ -88,56 +93,88 @@ jobs:
           }
           "run_build=$res" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      # The robot test needs the installer: on every push to dev, on every PR into master, and on
-      # PRs from a branch robot/... that change the robot itself. Other PRs into dev stay fast.
+      # The robot test runs after every merge into dev (nobody waits for it), before a release (PR
+      # into master, where it must be green), with the button, and on PRs from a branch robot/...
+      # that change the robot itself. Other PRs into dev stay fast.
       - name: Decide if the robot test runs
         id: robot
         if: >-
           steps.gate.outputs.run_build == 'true' && (
           (github.event_name == 'push' && github.ref == 'refs/heads/dev') ||
+          github.event_name == 'workflow_dispatch' ||
           github.base_ref == 'master' || startsWith(github.head_ref, 'robot/'))
-        shell: pwsh
-        run: '"run_robot=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append'
+        run: echo "run_robot=true" >> "$GITHUB_OUTPUT"
 
-      - name: Skip notice (docs/non-build change only)
-        if: steps.gate.outputs.run_build == 'false'
-        shell: pwsh
-        run: Write-Host "Docs/non-build change only — skipping Rust & Inno build (fast green)."
+  tests:
+    name: Tests (${{ matrix.part }})
+    needs: changes
+    if: needs.changes.outputs.run_build == 'true'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # lr_cmd alone takes almost as long as all others together
+        part: [lr_cmd, all others]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust stable
-        if: steps.gate.outputs.run_build == 'true'
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo dependencies
-        if: steps.gate.outputs.run_build == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: tests
 
-      - name: Run unit tests (no silent skips)
-        if: steps.gate.outputs.run_build == 'true'
+      - name: Run tests (no silent skips)
         shell: pwsh
+        env:
+          PART: ${{ matrix.part }}
         run: |
+          $ErrorActionPreference = "Stop"
+          # Every file in tests/ is in exactly one part, also a new one
+          $files = (Get-ChildItem tests -Filter *.rs).BaseName
+          $targets = if ($env:PART -eq "lr_cmd") { @("--test", "lr_cmd") } else {
+            @("--bins") + @($files | Where-Object { $_ -ne "lr_cmd" } | ForEach-Object { "--test", $_ })
+          }
+          Write-Host "cargo test --locked $targets"
           $ErrorActionPreference = "Continue"
-          $testLines = & cargo test --locked 2>&1
+          & cargo test --locked --no-fail-fast @targets 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable testLines
           $rc = $LASTEXITCODE
           $ErrorActionPreference = "Stop"
-          $testLines | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {
             Write-Error "cargo test failed with exit code $rc"
             exit $rc
           }
-          $ignored = $testLines | ForEach-Object { "$_" } | Select-String -Pattern '([1-9]\d*) ignored'
+          $ignored = $testLines | Select-String -Pattern '([1-9]\d*) ignored'
           if ($ignored) {
             Write-Error "Silent test skips detected: $($ignored -join '; ')"
             exit 1
           }
 
+  installer:
+    name: Installer
+    needs: changes
+    if: needs.changes.outputs.run_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: installer
+
       - name: Build release binary
-        if: steps.gate.outputs.run_build == 'true'
         shell: pwsh
         run: cargo build --release --locked
 
       - name: Compile Inno Setup installer
-        if: steps.gate.outputs.run_build == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -167,21 +204,41 @@ jobs:
           Write-Host "Installer built: $($setup.FullName) ($($setup.Length) bytes, SHA256=$hash)"
 
       - name: Upload dev installer artifact (for the robot test and VM testing before merge to master)
-        if: steps.robot.outputs.run_robot == 'true'
+        if: needs.changes.outputs.run_robot == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: LRGEXRestore-Setup-dev
           path: target/installer/LRGEXRestore-Setup.exe
           retention-days: 7
 
+  # The required check. Green only when every part is green, or when only documents changed.
+  build-test:
+    name: Build, Test & Installer
+    needs: [changes, tests, installer]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check every part
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN_BUILD: ${{ needs.changes.outputs.run_build }}
+          TESTS: ${{ needs.tests.result }}
+          INSTALLER: ${{ needs.installer.result }}
+        run: |
+          echo "changes=$CHANGES run_build=$RUN_BUILD tests=$TESTS installer=$INSTALLER"
+          [ "$CHANGES" = "success" ] || exit 1
+          if [ "$RUN_BUILD" = "false" ]; then
+            echo "Docs/non-build change only, nothing to build."
+            exit 0
+          fi
+          [ "$RUN_BUILD" = "true" ] && [ "$TESTS" = "success" ] && [ "$INSTALLER" = "success" ]
+
   robot-test:
     name: Robot test
-    needs: build-test
-    if: needs.build-test.outputs.run_robot == 'true'
+    needs: [changes, installer]
+    if: needs.changes.outputs.run_robot == 'true'
     runs-on: windows-latest
     timeout-minutes: 40
-    outputs:
-      failed: ${{ steps.test.outputs.failed }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -193,7 +250,6 @@ jobs:
           path: robot-setup
 
       - name: Use it like a customer
-        id: test
         shell: pwsh
         run: ./tests/robot/robot-test.ps1 -NewSetup "$PWD\robot-setup\LRGEXRestore-Setup.exe" -Results "$PWD\robot-results"
 
@@ -204,42 +260,3 @@ jobs:
           name: robot-results
           path: robot-results
           retention-days: 14
-
-  # One issue while the robot test of dev is red. It is closed when it is green again.
-  robot-report:
-    name: Report the robot test
-    needs: robot-test
-    if: >-
-      always() && github.event_name == 'push' && github.ref == 'refs/heads/dev' &&
-      (needs.robot-test.result == 'success' || needs.robot-test.result == 'failure')
-    runs-on: ubuntu-latest
-    permissions:
-      issues: write
-    steps:
-      - name: Open, update or close the issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RESULT: ${{ needs.robot-test.result }}
-          FAILED: ${{ needs.robot-test.outputs.failed }}
-          COMMIT: ${{ github.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          TITLE="Robot test failed on dev"
-          OPEN="$(gh issue list --state open --author "app/github-actions" --limit 100 --json number,title \
-            --jq "map(select(.title == \"$TITLE\")) | .[0].number // empty")"
-          if [ "$RESULT" = "success" ]; then
-            if [ -n "$OPEN" ]; then
-              gh issue close "$OPEN" --comment "Green again with commit $COMMIT: $RUN_URL"
-            fi
-            exit 0
-          fi
-          # Fixed text: the names of the tests are written in tests/robot/robot-test.ps1
-          BODY="$(printf 'Failed: %s\n\nCommit: %s\nLog, results and pictures of the window: %s\n' \
-            "${FAILED:-the test stopped before it could report}" "$COMMIT" "$RUN_URL")"
-          if [ -n "$OPEN" ]; then
-            gh issue comment "$OPEN" --body "$BODY"
-          else
-            gh issue create --title "$TITLE" --body "$BODY"
-          fi

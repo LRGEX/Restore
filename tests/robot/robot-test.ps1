@@ -331,7 +331,7 @@ Test 'R and R&D are never mixed up' {
     Good add $special | Out-Null
     Need ((Get-Protected) -eq $before) 'The list is different afterwards'
     # CMD cuts this at the &, so `lr` must stop
-    $cut = cmd /d /c "lr remove $special 2>&1"
+    $cut = cmd /d /c "(lr remove $special) 2>&1"
     Need ("$cut" -like '*Did you mean*') "It did not stop: $cut"
     Need ((Get-Protected) -eq $before) 'The list changed'
     Need-Same $files (Get-Files $data) 'the files'
@@ -420,7 +420,8 @@ Test 'The folder list is damaged' {
         foreach ($file in $list, "$list.bak") { Need ([IO.File]::ReadAllText($file) -eq 'damaged') "It wrote over $file" }
         Need-Same $backups (Get-Backups) 'the backups'
         [IO.File]::WriteAllBytes("$list.bak", $goodCopy)
-        Need (@((Json list).folders).Count -eq $protected.Count) 'It did not use the good copy'
+        $now = Get-Protected
+        Need ($now -eq $before) "The copy is not up to date, these folders are not protected any more: $((Compare-Object ($before -split "`n") ($now -split "`n")).InputObject -join ', ')"
     } finally {
         [IO.File]::WriteAllBytes($list, $good); [IO.File]::WriteAllBytes("$list.bak", $goodCopy)
     }
@@ -524,6 +525,8 @@ Test 'Without the installer: the window adds lr by itself' {
 
 Test 'A new PC: install for all users and connect the backup folder' {
     # Everything of the old PC is gone, only the cloud drive with the backups came along
+    Get-ChildItem $data -Force | Where-Object FullName -notin $protected | Remove-Item -Recurse -Force
+    Good sync | Out-Null
     $files = Get-Files $data
     Remove-Item $homeKey, $menuKey -Recurse -Force
     Unregister-ScheduledTask $taskName -Confirm:$false
@@ -556,7 +559,5 @@ $failed = @($script:tests | Where-Object { -not $_.Passed })
 $table = @("## Robot test: $($script:tests.Count - $failed.Count) of $($script:tests.Count) passed", '', "$oldVersion -> new version, commit $env:GITHUB_SHA", '', '| | Test | Seconds |', '|---|---|---|')
 $table += $script:tests | ForEach-Object { "| $(if ($_.Passed) { '✅' } else { '❌' }) | $($_.Test) | $($_.Seconds) |" }
 $table | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
-# Only the names of the tests, which are written in this file. Never text from the PC or the log
-"failed=$($failed.Test -join '; ')" | Add-Content $env:GITHUB_OUTPUT -Encoding utf8
 Write-Host "`n$($script:tests.Count) tests, $($failed.Count) failed."
 if ($failed) { exit 1 }
