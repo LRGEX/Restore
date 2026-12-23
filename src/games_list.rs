@@ -45,8 +45,6 @@ pub struct Game {
     /// Names of its install folder in small letters. The name of the game is one of them.
     pub folders: Vec<String>,
     pub saves: Vec<SavePath>,
-    /// The list knows where it saves, also when it is a place that is not in `saves`.
-    pub is_save_known: bool,
 }
 
 // ==================== THE FILE ====================
@@ -175,7 +173,7 @@ fn parse(yaml: &str) -> Vec<Game> {
             }
             2 => section = body,
             4 => match (section, key(body), games.last_mut()) {
-                ("files:" | "registry:", Some(path), _) => entry.path = path,
+                ("files:", Some(path), _) => entry.path = path,
                 ("installDir:", Some(folder), Some(game)) => game.folders.push(folder.to_lowercase()),
                 _ => {}
             },
@@ -198,7 +196,7 @@ fn parse(yaml: &str) -> Vec<Game> {
     games
 }
 
-/// One path below `files:` or `registry:`.
+/// One path below `files:`.
 #[derive(Default)]
 struct Entry {
     path: String,
@@ -211,7 +209,6 @@ impl Entry {
     fn add_to(self, game: &mut Game) {
         let is_for_windows = self.conditions == 0 || self.other_systems < self.conditions;
         if self.is_save && is_for_windows {
-            game.is_save_known = true;
             game.saves.extend(save_path(&self.path));
         }
     }
@@ -367,8 +364,7 @@ Unknown Game:
             path(Place::LocalLow, &["studio", "game", "*", "slot?.dat"]),
             path(Place::Documents, &["both"]),
         ]);
-        assert!(games[1].is_save_known && games[1].saves.is_empty());
-        assert!(!games[2].is_save_known);
+        assert!(games[1].saves.is_empty() && games[2].saves.is_empty());
         assert!(parse("").is_empty());
         assert!(parse("<html>\n  not a list\n        - save\n").is_empty());
     }

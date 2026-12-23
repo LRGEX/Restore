@@ -343,9 +343,6 @@ fn known_games(places: &Places, games: &[Game], all: &mut Vec<FoundSave>) {
                 known_save(&dir.dir, game, save, games, &mut disk, &mut hits);
             }
         }
-        if !game.is_save_known {
-            named_like_game(places, game, &mut disk, &mut hits);
-        }
     }
     // Two editions of a game can share a folder. The short name fits both.
     hits.sort_by_key(|f| f.name.len());
@@ -396,22 +393,6 @@ fn is_shared(dir: &Path, root: &Path, place: Place, game: &Game, games: &[Game])
     let parts: Vec<String> = below.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
     let is_deeper = |s: &SavePath| s.place == place && s.parts.len() > parts.len() && s.parts.starts_with(&parts);
     games.iter().filter(|g| g.name != game.name && g.saves.iter().any(is_deeper)).take(2).count() == 2
-}
-
-/// The list knows this installed game, but not where it saves: a folder with its name. That can
-/// also be a folder full of logs and downloads, so the customer decides.
-fn named_like_game(places: &Places, game: &Game, disk: &mut Disk, hits: &mut Vec<FoundSave>) {
-    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-    let names: Vec<String> = game.folders.iter().map(|f| letters(f)).filter(|n| !n.is_empty()).collect();
-    for place in [Place::Documents, Place::Local, Place::Roaming, Place::ProgramData] {
-        let Some(root) = places.dir(place) else { continue };
-        for (name, dir, is_dir) in disk.list(root).iter() {
-            if *is_dir && names.contains(&letters(name)) && !is_no_game(name) && has_file(dir) {
-                let hit = found(dir, dir, dir, label(place), false);
-                hits.push(FoundSave { name: game.name.clone(), ..hit });
-            }
-        }
-    }
 }
 
 /// The folders that were already opened. Thousands of games share a few places, so this
@@ -1000,7 +981,6 @@ mod tests {
                 .iter()
                 .map(|(place, path)| SavePath { place: *place, parts: path.split('/').map(String::from).collect() })
                 .collect(),
-            is_save_known: !saves.is_empty(),
         }
     }
 
@@ -1081,24 +1061,6 @@ mod tests {
             ("Games/Player/777/data".to_string(), "Player".to_string(), true),
             ("Games/Thing/slots".to_string(), "Thing".to_string(), true),
         ]);
-    }
-
-    #[test]
-    fn test_folder_named_like_an_installed_game() {
-        let t = TestDir::new("named");
-        t.file("AppData/Roaming/BigGame/a.x", "x");
-        t.file("AppData/Roaming/Drawing Tool/a.x", "x");
-        t.file("AppData/Roaming/Elsewhere/a.x", "x");
-        t.file("AppData/Roaming/Removed Game/a.x", "x");
-        let list = [
-            listed("Big Game", &[]),
-            listed("Removed Game", &[]),
-            // The list knows that the save is not in this folder
-            listed("Elsewhere", &[(Place::Documents, "elsewhere")]),
-        ];
-        // Steam also sells programs, they are not in the list
-        let games = [("Games/Big Game", true), ("Games/Drawing Tool", false), ("Games/Elsewhere", false)];
-        assert_eq!(search_with_list(&t, &games, &list, &[]), one("AppData/Roaming/BigGame", "Big Game", false));
     }
 
     #[test]
