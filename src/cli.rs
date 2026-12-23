@@ -259,17 +259,52 @@ struct JsonVersion<'a> {
 }
 
 #[derive(Serialize)]
-struct JsonHelpCommand<'a> {
-    name: &'a str,
-    usage: &'a str,
-    summary: &'a str,
+struct JsonHelpOption {
+    flag: &'static str,
+    description: &'static str,
 }
 
 #[derive(Serialize)]
-struct JsonHelp<'a> {
-    usage: &'a str,
-    commands: Vec<JsonHelpCommand<'a>>,
-    options: Vec<&'a str>,
+struct JsonHelpExitCode {
+    code: i32,
+    meaning: &'static str,
+}
+
+#[derive(Serialize)]
+struct JsonHelpFirstStep {
+    command: &'static str,
+    summary: &'static str,
+}
+
+#[derive(Serialize)]
+struct JsonHelpCommand {
+    name: &'static str,
+    group: &'static str,
+    usage: &'static str,
+    summary: &'static str,
+    description: &'static str,
+    options: Vec<JsonHelpOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    good_to_know: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_help: Option<&'static str>,
+    examples: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    subcommands: Vec<JsonHelpCommand>,
+}
+
+#[derive(Serialize)]
+struct JsonHelp {
+    description: &'static str,
+    backup_folder_note: &'static str,
+    usage: &'static str,
+    first_steps: Vec<JsonHelpFirstStep>,
+    commands: Vec<JsonHelpCommand>,
+    options: Vec<String>,
+    examples: Vec<&'static str>,
+    exit_codes: Vec<JsonHelpExitCode>,
 }
 
 #[derive(Serialize)]
@@ -459,8 +494,699 @@ fn require_home(json: bool) -> Result<(), i32> {
     }
 }
 
-/// Entry point for CLI commands (`args` excludes `argv[0]`). Returns the process exit code.
-pub fn run(args: &[String]) -> i32 {
+// ==================== SINGLE-SOURCE HELP TABLE ====================
+
+struct HelpOption {
+    flag: &'static str,
+    description: &'static str,
+}
+
+struct HelpSpec {
+    name: &'static str,
+    group: &'static str,
+    short_usage: &'static str,
+    usage: &'static str,
+    summary: &'static str,
+    description: &'static str,
+    options: &'static [HelpOption],
+    warning: Option<&'static str>,
+    good_to_know: Option<&'static str>,
+    uses_target: bool,
+    examples: &'static [&'static str],
+}
+
+const APP_TAGLINE: &str =
+    "LRGEX Restore - Back up your folders to a cloud drive and restore them later.";
+
+const BACKUP_FOLDER_NOTE: &str =
+    "Your backup folder is one folder (for example in OneDrive or Google Drive)\nthat holds the app, your backups, and your settings.";
+
+const TARGET_HELP: &str =
+    "<target> can be a folder name (like \"Saves\"), a relative path, or a full\npath. If two folders have the same name, both paths are shown so you can\nuse the full path instead.";
+
+const HELP_GROUPS: &[&str] = &["Start", "Back up", "Restore", "Settings", "Information"];
+
+const FIRST_STEPS: &[(&str, &str)] = &[
+    (
+        r#"lr init "D:\CloudDrive""#,
+        "Set up or reconnect your backup folder",
+    ),
+    (
+        r#"lr add "C:\Games\MyGame\Saves""#,
+        "Protect a folder and back it up now",
+    ),
+    ("lr status", "Check your backup health"),
+    (
+        r#"lr restore "Saves""#,
+        "Restore the latest backup if needed",
+    ),
+];
+
+const GLOBAL_OPTIONS: &[HelpOption] = &[
+    HelpOption {
+        flag: "--json",
+        description: "Print machine-readable JSON output only",
+    },
+    HelpOption {
+        flag: "--yes, -y",
+        description: "Answer yes to confirmation prompts (for scripts)",
+    },
+    HelpOption {
+        flag: "--quiet, -q",
+        description: "Hide progress lines",
+    },
+    HelpOption {
+        flag: "--help, -h",
+        description: "Show help for lr or for a specific command",
+    },
+    HelpOption {
+        flag: "--version, -V",
+        description: "Show the app version",
+    },
+];
+
+const EXIT_CODES: &[(i32, &str)] = &[
+    (0, "Success"),
+    (
+        1,
+        "Command failed (or one or more folders failed to back up or restore)",
+    ),
+    (
+        2,
+        "Wrong command or options, or missing --yes without a terminal",
+    ),
+    (3, "Not set up yet (run 'lr init <folder>' first)"),
+];
+
+const HELP_COMMANDS: &[HelpSpec] = &[
+    HelpSpec {
+        name: "init",
+        group: "Start",
+        short_usage: "init <folder>",
+        usage: "lr init <folder> [--direct] [--no-schedule] [--no-rightclick]",
+        summary: "Set up or reconnect your backup folder",
+        description: "Set up a new backup folder or reconnect an existing one (for example\nafter reinstalling Windows). If <folder> or <folder>\\LRGEX-Restore\nalready has backups or settings, lr reconnects to it instead of making\na second one.",
+        options: &[
+            HelpOption {
+                flag: "--direct",
+                description: "Put files directly in <folder> (no LRGEX-Restore folder)",
+            },
+            HelpOption {
+                flag: "--no-schedule",
+                description: "Skip automatic backups (opening the window turns it on)",
+            },
+            HelpOption {
+                flag: "--no-rightclick",
+                description: "Do not add 'Add to LRGEX Restore' to right-click menu",
+            },
+            HelpOption {
+                flag: "--yes, -y",
+                description: "Use defaults or confirm switching backup folders",
+            },
+        ],
+        warning: Some(
+            "If this PC already uses another backup folder, switching stops updating\nthe old one (your old backups stay there). Without a terminal or with\n--json, pass --yes to skip confirmation prompts.",
+        ),
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            r#"lr init "D:\CloudDrive""#,
+            r#"lr init "D:\CloudDrive\LRGEX-Restore" --direct --yes"#,
+            r#"lr init "D:\CloudDrive" --no-schedule --no-rightclick --yes"#,
+        ],
+    },
+    HelpSpec {
+        name: "add",
+        group: "Back up",
+        short_usage: "add <path>",
+        usage: "lr add <path> [--no-sync] [--no-ar]",
+        summary: "Protect a folder and back it up now",
+        description: "Add a folder on this PC to your protected list and back it up right\naway. Auto-restore is turned on by default so the folder can be\nrestored automatically if it is missing or empty later.",
+        options: &[
+            HelpOption {
+                flag: "--no-sync",
+                description: "Add the folder to the list without backing it up now",
+            },
+            HelpOption {
+                flag: "--no-ar",
+                description: "Turn off auto-restore for this folder",
+            },
+        ],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            r#"lr add "C:\Games\MyGame\Saves""#,
+            r#"lr add "C:\Work\Notes" --no-sync --no-ar"#,
+        ],
+    },
+    HelpSpec {
+        name: "sync",
+        group: "Back up",
+        short_usage: "sync [target]",
+        usage: "lr sync [target] [--force]",
+        summary: "Back up all protected folders, or just one",
+        description: "Back up every protected folder, or only the one you name. By default,\nfolders whose files have not changed since the last backup are skipped.",
+        options: &[HelpOption {
+            flag: "--force",
+            description: "Back up even if nothing changed",
+        }],
+        warning: None,
+        good_to_know: Some(
+            "Plain 'lr sync' already backs up everything that changed, so --force is\nrarely needed. Your existing files on this PC are never overwritten or\ndeleted.\nWith --force, lr also backs up folders where nothing changed. Each\nforced backup takes one of your older version places, so running it many\ntimes in a row can replace older versions with copies of the same files.\nWhen all folders are backed up ('lr sync'), a missing or empty folder\nwith auto-restore on gets its files back from the backup, also with\n--force. 'lr sync <target> --force' (or 'lr sync --force' when\nauto-restore is off) saves an empty folder as empty, and the backup\nbefore it stays as an older version.",
+        ),
+        uses_target: true,
+        examples: &["lr sync", r#"lr sync "Saves" --force"#],
+    },
+    HelpSpec {
+        name: "scan",
+        group: "Back up",
+        short_usage: "scan [--add]",
+        usage: "lr scan [--add]",
+        summary: "Find game save folders on this PC",
+        description: "Search common game save locations on this PC for folders that are not\nprotected yet. Without --add, nothing is changed.",
+        options: &[
+            HelpOption {
+                flag: "--add",
+                description: "Show what was found, ask to confirm, then add & back up",
+            },
+            HelpOption {
+                flag: "--yes, -y",
+                description: "Skip the confirmation prompt when used with --add",
+            },
+        ],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &["lr scan", "lr scan --add --yes"],
+    },
+    HelpSpec {
+        name: "remove",
+        group: "Back up",
+        short_usage: "remove <target>",
+        usage: "lr remove <target> [--delete-backup]",
+        summary: "Stop protecting a folder (local files stay)",
+        description: "Remove a folder from your protected list. Your local files on this PC\nare never touched, and your backup files are kept unless you pass\n--delete-backup.",
+        options: &[
+            HelpOption {
+                flag: "--delete-backup",
+                description: "Permanently delete this folder's backup & saved versions",
+            },
+            HelpOption {
+                flag: "--yes, -y",
+                description: "Skip the confirmation prompt for --delete-backup",
+            },
+        ],
+        warning: Some(
+            "With --delete-backup, all backup files and saved versions for this\nfolder are permanently deleted from your backup folder. Passing --yes\nskips the confirmation prompt.",
+        ),
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            r#"lr remove "Saves""#,
+            r#"lr remove "C:\Games\OldGame\Saves" --delete-backup --yes"#,
+        ],
+    },
+    HelpSpec {
+        name: "restore",
+        group: "Restore",
+        short_usage: "restore <target> | --all",
+        usage: "lr restore <target> | --all",
+        summary: "Restore the latest backup of one or all folders",
+        description: "Restore the latest backup for one protected folder or for every\nprotected folder. Missing or empty folders are restored without asking.",
+        options: &[
+            HelpOption {
+                flag: "--all",
+                description: "Restore every protected folder (not used with <target>)",
+            },
+            HelpOption {
+                flag: "--yes, -y",
+                description: "Skip the overwrite prompt when a folder has files",
+            },
+        ],
+        warning: Some(
+            "Restoring replaces the entire folder. Any local files not in the\nbackup will be permanently lost. When a folder has files, lr lists its\nfull path and asks first; --yes skips this prompt.",
+        ),
+        good_to_know: None,
+        uses_target: true,
+        examples: &[r#"lr restore "Saves""#, "lr restore --all --yes"],
+    },
+    HelpSpec {
+        name: "versions",
+        group: "Restore",
+        short_usage: "versions <target>",
+        usage: "lr versions <target> | lr versions restore <target> <id>",
+        summary: "List older saved versions of a folder",
+        description: "List older saved versions kept for a folder (showing each version's ID,\ndate, and size), or restore one older version using its exact ID.\nIf a folder is named 'restore', 'lr versions restore' lists it and\n'lr versions restore restore <id>' restores one version.\nRun 'lr help versions restore' for restore details.",
+        options: &[HelpOption {
+            flag: "--yes, -y",
+            description: "Skip the overwrite prompt when the folder has files",
+        }],
+        warning: Some(
+            "'versions restore' replaces the entire folder. Any local files not in\nthat saved version will be permanently lost. Passing --yes skips the\nconfirmation prompt.",
+        ),
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            r#"lr versions "Saves""#,
+            r#"lr versions restore "Saves" 20261222_143000"#,
+            r#"lr versions restore "Saves" 20261222_143000 --yes"#,
+        ],
+    },
+    HelpSpec {
+        name: "repair",
+        group: "Restore",
+        short_usage: "repair <target> <new-path>",
+        usage: "lr repair <target> <new-path>",
+        summary: "Point a moved or missing folder to its new path",
+        description: "Update a protected folder's path when you moved it to a new drive or\nlocation on this PC, and move its stored backup to match.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            r#"lr repair "Saves" "D:\Games\MyGame\Saves""#,
+            r#"lr repair "C:\Old\Notes" "D:\New\Notes""#,
+        ],
+    },
+    HelpSpec {
+        name: "config",
+        group: "Settings",
+        short_usage: "config <subcommand>",
+        usage: "lr config <show|set|export|import>",
+        summary: "View, change, export, or import settings",
+        description: "View or change backup settings, or export and import your folder list.\nRun 'lr help config <subcommand>' (for example 'lr help config set\ninterval') for full details and examples.",
+        options: &[HelpOption {
+            flag: "--yes, -y",
+            description: "Skip the confirmation prompt when running 'config import'",
+        }],
+        warning: Some(
+            "'config import' replaces your current settings and folder list with\nthe imported file (your backup files stay untouched). Passing --yes\nskips the confirmation prompt.\nLowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
+        ),
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            "lr config show",
+            "lr config set interval 60",
+            "lr config set max-versions 5",
+            r#"lr config set exclusions "cache,temp""#,
+            r#"lr config set auto-restore "Saves" on"#,
+            r#"lr config export "C:\Temp\backup-list.json""#,
+            r#"lr config import "C:\Temp\backup-list.json" --yes"#,
+        ],
+    },
+    HelpSpec {
+        name: "status",
+        group: "Information",
+        short_usage: "status",
+        usage: "lr status",
+        summary: "Show backup health and summary",
+        description: "Show overall backup health, your backup folder location, how many\nfolders are backed up, have no backup yet, or are waiting on a cloud\ndrive lock, and the last backup result.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &["lr status", "lr status --json"],
+    },
+    HelpSpec {
+        name: "list",
+        group: "Information",
+        short_usage: "list",
+        usage: "lr list",
+        summary: "List all protected folders and backup details",
+        description: "List every protected folder with its backup status, size, age, number\nof saved versions, auto-restore state, and full path.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &["lr list", "lr list --json"],
+    },
+    HelpSpec {
+        name: "log",
+        group: "Information",
+        short_usage: "log [--tail N]",
+        usage: "lr log [--tail N]",
+        summary: "Show recent lines from the backup log",
+        description: "Print the most recent lines from sync.log inside your backup folder.\nShows the last 30 lines by default.",
+        options: &[HelpOption {
+            flag: "--tail N",
+            description: "Show the last N lines (default 30; --tail=N also works)",
+        }],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &["lr log", "lr log --tail 100"],
+    },
+    HelpSpec {
+        name: "help",
+        group: "Information",
+        short_usage: "help [command]",
+        usage: "lr help [command]",
+        summary: "Show this help or help for one command",
+        description: "Show the main help screen or detailed help for any command or\nsubcommand.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            "lr help",
+            "lr help restore",
+            "lr help config set interval",
+        ],
+    },
+    HelpSpec {
+        name: "version",
+        group: "Information",
+        short_usage: "version",
+        usage: "lr version",
+        summary: "Show the app version",
+        description: "Print the installed LRGEX Restore version number.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &["lr version", "lr version --json"],
+    },
+];
+
+const HELP_SUBCOMMANDS: &[HelpSpec] = &[
+    HelpSpec {
+        name: "versions restore",
+        group: "Restore",
+        short_usage: "versions restore <target> <id>",
+        usage: "lr versions restore <target> <id>",
+        summary: "Restore one older saved version",
+        description: "Restore a specific older saved version of a protected folder using an\nexact version ID shown by 'lr versions <target>'.",
+        options: &[HelpOption {
+            flag: "--yes, -y",
+            description: "Skip the overwrite prompt when the folder has files",
+        }],
+        warning: Some(
+            "Restoring an older version replaces the entire folder. Any local files\nnot in that saved version will be permanently lost. Passing --yes skips\nthe confirmation prompt.",
+        ),
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            r#"lr versions restore "Saves" 20261222_143000"#,
+            r#"lr versions restore "Saves" 20261222_143000 --yes"#,
+        ],
+    },
+    HelpSpec {
+        name: "config show",
+        group: "Settings",
+        short_usage: "config show",
+        usage: "lr config show",
+        summary: "Show current backup settings",
+        description: "Show your backup schedule interval, max saved versions, excluded names,\nprotected folder count, and right-click menu state.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &["lr config show", "lr config show --json"],
+    },
+    HelpSpec {
+        name: "config set",
+        group: "Settings",
+        short_usage: "config set <setting> ...",
+        usage: "lr config set <interval|max-versions|exclusions|auto-restore> ...",
+        summary: "Change a backup setting",
+        description: "Change one setting using one of the subcommands below.",
+        options: &[],
+        warning: Some(
+            "Lowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
+        ),
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            "lr config set interval 60",
+            "lr config set max-versions 5",
+            r#"lr config set exclusions "cache,temp""#,
+            r#"lr config set auto-restore "Saves" on"#,
+        ],
+    },
+    HelpSpec {
+        name: "config set interval",
+        group: "Settings",
+        short_usage: "config set interval <minutes>",
+        usage: "lr config set interval <minutes>",
+        summary: "Auto-backup every N min (1-44640)",
+        description: "Set the automatic backup interval in minutes (from 1 to 44640, up to\n31 days) and update the Windows background schedule.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            "lr config set interval 60",
+            "lr config set interval 1440",
+        ],
+    },
+    HelpSpec {
+        name: "config set max-versions",
+        group: "Settings",
+        short_usage: "config set max-versions <n>",
+        usage: "lr config set max-versions <n>",
+        summary: "Older versions to keep (1 or more)",
+        description: "Set how many older saved versions to keep for each protected folder\n(must be 1 or more; default is 2).",
+        options: &[],
+        warning: Some(
+            "Lowering max-versions permanently deletes the extra older versions of\neach folder at its next new backup.",
+        ),
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            "lr config set max-versions 5",
+            "lr config set max-versions 2",
+        ],
+    },
+    HelpSpec {
+        name: "config set exclusions",
+        group: "Settings",
+        short_usage: "config set exclusions <a,b,c>",
+        usage: "lr config set exclusions <a,b,c>",
+        summary: "Names to skip (\"\" to clear)",
+        description: "Set a comma-separated list of file or folder names that should be\nskipped when backing up. Pass \"\" to clear all exclusions.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            r#"lr config set exclusions "cache,temp,logs""#,
+            r#"lr config set exclusions """#,
+        ],
+    },
+    HelpSpec {
+        name: "config set auto-restore",
+        group: "Settings",
+        short_usage: "config set auto-restore <target> on|off",
+        usage: "lr config set auto-restore <target> on|off",
+        summary: "Auto-restore for one folder",
+        description: "Choose whether one protected folder is restored automatically when it\nis missing or empty on this PC (pass 'on' or 'off').",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            r#"lr config set auto-restore "Saves" on"#,
+            r#"lr config set auto-restore "C:\Games\MyGame\Saves" off"#,
+        ],
+    },
+    HelpSpec {
+        name: "config export",
+        group: "Settings",
+        short_usage: "config export <file>",
+        usage: "lr config export <file>",
+        summary: "Save settings and folder list",
+        description: "Write a copy of your current settings and protected folder list to a\nJSON file so you can back it up or copy it to another PC.",
+        options: &[],
+        warning: None,
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            r#"lr config export "C:\Temp\backup-list.json""#,
+            r#"lr config export "settings.json" --json"#,
+        ],
+    },
+    HelpSpec {
+        name: "config import",
+        group: "Settings",
+        short_usage: "config import <file>",
+        usage: "lr config import <file>",
+        summary: "Replace settings and folder list",
+        description: "Load settings and a protected folder list from a saved file. Updates\nthe Windows backup schedule if the interval changed.",
+        options: &[HelpOption {
+            flag: "--yes, -y",
+            description: "Skip confirmation prompt before replacing your list",
+        }],
+        warning: Some(
+            "Importing replaces your current settings and folder list with the file\ncontents (your backup files stay untouched). Passing --yes skips the\nconfirmation prompt.",
+        ),
+        good_to_know: None,
+        uses_target: false,
+        examples: &[
+            r#"lr config import "C:\Temp\backup-list.json""#,
+            r#"lr config import "C:\Temp\backup-list.json" --yes"#,
+        ],
+    },
+];
+
+fn find_help_spec(topic: &str) -> Option<&'static HelpSpec> {
+    let lower = topic.trim().to_ascii_lowercase();
+    HELP_COMMANDS
+        .iter()
+        .chain(HELP_SUBCOMMANDS.iter())
+        .find(|s| s.name == lower)
+}
+
+fn usage_for(name: &str) -> &'static str {
+    find_help_spec(name)
+        .map(|s| s.usage)
+        .unwrap_or("lr <command> [options]")
+}
+
+fn resolve_help_topic(tokens: &[&str], allow_fallback_first: bool) -> Result<Option<String>, String> {
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let joined = tokens
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if find_help_spec(&joined).is_some() {
+        return Ok(Some(joined));
+    }
+    if allow_fallback_first {
+        for len in (1..tokens.len()).rev() {
+            let prefix = tokens[..len]
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if find_help_spec(&prefix).is_some() {
+                return Ok(Some(prefix));
+            }
+        }
+    }
+    if tokens.len() == 1 {
+        Err(format!(
+            "Unknown command '{}'. Run 'lr help' for available commands.",
+            tokens[0]
+        ))
+    } else {
+        Err(format!("Usage: {}", usage_for("help")))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedCommand {
+    Help {
+        topic: Option<String>,
+        json: bool,
+    },
+    Version {
+        json: bool,
+    },
+    Status {
+        json: bool,
+    },
+    List {
+        json: bool,
+        quiet: bool,
+    },
+    Restore {
+        target: Option<String>,
+        all: bool,
+        yes: bool,
+        json: bool,
+        quiet: bool,
+    },
+    Versions {
+        target: String,
+        json: bool,
+    },
+    VersionsRestore {
+        target: String,
+        version_id: String,
+        yes: bool,
+        json: bool,
+    },
+    Log {
+        tail: usize,
+        json: bool,
+        quiet: bool,
+    },
+    Add {
+        path: String,
+        sync_now: bool,
+        auto_restore: bool,
+        json: bool,
+        quiet: bool,
+    },
+    Remove {
+        target: String,
+        delete_backup: bool,
+        yes: bool,
+        json: bool,
+    },
+    Sync {
+        target: Option<String>,
+        force: bool,
+        json: bool,
+        quiet: bool,
+    },
+    Repair {
+        target: String,
+        new_path: String,
+        json: bool,
+    },
+    ConfigShow {
+        json: bool,
+    },
+    ConfigSetInterval {
+        minutes: i32,
+        json: bool,
+    },
+    ConfigSetMaxVersions {
+        n: i32,
+        json: bool,
+    },
+    ConfigSetExclusions {
+        names: Vec<String>,
+        json: bool,
+    },
+    ConfigSetAutoRestore {
+        target: String,
+        enabled: bool,
+        json: bool,
+    },
+    ConfigExport {
+        file: String,
+        json: bool,
+    },
+    ConfigImport {
+        file: String,
+        yes: bool,
+        json: bool,
+    },
+    Scan {
+        add: bool,
+        yes: bool,
+        json: bool,
+        quiet: bool,
+    },
+    Init {
+        folder: String,
+        direct: bool,
+        no_schedule: bool,
+        no_rightclick: bool,
+        yes: bool,
+        json: bool,
+    },
+}
+
+/// Pure argument parser for all CLI commands (zero filesystem or OS side effects).
+/// Used both by `cli::run` and by automated tests that verify every help example.
+fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, (String, i32, bool)> {
     // First scan for global flags (`--json`, `--quiet`/`-q`, `--yes`/`-y`, `--help`/`-h`,
     // `--version`/`-V`) before any `--` separator so `--json` works in any position.
     let mut json = false;
@@ -490,47 +1216,52 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 
-    // Separate leading `--` if any for command dispatch
     let cmd_tokens: Vec<&str> = filtered.iter().map(|s| s.as_str()).collect();
 
     if want_help {
-        let topic = cmd_tokens
-            .iter()
-            .copied()
-            .find(|t| *t != "--" && !t.starts_with('-'));
-        return cmd_help(topic, json);
+        let mut topic_tokens = Vec::new();
+        for &t in &cmd_tokens {
+            if t == "--" {
+                break;
+            }
+            if !t.starts_with('-') {
+                topic_tokens.push(t);
+            }
+        }
+        let topic = resolve_help_topic(&topic_tokens, true)
+            .map_err(|msg| (msg, EXIT_USAGE, json))?;
+        return Ok(ParsedCommand::Help { topic, json });
     }
 
     if want_version {
         let extra = cmd_tokens
             .iter()
             .copied()
-            .filter(|t| *t != "--" && *t != "version")
-            .next();
+            .find(|t| *t != "--" && *t != "version");
         if let Some(tok) = extra {
-            return emit_error(
-                &format!("Unexpected argument '{}' with --version.", tok),
+            return Err((
+                format!("Unexpected argument '{}' with --version.", tok),
                 EXIT_USAGE,
                 json,
-            );
+            ));
         }
-        return cmd_version(json);
+        return Ok(ParsedCommand::Version { json });
     }
 
     let Some(&cmd) = cmd_tokens.first() else {
-        return emit_error(
-            "No command provided. Run 'lr help' for available commands.",
+        return Err((
+            "No command provided. Run 'lr help' for available commands.".into(),
             EXIT_USAGE,
             json,
-        );
+        ));
     };
 
     if cmd.starts_with('-') {
-        return emit_error(
-            &format!("Unknown option '{}'. Run 'lr help' for available options.", cmd),
+        return Err((
+            format!("Unknown option '{}'. Run 'lr help' for available options.", cmd),
             EXIT_USAGE,
             json,
-        );
+        ));
     }
 
     let rest = &cmd_tokens[1..];
@@ -542,54 +1273,54 @@ pub fn run(args: &[String]) -> i32 {
                     continue;
                 }
                 if t.starts_with('-') {
-                    return emit_error(
-                        &format!("Unknown option '{}' for 'help'.", t),
+                    return Err((
+                        format!("Unknown option '{}' for 'help'.", t),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 }
                 pos.push(t);
             }
-            if pos.len() > 1 {
-                return emit_error("Usage: lr help [command]", EXIT_USAGE, json);
-            }
-            cmd_help(pos.first().copied(), json)
+            let topic = resolve_help_topic(&pos, false).map_err(|msg| (msg, EXIT_USAGE, json))?;
+            Ok(ParsedCommand::Help { topic, json })
         }
         "version" => {
             if let Some(&bad) = rest.first() {
-                return emit_error(
-                    &format!("Unexpected argument '{}' for 'version'.", bad),
+                return Err((
+                    format!("Unexpected argument '{}' for 'version'.", bad),
                     EXIT_USAGE,
                     json,
-                );
+                ));
             }
-            cmd_version(json)
+            Ok(ParsedCommand::Version { json })
         }
         "status" => {
             if let Some(&bad) = rest.first() {
-                return emit_error(
-                    &format!("Unexpected argument '{}' for 'status'. Usage: lr status [--json]", bad),
+                return Err((
+                    format!(
+                        "Unexpected argument '{}' for 'status'. Usage: {}",
+                        bad,
+                        usage_for("status")
+                    ),
                     EXIT_USAGE,
                     json,
-                );
+                ));
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_status(json)
+            Ok(ParsedCommand::Status { json })
         }
         "list" => {
             if let Some(&bad) = rest.first() {
-                return emit_error(
-                    &format!("Unexpected argument '{}' for 'list'. Usage: lr list [--json]", bad),
+                return Err((
+                    format!(
+                        "Unexpected argument '{}' for 'list'. Usage: {}",
+                        bad,
+                        usage_for("list")
+                    ),
                     EXIT_USAGE,
                     json,
-                );
+                ));
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_list(json, quiet)
+            Ok(ParsedCommand::List { json, quiet })
         }
         "restore" => {
             let mut all = false;
@@ -603,29 +1334,33 @@ pub fn run(args: &[String]) -> i32 {
                 if !dd && t == "--all" {
                     all = true;
                 } else if !dd && t.starts_with('-') {
-                    return emit_error(
-                        &format!(
-                            "Unknown option '{}' for 'restore'. Usage: lr restore <target> | --all [--yes] [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'restore'. Usage: {}",
+                            t,
+                            usage_for("restore")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 } else {
                     pos.push(t);
                 }
             }
             if (all && !pos.is_empty()) || (!all && pos.len() != 1) {
-                return emit_error(
-                    "Usage: lr restore <target> | --all [--yes] [--json]",
+                return Err((
+                    format!("Usage: {}", usage_for("restore")),
                     EXIT_USAGE,
                     json,
-                );
+                ));
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_restore(pos.first().copied(), all, yes, json, quiet)
+            Ok(ParsedCommand::Restore {
+                target: pos.first().map(|s| (*s).to_string()),
+                all,
+                yes,
+                json,
+                quiet,
+            })
         }
         "versions" => {
             // Note: a customer may have a protected folder literally named `restore`.
@@ -639,41 +1374,44 @@ pub fn run(args: &[String]) -> i32 {
                     continue;
                 }
                 if !dd && t.starts_with('-') {
-                    return emit_error(
-                        &format!(
-                            "Unknown option '{}' for 'versions'. Usage: lr versions <target> | lr versions restore <target> <id> [--yes] [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'versions'. Usage: {}",
+                            t,
+                            usage_for("versions")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 }
                 pos.push((t, dd));
             }
             if pos.len() == 1 {
-                if let Err(code) = require_home(json) {
-                    return code;
-                }
-                return cmd_versions(pos[0].0, json);
+                return Ok(ParsedCommand::Versions {
+                    target: pos[0].0.to_string(),
+                    json,
+                });
             }
             if pos.len() >= 2 && pos[0].0 == "restore" && !pos[0].1 {
                 if pos.len() != 3 {
-                    return emit_error(
-                        "Usage: lr versions restore <target> <id> [--yes] [--json]",
+                    return Err((
+                        format!("Usage: {}", usage_for("versions restore")),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 }
-                if let Err(code) = require_home(json) {
-                    return code;
-                }
-                return cmd_versions_restore(pos[1].0, pos[2].0, yes, json);
+                return Ok(ParsedCommand::VersionsRestore {
+                    target: pos[1].0.to_string(),
+                    version_id: pos[2].0.to_string(),
+                    yes,
+                    json,
+                });
             }
-            emit_error(
-                "Usage: lr versions <target> | lr versions restore <target> <id> [--yes] [--json]",
+            Err((
+                format!("Usage: {}", usage_for("versions")),
                 EXIT_USAGE,
                 json,
-            )
+            ))
         }
         "log" => {
             let mut tail: usize = 30;
@@ -682,20 +1420,23 @@ pub fn run(args: &[String]) -> i32 {
                 let t = rest[i];
                 if t == "--tail" {
                     let Some(&val) = rest.get(i + 1) else {
-                        return emit_error(
-                            "Missing value for --tail. Usage: lr log [--tail N] [--json]",
+                        return Err((
+                            format!("Missing value for --tail. Usage: {}", usage_for("log")),
                             EXIT_USAGE,
                             json,
-                        );
+                        ));
                     };
                     match parse_positive_usize(val) {
                         Some(n) => tail = n,
                         None => {
-                            return emit_error(
-                                &format!("Invalid --tail value '{}' (must be a positive integer).", val),
+                            return Err((
+                                format!(
+                                    "Invalid --tail value '{}' (must be a positive integer).",
+                                    val
+                                ),
                                 EXIT_USAGE,
                                 json,
-                            );
+                            ));
                         }
                     }
                     i += 2;
@@ -703,32 +1444,40 @@ pub fn run(args: &[String]) -> i32 {
                     match parse_positive_usize(val) {
                         Some(n) => tail = n,
                         None => {
-                            return emit_error(
-                                &format!("Invalid --tail value '{}' (must be a positive integer).", val),
+                            return Err((
+                                format!(
+                                    "Invalid --tail value '{}' (must be a positive integer).",
+                                    val
+                                ),
                                 EXIT_USAGE,
                                 json,
-                            );
+                            ));
                         }
                     }
                     i += 1;
                 } else if t.starts_with('-') {
-                    return emit_error(
-                        &format!("Unknown option '{}' for 'log'. Usage: lr log [--tail N] [--json]", t),
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'log'. Usage: {}",
+                            t,
+                            usage_for("log")
+                        ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 } else {
-                    return emit_error(
-                        &format!("Unexpected argument '{}' for 'log'. Usage: lr log [--tail N] [--json]", t),
+                    return Err((
+                        format!(
+                            "Unexpected argument '{}' for 'log'. Usage: {}",
+                            t,
+                            usage_for("log")
+                        ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 }
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_log(tail, json, quiet)
+            Ok(ParsedCommand::Log { tail, json, quiet })
         }
         "add" => {
             let mut no_sync = false;
@@ -745,29 +1494,29 @@ pub fn run(args: &[String]) -> i32 {
                 } else if !dd && t == "--no-ar" {
                     no_ar = true;
                 } else if !dd && t.starts_with('-') {
-                    return emit_error(
-                        &format!(
-                            "Unknown option '{}' for 'add'. Usage: lr add <path> [--no-sync] [--no-ar] [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'add'. Usage: {}",
+                            t,
+                            usage_for("add")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 } else {
                     pos.push(t);
                 }
             }
             if pos.len() != 1 {
-                return emit_error(
-                    "Usage: lr add <path> [--no-sync] [--no-ar] [--json]",
-                    EXIT_USAGE,
-                    json,
-                );
+                return Err((format!("Usage: {}", usage_for("add")), EXIT_USAGE, json));
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_add(pos[0], !no_sync, !no_ar, json, quiet)
+            Ok(ParsedCommand::Add {
+                path: pos[0].to_string(),
+                sync_now: !no_sync,
+                auto_restore: !no_ar,
+                json,
+                quiet,
+            })
         }
         "remove" => {
             let mut delete_backup = false;
@@ -781,29 +1530,32 @@ pub fn run(args: &[String]) -> i32 {
                 if !dd && t == "--delete-backup" {
                     delete_backup = true;
                 } else if !dd && t.starts_with('-') {
-                    return emit_error(
-                        &format!(
-                            "Unknown option '{}' for 'remove'. Usage: lr remove <target> [--delete-backup] [--yes] [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'remove'. Usage: {}",
+                            t,
+                            usage_for("remove")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 } else {
                     pos.push(t);
                 }
             }
             if pos.len() != 1 {
-                return emit_error(
-                    "Usage: lr remove <target> [--delete-backup] [--yes] [--json]",
+                return Err((
+                    format!("Usage: {}", usage_for("remove")),
                     EXIT_USAGE,
                     json,
-                );
+                ));
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_remove(pos[0], delete_backup, yes, json)
+            Ok(ParsedCommand::Remove {
+                target: pos[0].to_string(),
+                delete_backup,
+                yes,
+                json,
+            })
         }
         "sync" => {
             let mut force = false;
@@ -817,29 +1569,28 @@ pub fn run(args: &[String]) -> i32 {
                 if !dd && t == "--force" {
                     force = true;
                 } else if !dd && t.starts_with('-') {
-                    return emit_error(
-                        &format!(
-                            "Unknown option '{}' for 'sync'. Usage: lr sync [target] [--force] [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'sync'. Usage: {}",
+                            t,
+                            usage_for("sync")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 } else {
                     pos.push(t);
                 }
             }
             if pos.len() > 1 {
-                return emit_error(
-                    "Usage: lr sync [target] [--force] [--json]",
-                    EXIT_USAGE,
-                    json,
-                );
+                return Err((format!("Usage: {}", usage_for("sync")), EXIT_USAGE, json));
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_sync(pos.first().copied(), force, json, quiet)
+            Ok(ParsedCommand::Sync {
+                target: pos.first().map(|s| (*s).to_string()),
+                force,
+                json,
+                quiet,
+            })
         }
         "repair" => {
             let mut pos = Vec::new();
@@ -850,142 +1601,137 @@ pub fn run(args: &[String]) -> i32 {
                     continue;
                 }
                 if !dd && t.starts_with('-') {
-                    return emit_error(
-                        &format!(
-                            "Unknown option '{}' for 'repair'. Usage: lr repair <target> <new-path> [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'repair'. Usage: {}",
+                            t,
+                            usage_for("repair")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 }
                 pos.push(t);
             }
             if pos.len() != 2 {
-                return emit_error(
-                    "Usage: lr repair <target> <new-path> [--json]",
+                return Err((
+                    format!("Usage: {}", usage_for("repair")),
                     EXIT_USAGE,
                     json,
-                );
+                ));
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            cmd_repair(pos[0], pos[1], json)
+            Ok(ParsedCommand::Repair {
+                target: pos[0].to_string(),
+                new_path: pos[1].to_string(),
+                json,
+            })
         }
         "config" => {
             let Some(&sub) = rest.first() else {
-                return emit_error(
-                    "Usage: lr config <show|set|export|import> ... [--json]",
+                return Err((
+                    format!("Usage: {}", usage_for("config")),
                     EXIT_USAGE,
                     json,
-                );
+                ));
             };
             let sub_rest = &rest[1..];
             match sub {
                 "show" => {
                     if let Some(&bad) = sub_rest.first() {
-                        return emit_error(
-                            &format!(
-                                "Unexpected argument '{}' for 'config show'. Usage: lr config show [--json]",
-                                bad
+                        return Err((
+                            format!(
+                                "Unexpected argument '{}' for 'config show'. Usage: {}",
+                                bad,
+                                usage_for("config show")
                             ),
                             EXIT_USAGE,
                             json,
-                        );
+                        ));
                     }
-                    if let Err(code) = require_home(json) {
-                        return code;
-                    }
-                    cmd_config_show(json)
+                    Ok(ParsedCommand::ConfigShow { json })
                 }
                 "set" => {
                     let Some(&key) = sub_rest.first() else {
-                        return emit_error(
-                            "Usage: lr config set <interval|max-versions|exclusions|auto-restore> ...",
+                        return Err((
+                            format!("Usage: {}", usage_for("config set")),
                             EXIT_USAGE,
                             json,
-                        );
+                        ));
                     };
                     let key_rest = &sub_rest[1..];
                     match key {
                         "interval" => {
                             if key_rest.len() != 1 {
-                                return emit_error(
-                                    "Usage: lr config set interval <minutes> [--json]",
+                                return Err((
+                                    format!("Usage: {}", usage_for("config set interval")),
                                     EXIT_USAGE,
                                     json,
-                                );
+                                ));
                             }
                             let Ok(mins) = key_rest[0].trim().parse::<i32>() else {
-                                return emit_error(
-                                    &format!(
+                                return Err((
+                                    format!(
                                         "Invalid interval '{}' (must be an integer from 1 to 44640).",
                                         key_rest[0]
                                     ),
                                     EXIT_USAGE,
                                     json,
-                                );
+                                ));
                             };
                             if !(1..=44640).contains(&mins) {
-                                return emit_error(
-                                    "Interval must be between 1 and 44640 minutes (31 days max).",
+                                return Err((
+                                    "Interval must be between 1 and 44640 minutes (31 days max)."
+                                        .into(),
                                     EXIT_USAGE,
                                     json,
-                                );
+                                ));
                             }
-                            if let Err(code) = require_home(json) {
-                                return code;
-                            }
-                            cmd_config_set_interval(mins, json)
+                            Ok(ParsedCommand::ConfigSetInterval {
+                                minutes: mins,
+                                json,
+                            })
                         }
                         "max-versions" => {
                             if key_rest.len() != 1 {
-                                return emit_error(
-                                    "Usage: lr config set max-versions <n> [--json]",
+                                return Err((
+                                    format!("Usage: {}", usage_for("config set max-versions")),
                                     EXIT_USAGE,
                                     json,
-                                );
+                                ));
                             }
                             let Ok(n) = key_rest[0].trim().parse::<i32>() else {
-                                return emit_error(
-                                    &format!(
+                                return Err((
+                                    format!(
                                         "Invalid max-versions '{}' (must be an integer >= 1).",
                                         key_rest[0]
                                     ),
                                     EXIT_USAGE,
                                     json,
-                                );
+                                ));
                             };
                             if n < 1 {
-                                return emit_error(
-                                    "Max versions must be 1 or more.",
+                                return Err((
+                                    "Max versions must be 1 or more.".into(),
                                     EXIT_USAGE,
                                     json,
-                                );
+                                ));
                             }
-                            if let Err(code) = require_home(json) {
-                                return code;
-                            }
-                            cmd_config_set_max_versions(n, json)
+                            Ok(ParsedCommand::ConfigSetMaxVersions { n, json })
                         }
                         "exclusions" => {
                             if key_rest.len() != 1 {
-                                return emit_error(
-                                    "Usage: lr config set exclusions <a,b,c> [--json]",
+                                return Err((
+                                    format!("Usage: {}", usage_for("config set exclusions")),
                                     EXIT_USAGE,
                                     json,
-                                );
-                            }
-                            if let Err(code) = require_home(json) {
-                                return code;
+                                ));
                             }
                             let names: Vec<String> = key_rest[0]
                                 .split(',')
                                 .map(|s| s.trim().to_string())
                                 .filter(|s| !s.is_empty())
                                 .collect();
-                            cmd_config_set_exclusions(names, json)
+                            Ok(ParsedCommand::ConfigSetExclusions { names, json })
                         }
                         "auto-restore" => {
                             let mut pos = Vec::new();
@@ -996,51 +1742,53 @@ pub fn run(args: &[String]) -> i32 {
                                     continue;
                                 }
                                 if !dd && t.starts_with('-') {
-                                    return emit_error(
-                                        &format!(
-                                            "Unknown option '{}' for 'config set auto-restore'. Usage: lr config set auto-restore <target> on|off [--json]",
-                                            t
+                                    return Err((
+                                        format!(
+                                            "Unknown option '{}' for 'config set auto-restore'. Usage: {}",
+                                            t,
+                                            usage_for("config set auto-restore")
                                         ),
                                         EXIT_USAGE,
                                         json,
-                                    );
+                                    ));
                                 }
                                 pos.push(t);
                             }
                             if pos.len() != 2 {
-                                return emit_error(
-                                    "Usage: lr config set auto-restore <target> on|off [--json]",
+                                return Err((
+                                    format!("Usage: {}", usage_for("config set auto-restore")),
                                     EXIT_USAGE,
                                     json,
-                                );
+                                ));
                             }
                             let enabled = match pos[1].to_ascii_lowercase().as_str() {
                                 "on" => true,
                                 "off" => false,
                                 other => {
-                                    return emit_error(
-                                        &format!(
+                                    return Err((
+                                        format!(
                                             "Invalid value '{}' for auto-restore (expected 'on' or 'off').",
                                             other
                                         ),
                                         EXIT_USAGE,
                                         json,
-                                    );
+                                    ));
                                 }
                             };
-                            if let Err(code) = require_home(json) {
-                                return code;
-                            }
-                            cmd_config_set_auto_restore(pos[0], enabled, json)
+                            Ok(ParsedCommand::ConfigSetAutoRestore {
+                                target: pos[0].to_string(),
+                                enabled,
+                                json,
+                            })
                         }
-                        other => emit_error(
-                            &format!(
+                        other => Err((
+                            format!(
                                 "Unknown config setting '{}'. Expected: interval, max-versions, exclusions, auto-restore.",
                                 other
                             ),
                             EXIT_USAGE,
                             json,
-                        ),
+                        )),
                     }
                 }
                 "export" => {
@@ -1052,28 +1800,29 @@ pub fn run(args: &[String]) -> i32 {
                             continue;
                         }
                         if !dd && t.starts_with('-') {
-                            return emit_error(
-                                &format!(
-                                    "Unknown option '{}' for 'config export'. Usage: lr config export <file> [--json]",
-                                    t
+                            return Err((
+                                format!(
+                                    "Unknown option '{}' for 'config export'. Usage: {}",
+                                    t,
+                                    usage_for("config export")
                                 ),
                                 EXIT_USAGE,
                                 json,
-                            );
+                            ));
                         }
                         pos.push(t);
                     }
                     if pos.len() != 1 {
-                        return emit_error(
-                            "Usage: lr config export <file> [--json]",
+                        return Err((
+                            format!("Usage: {}", usage_for("config export")),
                             EXIT_USAGE,
                             json,
-                        );
+                        ));
                     }
-                    if let Err(code) = require_home(json) {
-                        return code;
-                    }
-                    cmd_config_export(pos[0], json)
+                    Ok(ParsedCommand::ConfigExport {
+                        file: pos[0].to_string(),
+                        json,
+                    })
                 }
                 "import" => {
                     let mut pos = Vec::new();
@@ -1084,37 +1833,40 @@ pub fn run(args: &[String]) -> i32 {
                             continue;
                         }
                         if !dd && t.starts_with('-') {
-                            return emit_error(
-                                &format!(
-                                    "Unknown option '{}' for 'config import'. Usage: lr config import <file> [--yes] [--json]",
-                                    t
+                            return Err((
+                                format!(
+                                    "Unknown option '{}' for 'config import'. Usage: {}",
+                                    t,
+                                    usage_for("config import")
                                 ),
                                 EXIT_USAGE,
                                 json,
-                            );
+                            ));
                         }
                         pos.push(t);
                     }
                     if pos.len() != 1 {
-                        return emit_error(
-                            "Usage: lr config import <file> [--yes] [--json]",
+                        return Err((
+                            format!("Usage: {}", usage_for("config import")),
                             EXIT_USAGE,
                             json,
-                        );
+                        ));
                     }
-                    if let Err(code) = require_home(json) {
-                        return code;
-                    }
-                    cmd_config_import(pos[0], yes, json)
+                    Ok(ParsedCommand::ConfigImport {
+                        file: pos[0].to_string(),
+                        yes,
+                        json,
+                    })
                 }
-                other => emit_error(
-                    &format!(
-                        "Unknown config subcommand '{}'. Usage: lr config <show|set|export|import>",
-                        other
+                other => Err((
+                    format!(
+                        "Unknown config subcommand '{}'. Usage: {}",
+                        other,
+                        usage_for("config")
                     ),
                     EXIT_USAGE,
                     json,
-                ),
+                )),
             }
         }
         "scan" => {
@@ -1123,24 +1875,23 @@ pub fn run(args: &[String]) -> i32 {
                 if t == "--add" {
                     add = true;
                 } else {
-                    return emit_error(
-                        &format!(
-                            "Unexpected argument '{}' for 'scan'. Usage: lr scan [--add] [--yes] [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unexpected argument '{}' for 'scan'. Usage: {}",
+                            t,
+                            usage_for("scan")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 }
             }
-            if let Err(code) = require_home(json) {
-                return code;
-            }
-            if add {
-                cmd_scan_add(yes, json, quiet)
-            } else {
-                cmd_scan(json)
-            }
+            Ok(ParsedCommand::Scan {
+                add,
+                yes,
+                json,
+                quiet,
+            })
         }
         "init" => {
             let mut direct = false;
@@ -1160,32 +1911,212 @@ pub fn run(args: &[String]) -> i32 {
                 } else if !dd && t == "--no-rightclick" {
                     no_rightclick = true;
                 } else if !dd && t.starts_with('-') {
-                    return emit_error(
-                        &format!(
-                            "Unknown option '{}' for 'init'. Usage: lr init <folder> [--direct] [--no-schedule] [--no-rightclick] [--yes] [--json]",
-                            t
+                    return Err((
+                        format!(
+                            "Unknown option '{}' for 'init'. Usage: {}",
+                            t,
+                            usage_for("init")
                         ),
                         EXIT_USAGE,
                         json,
-                    );
+                    ));
                 } else {
                     pos.push(t);
                 }
             }
             if pos.len() != 1 {
-                return emit_error(
-                    "Usage: lr init <folder> [--direct] [--no-schedule] [--no-rightclick] [--yes] [--json]",
-                    EXIT_USAGE,
-                    json,
-                );
+                return Err((format!("Usage: {}", usage_for("init")), EXIT_USAGE, json));
             }
-            cmd_init(pos[0], direct, no_schedule, no_rightclick, yes, json)
+            Ok(ParsedCommand::Init {
+                folder: pos[0].to_string(),
+                direct,
+                no_schedule,
+                no_rightclick,
+                yes,
+                json,
+            })
         }
-        other => emit_error(
-            &format!("Unknown command '{}'. Run 'lr help' for available commands.", other),
+        other => Err((
+            format!(
+                "Unknown command '{}'. Run 'lr help' for available commands.",
+                other
+            ),
             EXIT_USAGE,
             json,
-        ),
+        )),
+    }
+}
+
+/// Entry point for CLI commands (`args` excludes `argv[0]`). Returns the process exit code.
+pub fn run(args: &[String]) -> i32 {
+    let parsed = match parse_cli_args(args) {
+        Ok(cmd) => cmd,
+        Err((msg, code, json)) => return emit_error(&msg, code, json),
+    };
+
+    match parsed {
+        ParsedCommand::Help { topic, json } => cmd_help(topic.as_deref(), json),
+        ParsedCommand::Version { json } => cmd_version(json),
+        ParsedCommand::Status { json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_status(json)
+        }
+        ParsedCommand::List { json, quiet } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_list(json, quiet)
+        }
+        ParsedCommand::Restore {
+            target,
+            all,
+            yes,
+            json,
+            quiet,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_restore(target.as_deref(), all, yes, json, quiet)
+        }
+        ParsedCommand::Versions { target, json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_versions(&target, json)
+        }
+        ParsedCommand::VersionsRestore {
+            target,
+            version_id,
+            yes,
+            json,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_versions_restore(&target, &version_id, yes, json)
+        }
+        ParsedCommand::Log { tail, json, quiet } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_log(tail, json, quiet)
+        }
+        ParsedCommand::Add {
+            path,
+            sync_now,
+            auto_restore,
+            json,
+            quiet,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_add(&path, sync_now, auto_restore, json, quiet)
+        }
+        ParsedCommand::Remove {
+            target,
+            delete_backup,
+            yes,
+            json,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_remove(&target, delete_backup, yes, json)
+        }
+        ParsedCommand::Sync {
+            target,
+            force,
+            json,
+            quiet,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_sync(target.as_deref(), force, json, quiet)
+        }
+        ParsedCommand::Repair {
+            target,
+            new_path,
+            json,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_repair(&target, &new_path, json)
+        }
+        ParsedCommand::ConfigShow { json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_config_show(json)
+        }
+        ParsedCommand::ConfigSetInterval { minutes, json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_config_set_interval(minutes, json)
+        }
+        ParsedCommand::ConfigSetMaxVersions { n, json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_config_set_max_versions(n, json)
+        }
+        ParsedCommand::ConfigSetExclusions { names, json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_config_set_exclusions(names, json)
+        }
+        ParsedCommand::ConfigSetAutoRestore {
+            target,
+            enabled,
+            json,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_config_set_auto_restore(&target, enabled, json)
+        }
+        ParsedCommand::ConfigExport { file, json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_config_export(&file, json)
+        }
+        ParsedCommand::ConfigImport { file, yes, json } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_config_import(&file, yes, json)
+        }
+        ParsedCommand::Scan {
+            add,
+            yes,
+            json,
+            quiet,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            if add {
+                cmd_scan_add(yes, json, quiet)
+            } else {
+                cmd_scan(json)
+            }
+        }
+        ParsedCommand::Init {
+            folder,
+            direct,
+            no_schedule,
+            no_rightclick,
+            yes,
+            json,
+        } => cmd_init(&folder, direct, no_schedule, no_rightclick, yes, json),
     }
 }
 
@@ -1209,122 +2140,223 @@ fn cmd_version(json: bool) -> i32 {
     EXIT_OK
 }
 
-fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
-    let commands = vec![
-        JsonHelpCommand {
-            name: "status",
-            usage: "lr status [--json]",
-            summary: "Show health, home folder, folder counts, waiting folders, and last sync",
+fn spec_to_json(spec: &HelpSpec, include_subs: bool) -> JsonHelpCommand {
+    let subcommands = if include_subs {
+        let prefix = format!("{} ", spec.name);
+        HELP_SUBCOMMANDS
+            .iter()
+            .filter(|s| s.name.starts_with(&prefix))
+            .map(|s| spec_to_json(s, false))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    JsonHelpCommand {
+        name: spec.name,
+        group: spec.group,
+        usage: spec.usage,
+        summary: spec.summary,
+        description: spec.description,
+        options: spec
+            .options
+            .iter()
+            .map(|o| JsonHelpOption {
+                flag: o.flag,
+                description: o.description,
+            })
+            .collect(),
+        warning: spec.warning,
+        good_to_know: spec.good_to_know,
+        target_help: if spec.uses_target {
+            Some(TARGET_HELP)
+        } else {
+            None
         },
-        JsonHelpCommand {
-            name: "list",
-            usage: "lr list [--json]",
-            summary: "List configured folders with backup size, age, version count, and waiting state",
-        },
-        JsonHelpCommand {
-            name: "add",
-            usage: "lr add <path> [--no-sync] [--no-ar]",
-            summary: "Protect a folder and optionally back it up immediately",
-        },
-        JsonHelpCommand {
-            name: "remove",
-            usage: "lr remove <target> [--delete-backup]",
-            summary: "Stop protecting a folder (local files stay; backup kept unless --delete-backup)",
-        },
-        JsonHelpCommand {
-            name: "sync",
-            usage: "lr sync [target] [--force]",
-            summary: "Back up all protected folders, or one folder",
-        },
-        JsonHelpCommand {
-            name: "restore",
-            usage: "lr restore <target> | --all",
-            summary: "Restore the latest backup for one folder or all folders",
-        },
-        JsonHelpCommand {
-            name: "versions",
-            usage: "lr versions <target> | restore <target> <id>",
-            summary: "List saved snapshot versions or restore one version",
-        },
-        JsonHelpCommand {
-            name: "scan",
-            usage: "lr scan [--add]",
-            summary: "Scan the PC for unprotected game save folders (optionally add & back up)",
-        },
-        JsonHelpCommand {
-            name: "repair",
-            usage: "lr repair <target> <new-path>",
-            summary: "Point a moved or missing folder to its new path",
-        },
-        JsonHelpCommand {
-            name: "log",
-            usage: "lr log [--tail N] [--json]",
-            summary: "Show the last N lines of sync.log (default 30)",
-        },
-        JsonHelpCommand {
-            name: "config",
-            usage: "lr config <show|set|export|import>",
-            summary: "Show, update, export, or import configuration settings",
-        },
-        JsonHelpCommand {
-            name: "init",
-            usage: "lr init <folder> [--direct] [--no-schedule] [--no-rightclick]",
-            summary: "Initialize a new cloud backup home or reconnect an existing one",
-        },
-        JsonHelpCommand {
-            name: "help",
-            usage: "lr help [command]",
-            summary: "Show help for all commands or one command",
-        },
-        JsonHelpCommand {
-            name: "version",
-            usage: "lr version [--json]",
-            summary: "Show application version",
-        },
-    ];
+        examples: spec.examples.to_vec(),
+        subcommands,
+    }
+}
 
+fn push_help_entry_line(out: &mut String, label: &str, summary: &str, col_width: usize) {
+    if label.len() < col_width {
+        out.push_str(&format!("  {:<width$}{}\n", label, summary, width = col_width));
+    } else {
+        out.push_str(&format!("  {}  {}\n", label, summary));
+    }
+}
+
+fn push_help_entry_options(out: &mut String, options: &[HelpOption]) {
+    for opt in options {
+        out.push_str(&format!("    {:<16} {}\n", opt.flag, opt.description));
+    }
+}
+
+fn render_main_help() -> String {
+    let mut out = String::new();
+    out.push_str(APP_TAGLINE);
+    out.push('\n');
+    out.push_str(BACKUP_FOLDER_NOTE);
+    out.push_str("\n\nFirst steps:\n");
+    for (cmd, desc) in FIRST_STEPS {
+        out.push_str(&format!("  {:<33} {}\n", cmd, desc));
+    }
+    out.push_str("\nUsage: lr <command> [options]\n");
+    for &group in HELP_GROUPS {
+        out.push_str(&format!("\n{}:\n", group));
+        for spec in HELP_COMMANDS.iter().filter(|s| s.group == group) {
+            if spec.name == "config" {
+                // List every concrete config subcommand directly from HELP_SUBCOMMANDS (one source).
+                for sub in HELP_SUBCOMMANDS
+                    .iter()
+                    .filter(|s| s.name.starts_with("config ") && s.name != "config set")
+                {
+                    push_help_entry_line(&mut out, sub.short_usage, sub.summary, 30);
+                    push_help_entry_options(&mut out, sub.options);
+                }
+                continue;
+            }
+            push_help_entry_line(&mut out, spec.short_usage, spec.summary, 30);
+            if spec.name == "versions" {
+                // Show `versions restore` and its options directly under `versions`.
+                for sub in HELP_SUBCOMMANDS
+                    .iter()
+                    .filter(|s| s.name.starts_with("versions "))
+                {
+                    push_help_entry_line(&mut out, sub.short_usage, sub.summary, 30);
+                    push_help_entry_options(&mut out, sub.options);
+                }
+            } else {
+                push_help_entry_options(&mut out, spec.options);
+            }
+        }
+    }
+    out.push_str("\nGeneral options:\n");
+    for opt in GLOBAL_OPTIONS {
+        out.push_str(&format!("  {:<15} {}\n", opt.flag, opt.description));
+    }
+    out.push_str("\nExit codes:\n");
+    for (code, meaning) in EXIT_CODES {
+        out.push_str(&format!("  {}  {}\n", code, meaning));
+    }
+    out.push_str(
+        "\nRun 'lr help <command>' (or 'lr <command> --help') for details and examples.\n",
+    );
+    out
+}
+
+fn render_topic_help(spec: &HelpSpec) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("lr {} - {}\n\n", spec.name, spec.summary));
+    out.push_str(&format!("Usage:\n  {}\n\n", spec.usage));
+    out.push_str(spec.description);
+    out.push('\n');
+
+    // Render subcommands dynamically from HELP_SUBCOMMANDS (single source of truth).
+    if spec.name == "config" || spec.name == "config set" {
+        out.push_str("\nSubcommands:\n");
+        for sub in HELP_SUBCOMMANDS.iter().filter(|s| {
+            if spec.name == "config" {
+                s.name.starts_with("config ") && s.name != "config set"
+            } else {
+                s.name.starts_with("config set ")
+            }
+        }) {
+            push_help_entry_line(&mut out, sub.usage, sub.summary, 35);
+        }
+    }
+
+    if !spec.options.is_empty() {
+        out.push_str("\nOptions:\n");
+        for opt in spec.options {
+            out.push_str(&format!("  {:<17} {}\n", opt.flag, opt.description));
+        }
+    }
+
+    if let Some(warn) = spec.warning {
+        out.push_str("\nWarning:\n");
+        for line in warn.lines() {
+            out.push_str(&format!("  {}\n", line));
+        }
+    }
+
+    if let Some(note) = spec.good_to_know {
+        out.push_str("\nGood to know:\n");
+        for line in note.lines() {
+            out.push_str(&format!("  {}\n", line));
+        }
+    }
+
+    if spec.uses_target {
+        out.push_str("\nTarget:\n");
+        for line in TARGET_HELP.lines() {
+            out.push_str(&format!("  {}\n", line));
+        }
+    }
+
+    out.push_str("\nExamples:\n");
+    for ex in spec.examples {
+        out.push_str(&format!("  {}\n", ex));
+    }
+    out.push_str("\nAlso accepts --json, --quiet (-q), and --help (-h).\n");
+    out
+}
+
+fn cmd_help(topic: Option<&str>, json: bool) -> i32 {
     if let Some(name) = topic {
-        let lower = name.to_lowercase();
-        let Some(entry) = commands.iter().find(|c| c.name == lower) else {
+        let Some(spec) = find_help_spec(name) else {
             return emit_error(
-                &format!("Unknown command '{}'. Run 'lr help' for available commands.", name),
+                &format!(
+                    "Unknown command '{}'. Run 'lr help' for available commands.",
+                    name
+                ),
                 EXIT_USAGE,
                 json,
             );
         };
         if json {
-            emit_json(entry);
+            emit_json(&spec_to_json(spec, true));
         } else {
-            write_stdout(&format!("{}\n  {}\n", entry.usage, entry.summary));
+            write_stdout(&render_topic_help(spec));
         }
         return EXIT_OK;
     }
 
-    let options = vec![
-        "--json        Output a single valid JSON value on stdout",
-        "--yes, -y     Skip confirmations",
-        "--quiet, -q   Suppress progress lines and non-essential output",
-        "--help, -h    Show help",
-        "--version, -V Show version",
-    ];
-
     if json {
+        let commands = HELP_COMMANDS
+            .iter()
+            .map(|s| spec_to_json(s, true))
+            .collect();
+        let options = GLOBAL_OPTIONS
+            .iter()
+            .map(|o| format!("{:<15} {}", o.flag, o.description))
+            .collect();
+        let first_steps = FIRST_STEPS
+            .iter()
+            .map(|(cmd, summary)| JsonHelpFirstStep {
+                command: cmd,
+                summary,
+            })
+            .collect();
+        let examples = FIRST_STEPS.iter().map(|(cmd, _)| *cmd).collect();
+        let exit_codes = EXIT_CODES
+            .iter()
+            .map(|(code, meaning)| JsonHelpExitCode {
+                code: *code,
+                meaning,
+            })
+            .collect();
         emit_json(&JsonHelp {
+            description: APP_TAGLINE,
+            backup_folder_note: BACKUP_FOLDER_NOTE,
             usage: "lr <command> [options]",
+            first_steps,
             commands,
             options,
+            examples,
+            exit_codes,
         });
     } else {
-        let mut out = String::new();
-        out.push_str("Usage: lr <command> [options]\n\nCommands:\n");
-        for c in &commands {
-            out.push_str(&format!("  {:<32} {}\n", c.usage, c.summary));
-        }
-        out.push_str("\nOptions:\n");
-        for o in &options {
-            out.push_str(&format!("  {}\n", o));
-        }
-        write_stdout(&out);
+        write_stdout(&render_main_help());
     }
     EXIT_OK
 }
@@ -2557,5 +3589,312 @@ mod tests {
         // Unknown command -> CLI (must exit 2, never open GUI)
         assert!(is_cli_invocation(&s(&["LRGEXRestore.exe", "unknown"])));
         assert!(is_cli_invocation(&s(&["LRGEXRestore.exe", "--bogus"])));
+    }
+
+    /// Minimal quote-aware tokenizer for verifying `lr ...` help examples against `parse_cli_args`.
+    fn split_example_args(example: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        let mut in_quotes = false;
+        let mut saw_quote = false;
+        for ch in example.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    saw_quote = true;
+                }
+                c if c.is_whitespace() && !in_quotes => {
+                    if !cur.is_empty() || saw_quote {
+                        tokens.push(std::mem::take(&mut cur));
+                        saw_quote = false;
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        assert!(!in_quotes, "unclosed quote in example: {}", example);
+        if !cur.is_empty() || saw_quote {
+            tokens.push(cur);
+        }
+        assert_eq!(
+            tokens.first().map(|s| s.as_str()),
+            Some("lr"),
+            "example must start with 'lr': {}",
+            example
+        );
+        tokens.into_iter().skip(1).collect()
+    }
+
+    fn contains_word_ci(text: &str, word: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        let target = word.to_ascii_lowercase();
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == target)
+    }
+
+    #[test]
+    fn test_help_all_examples_accepted_by_parser_and_all_options_explained() {
+        // 1. Main help fits in 80 columns, has all 5 groups, exit codes, and no internal jargon.
+        let main = render_main_help();
+        for line in main.lines() {
+            assert!(
+                line.chars().count() <= 80,
+                "main help line exceeds 80 cols ({} chars): {:?}",
+                line.chars().count(),
+                line
+            );
+        }
+        for group in HELP_GROUPS {
+            assert!(main.contains(&format!("{}:", group)), "main help missing group {}", group);
+        }
+        for (code, _) in EXIT_CODES {
+            assert!(main.contains(&format!("  {}  ", code)), "main help missing exit code {}", code);
+        }
+        for forbidden in ["junction", "pair", "key", "seam", "snapshot"] {
+            assert!(
+                !contains_word_ci(&main, forbidden),
+                "main help must not contain internal word '{}':\n{}",
+                forbidden,
+                main
+            );
+        }
+
+        // 2. Every First Steps example parses cleanly through the real parser.
+        for (ex, _) in FIRST_STEPS {
+            let args = split_example_args(ex);
+            assert!(
+                parse_cli_args(&args).is_ok(),
+                "First steps example rejected by parser: {} -> {:?}",
+                ex,
+                parse_cli_args(&args)
+            );
+        }
+
+        // 3. Every command and subcommand help page:
+        //    - fits in 80 columns
+        //    - has >= 2 examples, each accepted by the real parser
+        //    - has no forbidden internal words
+        //    - explains <target> whenever usage mentions <target> or [target]
+        for spec in HELP_COMMANDS.iter().chain(HELP_SUBCOMMANDS.iter()) {
+            let rendered = render_topic_help(spec);
+            for line in rendered.lines() {
+                assert!(
+                    line.chars().count() <= 80,
+                    "help for '{}' has line > 80 cols ({} chars): {:?}",
+                    spec.name,
+                    line.chars().count(),
+                    line
+                );
+            }
+            for forbidden in ["junction", "pair", "key", "seam", "snapshot"] {
+                assert!(
+                    !contains_word_ci(&rendered, forbidden),
+                    "help for '{}' must not contain internal word '{}':\n{}",
+                    spec.name,
+                    forbidden,
+                    rendered
+                );
+            }
+            assert!(
+                spec.examples.len() >= 2,
+                "help for '{}' must have at least 2 examples",
+                spec.name
+            );
+            for &ex in spec.examples {
+                let args = split_example_args(ex);
+                assert!(
+                    parse_cli_args(&args).is_ok(),
+                    "help example for '{}' rejected by parser: {} -> {:?}",
+                    spec.name,
+                    ex,
+                    parse_cli_args(&args)
+                );
+            }
+            if spec.usage.contains("<target>") || spec.usage.contains("[target]") {
+                assert!(
+                    spec.uses_target && rendered.contains("Target:"),
+                    "help for '{}' uses target in usage but does not explain <target>",
+                    spec.name
+                );
+            }
+        }
+
+        // 4. Every command, every concrete subcommand, and every option the parser accepts
+        //    is explained in its command's help AND on the main help page!
+        for sub in HELP_SUBCOMMANDS.iter().filter(|s| s.name != "config set") {
+            assert!(
+                main.contains(sub.short_usage),
+                "subcommand '{}' missing from main help page:\n{}",
+                sub.short_usage,
+                main
+            );
+        }
+        let parser_options: &[(&str, &[&str])] = &[
+            ("init", &["--direct", "--no-schedule", "--no-rightclick"]),
+            ("add", &["--no-sync", "--no-ar"]),
+            ("remove", &["--delete-backup"]),
+            ("sync", &["--force"]),
+            ("scan", &["--add"]),
+            ("restore", &["--all"]),
+            ("log", &["--tail"]),
+        ];
+        for (cmd, flags) in parser_options {
+            let spec = find_help_spec(cmd).expect("command must exist in help table");
+            let rendered = render_topic_help(spec);
+            for &flag in *flags {
+                assert!(
+                    spec.options
+                        .iter()
+                        .any(|o| o.flag.contains(flag) && !o.description.trim().is_empty()),
+                    "parser option '{}' for '{}' must be documented in HELP_COMMANDS.options",
+                    flag,
+                    cmd
+                );
+                assert!(
+                    rendered.contains(flag),
+                    "parser option '{}' missing from rendered help for '{}'",
+                    flag,
+                    cmd
+                );
+                assert!(
+                    main.contains(flag),
+                    "parser option '{}' for '{}' missing from main help page",
+                    flag,
+                    cmd
+                );
+            }
+        }
+        // All global flags explained in main help
+        for flag in ["--json", "--yes", "-y", "--quiet", "-q", "--help", "-h", "--version", "-V"] {
+            assert!(
+                main.contains(flag),
+                "global parser flag '{}' missing from main help",
+                flag
+            );
+        }
+
+        // 5. Destructive / switching commands that ask for confirmation warn clearly and explain --yes.
+        for cmd in [
+            "restore",
+            "versions",
+            "versions restore",
+            "remove",
+            "config",
+            "config import",
+            "init",
+        ] {
+            let spec = find_help_spec(cmd).expect("destructive command in help table");
+            let rendered = render_topic_help(spec);
+            assert!(
+                spec.warning.is_some() && rendered.contains("Warning:") && rendered.contains("--yes"),
+                "help for '{}' must include Warning: and explain --yes",
+                cmd
+            );
+        }
+
+        // 5b. Data-loss warnings for lowering max-versions (no confirmation prompt -> no --yes).
+        for cmd in ["config set max-versions", "config set", "config"] {
+            let spec = find_help_spec(cmd).expect("version-pruning command in help table");
+            let warn = spec
+                .warning
+                .unwrap_or_else(|| panic!("help for '{}' must have a Warning section", cmd));
+            let rendered = render_topic_help(spec);
+            assert!(rendered.contains("Warning:"));
+            let warn_lc = warn.to_ascii_lowercase();
+            assert!(
+                warn_lc.contains("older") && warn_lc.contains("deletes"),
+                "warning for '{}' must say that older versions are deleted:\n{}",
+                cmd,
+                warn
+            );
+            if cmd != "config" {
+                assert!(
+                    !rendered.contains("--yes"),
+                    "help for '{}' must not mention --yes (no confirmation prompt):\n{}",
+                    cmd,
+                    rendered
+                );
+            }
+        }
+
+        // 5c. Calm "Good to know" note on `lr help sync` (not a scary Warning, no --yes),
+        //     honest --force option line, and "missing or empty" on add & auto-restore.
+        {
+            let spec = find_help_spec("sync").expect("sync in help table");
+            let force_opt = spec
+                .options
+                .iter()
+                .find(|o| o.flag == "--force")
+                .expect("--force option on sync");
+            assert!(
+                !force_opt.description.to_ascii_lowercase().contains("empty"),
+                "--force option summary must only say it backs up even if nothing changed: {}",
+                force_opt.description
+            );
+            let note = spec
+                .good_to_know
+                .expect("sync must have a Good to know note");
+            let rendered = render_topic_help(spec);
+            assert!(rendered.contains("Good to know:"));
+            assert!(!rendered.contains("Warning:"), "sync must use Good to know, not Warning");
+            assert!(!rendered.contains("--yes"), "sync must not mention --yes");
+            let note_lc = note.to_ascii_lowercase();
+            assert!(note_lc.contains("rarely needed"));
+            assert!(note_lc.contains("never overwritten or"));
+            assert!(note_lc.contains("older version"));
+            assert!(note_lc.contains("missing or empty"));
+            assert!(note_lc.contains("auto-restore on"));
+            assert!(note_lc.contains("lr sync <target> --force"));
+
+            for cmd in ["add", "config set auto-restore"] {
+                let s = find_help_spec(cmd).expect("auto-restore command in help table");
+                assert!(
+                    s.description.to_ascii_lowercase().contains("missing or empty"),
+                    "help for '{}' must say 'missing or empty':\n{}",
+                    cmd,
+                    s.description
+                );
+            }
+        }
+
+        // 6. Single-source usage: parser error messages use the exact usage string from the table.
+        let usage_probes: &[(&[&str], &str)] = &[
+            (&["init"], "init"),
+            (&["add"], "add"),
+            (&["remove"], "remove"),
+            (&["sync", "a", "b"], "sync"),
+            (&["scan", "extra"], "scan"),
+            (&["restore"], "restore"),
+            (&["versions"], "versions"),
+            (&["versions", "restore", "Saves"], "versions restore"),
+            (&["repair", "onlyone"], "repair"),
+            (&["config"], "config"),
+            (&["config", "show", "extra"], "config show"),
+            (&["config", "set"], "config set"),
+            (&["config", "set", "interval"], "config set interval"),
+            (&["config", "set", "max-versions"], "config set max-versions"),
+            (&["config", "set", "exclusions"], "config set exclusions"),
+            (&["config", "set", "auto-restore", "onlyone"], "config set auto-restore"),
+            (&["config", "export"], "config export"),
+            (&["config", "import"], "config import"),
+            (&["status", "extra"], "status"),
+            (&["list", "extra"], "list"),
+            (&["log", "--tail"], "log"),
+            (&["help", "status", "extra"], "help"),
+        ];
+        for (bad_args, topic) in usage_probes {
+            let args = s(bad_args);
+            let (msg, code, _) = parse_cli_args(&args).expect_err("probe must fail");
+            assert_eq!(code, EXIT_USAGE);
+            let expected = format!("Usage: {}", usage_for(topic));
+            assert!(
+                msg.contains(&expected),
+                "error for {:?} did not match single-source usage '{}': got '{}'",
+                bad_args,
+                expected,
+                msg
+            );
+        }
     }
 }

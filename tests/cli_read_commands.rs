@@ -214,23 +214,73 @@ fn test_help_and_version_work_without_home_and_create_no_files() {
         }
     }
 
-    // Topic help & --help JSON
-    let out = env.run(&["help", "status"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(stdout_utf8(&out).contains("lr status"));
+    // Topic help & --help / -h produce identical output for commands AND subcommands
+    for topic_tokens in [
+        &["init"][..],
+        &["add"][..],
+        &["sync"][..],
+        &["scan"][..],
+        &["remove"][..],
+        &["restore"][..],
+        &["versions"][..],
+        &["versions", "restore"][..],
+        &["repair"][..],
+        &["config"][..],
+        &["config", "show"][..],
+        &["config", "set"][..],
+        &["config", "set", "interval"][..],
+        &["config", "set", "max-versions"][..],
+        &["config", "set", "exclusions"][..],
+        &["config", "set", "auto-restore"][..],
+        &["config", "export"][..],
+        &["config", "import"][..],
+        &["status"][..],
+        &["list"][..],
+        &["log"][..],
+        &["help"][..],
+        &["version"][..],
+    ] {
+        let mut help_args = vec!["help"];
+        help_args.extend_from_slice(topic_tokens);
+        let mut long_args = topic_tokens.to_vec();
+        long_args.push("--help");
+        let mut short_args = topic_tokens.to_vec();
+        short_args.push("-h");
 
-    let out = env.run(&["help", "init"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(stdout_utf8(&out).contains("lr init"));
+        let out_help = env.run(&help_args);
+        let out_long = env.run(&long_args);
+        let out_short = env.run(&short_args);
+        assert_eq!(out_help.status.code(), Some(0), "help {:?}", topic_tokens);
+        assert_eq!(out_long.status.code(), Some(0), "--help {:?}", topic_tokens);
+        assert_eq!(out_short.status.code(), Some(0), "-h {:?}", topic_tokens);
+        assert_eq!(stdout_utf8(&out_help), stdout_utf8(&out_long), "mismatch for {:?}", topic_tokens);
+        assert_eq!(stdout_utf8(&out_help), stdout_utf8(&out_short), "mismatch for {:?}", topic_tokens);
+        assert!(stdout_utf8(&out_help).contains("Examples:"), "missing Examples for {:?}", topic_tokens);
+    }
 
-    let out = env.run(&["list", "--help"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(stdout_utf8(&out).contains("lr list"));
-
+    // help --json keeps existing fields and includes options + examples
     let out = env.run(&["help", "--json"]);
     assert_eq!(out.status.code(), Some(0));
     let j = parse_single_json(&out);
+    assert_eq!(j["usage"], "lr <command> [options]");
     assert_eq!(j["commands"].as_array().unwrap().len(), 14);
+    assert!(!j["options"].as_array().unwrap().is_empty());
+    assert!(!j["examples"].as_array().unwrap().is_empty());
+    assert_eq!(j["exit_codes"].as_array().unwrap().len(), 4);
+    for cmd in j["commands"].as_array().unwrap() {
+        assert!(cmd["name"].is_string());
+        assert!(cmd["usage"].is_string());
+        assert!(cmd["summary"].is_string());
+        assert!(cmd["options"].is_array());
+        assert!(cmd["examples"].as_array().unwrap().len() >= 2);
+    }
+
+    let out_cmd_j = env.run(&["help", "restore", "--json"]);
+    assert_eq!(out_cmd_j.status.code(), Some(0));
+    let jc = parse_single_json(&out_cmd_j);
+    assert_eq!(jc["name"], "restore");
+    assert!(jc["options"].as_array().unwrap().iter().any(|o| o["flag"] == "--all"));
+    assert!(jc["examples"].as_array().unwrap().len() >= 2);
 
     // Version (text & JSON)
     let expected_ver = env!("CARGO_PKG_VERSION");
