@@ -149,7 +149,7 @@ Windows Defender may flag LRGEX Restore as a false positive (`Trojan:Win32/Bearf
 - Copies itself to your chosen home folder (self-copy)
 - Creates a scheduled task for automatic syncing (persistence)
 - Registers a right-click context menu (registry persistence)
-- Adds its folder to your user PATH, so the `lr` command works
+- Adds its folder to your PATH, so the `lr` command works
 
 These are the app's core features, not malware behavior. The source code is fully open under GPL-3.0.
 
