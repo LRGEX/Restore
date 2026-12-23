@@ -20,6 +20,7 @@ sync-status.json
 
 # Local planning/docs (not for public repo)
 doc/
+/tests/vm-test/
 
 # OS junk
 Thumbs.db

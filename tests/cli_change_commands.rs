@@ -376,6 +376,44 @@ fn test_every_change_command_ok_text_and_json_plus_arabic_and_spaces() {
 }
 
 #[test]
+fn test_scan_shows_size_and_add_leaves_out_what_is_not_sure() {
+    let _shared = GLOBAL_LOCK_COORD.read().unwrap_or_else(|e| e.into_inner());
+    let env = TempCliEnv::new("scan_unsure", true);
+    let save = |folder: &[&str], file: &str| {
+        let dir = folder.iter().fold(env.fake_profile.clone(), |p, name| p.join(name));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), vec![b'x'; 2048]).unwrap();
+        dir.to_string_lossy().to_string()
+    };
+    let game = save(&["AppData", "Local", "RealGame", "Saved", "SaveGames"], "slot.sav");
+    let maybe = save(&["Documents", "Statistics"], "answers.sav");
+
+    let j = parse_single_json(&env.run(&["scan", "--json"]));
+    assert_eq!(j["count"], 2, "{j}");
+    assert_eq!(j["found"][0]["protect_path"], game);
+    assert_eq!(j["found"][0]["name"], "RealGame");
+    assert_eq!(j["found"][0]["sure"], true);
+    assert_eq!(j["found"][0]["size_bytes"], 2048);
+    assert_eq!(j["found"][1]["protect_path"], maybe);
+    assert_eq!(j["found"][1]["sure"], false);
+    assert!(stdout_utf8(&env.run(&["scan"])).contains("2.0 KB"));
+
+    let out = env.run(&["scan", "--add", "--yes"]);
+    assert_eq!(out.status.code(), Some(0), "err={}", stderr_utf8(&out));
+    assert!(stdout_utf8(&out).contains("will not be added"));
+    let config = env.read_config_raw();
+    assert!(config.contains("RealGame"));
+    assert!(!config.contains("Statistics"));
+
+    // Only the unsure one is left: nothing to add, nothing to ask
+    let out = env.run(&["scan", "--add", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    let j = parse_single_json(&out);
+    assert_eq!((&j["count"], &j["added_count"], &j["not_added_count"]), (&1.into(), &0.into(), &1.into()));
+    assert_eq!(env.read_config_raw(), config);
+}
+
+#[test]
 fn test_not_initialized_exits_3_for_all_change_commands_and_creates_no_files() {
     let env = TempCliEnv::new("not_init_5a", false);
     let src = env.sources.join("SomeFolder");

@@ -90,7 +90,7 @@ Every item in **Tools**, what it does, and when to use it:
 | Tool | What it does | When to use it |
 |---|---|---|
 | **Junction Health Check** | Lists every protected folder with its backup size, last-backup age, and source status — a full checkup of your protection | Anytime you want to verify everything is healthy |
-| **Find Game Saves…** | Scans your PC's known save locations (Windows Saved Games, Documents\My Games, WB Games, Steam game folders, Microsoft Store saves) and offers to protect what it finds. Games already synced by Steam Cloud are skipped automatically | After installing the app — find your game saves in one click instead of hunting for them manually |
+| **Find Game Saves…** | Searches your PC for game saves (Saved Games, Documents, AppData, ProgramData and the folders of your Steam, Epic, GOG and Ubisoft games) and offers to protect what it finds, with the size of each folder. "Maybe a game" is not selected, so you decide. Saves that a store keeps itself (Steam Cloud, Ubisoft, Game Pass) are skipped | After installing the app — find your game saves in one click instead of hunting for them manually |
 | **Repair Missing Folders…** | If a protected folder's drive was replaced, reformatted, or its path can't be found, this lets you pick the folder's new location — the backup follows automatically | After a format where a drive letter changed in a way auto-healing couldn't resolve, or after swapping a dead drive |
 | **Set Sync Interval…** | How often the scheduled backup runs — from 1 minute to 31 days (default: 24 hours) | If you want more or less frequent backups |
 | **Set Max Versions…** | How many historical snapshots to keep per folder (default: 2) | If you want deeper history to roll back to |

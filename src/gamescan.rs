@@ -4,8 +4,12 @@
 //! no game names, no database shipped; shapes are non-copyrightable facts).
 //! Two consumers:
 //!   1. Lamp classification — is this protected folder game saves?
-//!   2. "Find Game Saves" — scan known save neighborhoods of the PC.
+//!   2. "Find Game Saves" — search the save places of this PC (`gameplaces`). A folder needs
+//!      two signs of a save, for example a save-like name and files in it. With one sign it
+//!      is offered, but not selected.
 
+use crate::gameplaces::Places;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 // ==================== PATTERN KNOWLEDGE ====================
@@ -25,8 +29,49 @@ const SUFFIX_SHAPES: &[&str] = &[
     "data/save",
 ];
 
-/// Save-file extensions (content evidence, used only as a tiebreaker).
-const SAVE_EXTENSIONS: &[&str] = &["sav", "save", "rpgsave", "rvdata", "rvdata2", "bak"];
+/// Folder names that games use only for saves (small letters, exact match).
+const SAVE_DIRS: &[&str] = &[
+    "save", "saves", "savedata", "save data", "save_data", "savegame", "savegames",
+    "save games", "save_games", "gamesave", "gamesaves", "game saves", "savedgames", "saved games", "savefiles", "autosaves",
+    "quicksave", "quicksaves",
+];
+
+/// The same at the end of a longer name, like `MyGameSaves`. Weaker, because other
+/// programs have such names too.
+const SAVE_DIR_ENDINGS: &[&str] = &["saves", "savegames", "savedata", "savegame", "savefiles"];
+
+/// Save files of game engines. Every extension with `sav` in it counts too. `.bak`, `.dat`
+/// or `.json` never count alone, every program uses them.
+const ENGINE_SAVE_EXTENSIONS: &[&str] = &["es3", "rvdata", "rvdata2", "rxdata", "lsd", "plr", "sol"];
+
+/// Extensions that count only when the file name says that it is a save (`slot1.dat`).
+const GENERIC_EXTENSIONS: &[&str] = &["dat", "bin", "json", "txt", "ini", "xml", "cfg", "data"];
+
+/// File names of saves, compared without digits and signs: `Save_Slot 01` is `saveslot`.
+const SAVE_FILE_NAMES: &[&str] = &[
+    "save", "saves", "savegame", "savedgame", "savedata", "savefile", "saveslot", "slot",
+    "autosave", "quicksave",
+];
+
+/// Folders in the user's places that belong to Windows, stores and big programs. The saves
+/// inside a store's own folder are kept by that store.
+const NOT_GAMES: &[&str] = &[
+    "microsoft", "packages", "programs", "temp", "google", "mozilla", "adobe", "apple",
+    "nvidia", "nvidia corporation", "epic", "epicgameslauncher", "unrealengine", "origin",
+    "ea desktop", "ubisoft game launcher",
+];
+
+/// Folders inside a program that never hold saves. Skipping them keeps the search fast.
+const NO_SAVES_INSIDE: &[&str] = &[
+    "cache", "caches", "code cache", "gpucache", "shadercache", "webcache", "logs", "crashes",
+    "crashpad", "crashreports", "crashdumps", "analytics", "indexeddb", "service worker", "local storage",
+];
+
+/// How deep to look below the folder of a program or game.
+const MAX_DEPTH: usize = 4;
+/// How many folders to open for one program or game. The limit is for each one, so a huge
+/// project folder in Documents cannot hide the games next to it.
+const MAX_FOLDERS: usize = 5_000;
 
 fn segments(path: &str) -> Vec<String> {
     path.replace('\\', "/")
@@ -57,29 +102,6 @@ pub fn is_game_path(path: &str) -> bool {
         if w[0].chars().all(|c| c.is_ascii_digit()) && !w[0].is_empty()
             && SAVE_SEGMENTS.contains(&w[1].as_str()) {
             return true;
-        }
-    }
-    false
-}
-
-/// CONTENT tiebreaker: does the folder hold save-extension files? (bounded)
-pub fn has_save_files(dir: &Path) -> bool {
-    let mut visited = 0usize;
-    has_save_files_inner(dir, &mut visited)
-}
-fn has_save_files_inner(dir: &Path, visited: &mut usize) -> bool {
-    if *visited > 40 { return false; } // bounded — save evidence lives shallow
-    *visited += 1;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                let name = e.file_name().to_string_lossy().to_lowercase();
-                if crate::sync::should_skip_pub(&name) { continue; }
-                if has_save_files_inner(&p, visited) { return true; }
-            } else if let Some(ext) = p.extension().and_then(|x| x.to_str()) {
-                if SAVE_EXTENSIONS.contains(&ext.to_lowercase().as_str()) { return true; }
-            }
         }
     }
     false
@@ -117,253 +139,366 @@ pub fn protection_level(path: &Path, base: &Path) -> PathBuf {
 
 // ==================== DISCOVERY ====================
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundSave {
-    pub protect: PathBuf, // the junction path to offer (protection-level adjusted)
-    pub found: PathBuf,   // the raw save path we spotted (for the "why" text)
+    /// The folder to offer.
+    pub protect: PathBuf,
+    /// The folder where the save was seen. `protect` can be above it, see `protection_level`.
+    pub found: PathBuf,
+    /// Name of the game, as far as the folders tell it.
+    pub name: String,
+    /// Where it was found, shown to the customer.
     pub reason: String,
+    /// `false`: only one sign says that it is a save. It is offered, but not selected.
+    pub sure: bool,
 }
 
-/// Scan the known save neighborhoods of this PC. Bounded, read-only.
-pub fn find_game_saves(existing: &[String]) -> Vec<FoundSave> {
-    let mut out: Vec<FoundSave> = Vec::new();
-    let push = |found: PathBuf, base: &Path, reason: &str, out: &mut Vec<FoundSave>| {
-        let protect = protection_level(&found, base);
-        if protect.to_string_lossy().is_empty() { return; }
-        // Overlap check: normalize 8.3 short paths before comparing so already-protected
-        // folders are never re-offered when USERPROFILE/TEMP uses short names (e.g. RUNNER~1).
-        let pl = crate::pathutil::expand_short_path(&protect.to_string_lossy())
-            .to_lowercase()
-            .replace('/', "\\");
-        let pl = pl.trim_end_matches('\\');
-        for ex in existing {
-            let el = crate::pathutil::expand_short_path(ex)
-                .to_lowercase()
-                .replace('/', "\\");
-            let el = el.trim_end_matches('\\');
-            if pl == el || pl.starts_with(&format!("{}\\", el)) || el.starts_with(&format!("{}\\", pl)) {
-                return; // overlaps a protected folder
+/// Search the known save places of this PC. Read-only and bounded. `taken` are the folders
+/// that must not be offered again, also not a part of them or a folder around them.
+#[cfg(windows)]
+pub fn find_game_saves(taken: &[String]) -> Vec<FoundSave> {
+    find_in(&Places::of_this_pc(), taken)
+}
+
+fn find_in(places: &Places, taken: &[String]) -> Vec<FoundSave> {
+    let mut all = Vec::new();
+    saved_games(places, &mut all);
+    for (place, label) in [
+        (&places.documents, "Documents"),
+        (&places.public_documents, "Public Documents"),
+        (&places.local, "AppData\\Local"),
+        (&places.roaming, "AppData\\Roaming"),
+        (&places.program_data, "ProgramData"),
+    ] {
+        if let Some(place) = place {
+            search_place(place, label, &mut all);
+        }
+    }
+    if let Some(place) = &places.local_low {
+        unity_games(place, &mut all);
+    }
+    for game in places.games.iter().filter(|g| !g.in_steam_cloud) {
+        game_folder(&game.dir, &mut all);
+    }
+
+    all.retain(|f| !is_too_big(&f.protect, places) || Some(&f.protect) == places.saved_games.as_ref());
+    without_overlaps(all, taken)
+}
+
+/// Saved Games as a whole, as in 1.7.5.
+fn saved_games(places: &Places, all: &mut Vec<FoundSave>) {
+    if let Some(dir) = places.saved_games.as_deref().filter(|d| dir_nonempty(d)) {
+        all.push(found(dir, dir, dir, "Windows Saved Games folder", true));
+    }
+}
+
+/// One of the user's places, where every folder belongs to a program, a game or a company.
+fn search_place(place: &Path, label: &str, all: &mut Vec<FoundSave>) {
+    for app in subdirs(place) {
+        let name = lower_name(&app);
+        if NOT_GAMES.contains(&name.as_str()) || crate::sync::should_skip_pub(&name) {
+            continue;
+        }
+        // Folders that hold one folder for each game
+        let games_reason = match name.as_str() {
+            "my games" => Some("Documents/My Games"),
+            "wb games" => Some("WB Games"),
+            _ => None,
+        };
+        if let (Some(reason), "Documents") = (games_reason, label) {
+            for game in subdirs(&app).into_iter().filter(|g| dir_nonempty(g)) {
+                all.push(found(&game, &game, &game, reason, true));
+            }
+            continue;
+        }
+        let engine_games = match name.as_str() {
+            "renpy" => Some(app.clone()),
+            "godot" => Some(app.join("app_userdata")),
+            _ => None,
+        };
+        if let Some(games) = engine_games {
+            for game in subdirs(&games) {
+                let is_shared = ["persistent", "tokens"].contains(&lower_name(&game).as_str());
+                if !is_shared && has_file(&game) {
+                    all.push(found(&game, &game, &game, label, true));
+                }
+            }
+            continue;
+        }
+        for hit in search_app(&app) {
+            all.push(found(&hit.dir, &hit.dir, &app, label, hit.sure));
+        }
+    }
+}
+
+/// `AppData\LocalLow\<company>\<game>` is where games made with Unity keep everything. The
+/// save can be any file in it, so the whole game folder is offered.
+fn unity_games(local_low: &Path, all: &mut Vec<FoundSave>) {
+    let label = "AppData\\LocalLow";
+    for company in subdirs(local_low) {
+        if NOT_GAMES.contains(&lower_name(&company).as_str()) {
+            continue;
+        }
+        let mut games = subdirs(&company);
+        // Some games have no company folder and save right here
+        if has_save_file(&company) {
+            games = vec![company];
+        }
+        for game in games {
+            if NO_SAVES_INSIDE.contains(&lower_name(&game).as_str()) {
+                continue;
+            }
+            if !search_app(&game).is_empty() {
+                all.push(found(&game, &game, &game, label, true));
+            } else if game.join("Player.log").is_file() && has_file(&game) {
+                all.push(found(&game, &game, &game, label, false));
             }
         }
-        // Dedupe within results
-        if out.iter().any(|f| f.protect == protect) { return; }
-        out.push(FoundSave { protect, found, reason: reason.to_string() });
+    }
+}
+
+/// The save folders inside the folder of an installed game. Never the game itself.
+fn game_folder(game: &Path, all: &mut Vec<FoundSave>) {
+    for save in find_save_subdirs(game) {
+        let mut save = found(&save, &save, game, "game install folder (save data only)", true);
+        // Folders inside a game have technical names, like `BmGame`
+        save.name = folder_name(game);
+        if save.protect == game {
+            // The ID folder is directly in the game folder: offer only the save
+            save.protect = save.found.clone();
+        }
+        all.push(save);
+    }
+}
+
+/// `base` is the folder of the game or program: nothing above it is ever offered.
+fn found(protect: &Path, seen: &Path, base: &Path, reason: &str, sure: bool) -> FoundSave {
+    FoundSave {
+        protect: protection_level(protect, base),
+        found: seen.to_path_buf(),
+        name: game_name(protect, base),
+        reason: if sure { reason.to_string() } else { format!("Maybe a game, {}", reason) },
+        sure,
+    }
+}
+
+/// The nearest folder name that is not only a word for saves, an ID or a user.
+fn game_name(save: &Path, base: &Path) -> String {
+    let says_nothing = |name: &str| {
+        SAVE_DIRS.contains(&name)
+            || [
+                "saved", "remote", "data", "user", "users", "player", "players", "profiles",
+                "settings", "system", "nand",
+            ]
+            .contains(&name)
+            || is_number(name)
     };
+    let named = save
+        .ancestors()
+        .take_while(|p| p.starts_with(base))
+        .find(|p| !says_nothing(&lower_name(p)));
+    folder_name(named.unwrap_or(base))
+}
 
-    // In debug builds (isolated CLI tests with `LRGEX_RESTORE_HOME` + `LRGEX_TEST_SCAN_PROFILE`),
-    // scan only the synthetic profile directory without touching real user/Steam folders.
-    #[cfg(debug_assertions)]
-    {
-        if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
-            if let Ok(test_profile) = std::env::var("LRGEX_TEST_SCAN_PROFILE") {
-                let my_games = PathBuf::from(test_profile).join("Documents").join("My Games");
-                if let Ok(entries) = std::fs::read_dir(&my_games) {
-                    for e in entries.flatten() {
-                        let game_dir = e.path();
-                        if game_dir.is_dir() && dir_nonempty(&game_dir) {
-                            push(game_dir.clone(), &game_dir, "Documents/My Games", &mut out);
-                        }
-                    }
+// ==================== SIGNS OF A SAVE ====================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hit {
+    dir: PathBuf,
+    sure: bool,
+}
+
+/// Every folder below `app` (or `app` itself) that shows a sign of a save.
+fn search_app(app: &Path) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    // The upper folders first, saves are rarely deep
+    let mut to_open = VecDeque::from([(app.to_path_buf(), 0)]);
+    let mut opened = 0;
+    while let Some((dir, depth)) = to_open.pop_front() {
+        opened += 1;
+        if opened > MAX_FOLDERS {
+            break;
+        }
+        if let Some(sure) = save_files(&dir) {
+            hits.push(Hit { dir: dir.clone(), sure });
+        }
+        for sub in subdirs(&dir) {
+            let name = lower_name(&sub);
+            if NO_SAVES_INSIDE.contains(&name.as_str()) || crate::sync::should_skip_pub(&name) {
+                continue;
+            }
+            // `<ID>\remote` is the folder that games write through the Steam API
+            let is_steam_api = name == "remote" && is_number(&lower_name(&dir));
+            if SAVE_DIRS.contains(&name.as_str()) || is_steam_api {
+                if has_file(&sub) {
+                    hits.push(Hit { dir: sub, sure: true });
                 }
-                return out;
+                continue;
+            }
+            if SAVE_DIR_ENDINGS.iter().any(|end| name.ends_with(end)) && has_file(&sub) {
+                hits.push(Hit { dir: sub.clone(), sure: false });
+            }
+            if depth < MAX_DEPTH {
+                to_open.push_back((sub, depth + 1));
             }
         }
     }
+    hits
+}
 
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    let docs = std::env::var("USERPROFILE").map(|h| PathBuf::from(h).join("Documents")).unwrap_or_default();
-
-    // 1. %USERPROFILE%\Saved Games — always a save location (base = Saved Games itself)
-    let sg = PathBuf::from(&home).join("Saved Games");
-    if sg.is_dir() && dir_nonempty(&sg) {
-        push(sg.clone(), &sg, "Windows Saved Games folder", &mut out);
+/// Do the files directly in `dir` look like saves? `Some(true)` when both the name and the
+/// extension of a file fit, `Some(false)` when only the extension does.
+fn save_files(dir: &Path) -> Option<bool> {
+    let mut only_extension = false;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let extension = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let is_save_extension = (extension.contains("sav") && extension != "saver")
+            || ENGINE_SAVE_EXTENSIONS.contains(&extension.as_str());
+        if !is_save_extension && !GENERIC_EXTENSIONS.contains(&extension.as_str()) {
+            continue;
+        }
+        let word: String = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .collect();
+        if SAVE_FILE_NAMES.contains(&word.as_str()) {
+            return Some(true);
+        }
+        only_extension |= is_save_extension;
     }
+    only_extension.then_some(false)
+}
 
-    // 2. Documents\My Games\<game> — every non-empty child is a candidate (base = game folder)
-    let my_games = docs.join("My Games");
-    if let Ok(entries) = std::fs::read_dir(&my_games) {
-        for e in entries.flatten() {
-            let game_dir = e.path();
-            if game_dir.is_dir() && dir_nonempty(&game_dir) {
-                push(game_dir.clone(), &game_dir, "Documents/My Games", &mut out);
+fn has_save_file(dir: &Path) -> bool {
+    save_files(dir).is_some()
+}
+
+/// Is there a file in `dir` or up to three folders below? Logs, caches and the files that
+/// Windows itself puts into folders do not count.
+fn has_file(dir: &Path) -> bool {
+    fn counts(file: &Path) -> bool {
+        let name = lower_name(file);
+        !name.ends_with(".log") && !["output_log.txt", "desktop.ini", "thumbs.db"].contains(&name.as_str())
+    }
+    fn look(dir: &Path, depth: usize) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        let mut below = Vec::new();
+        for entry in entries.flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_file() && counts(&entry.path()) => return true,
+                Ok(t) if t.is_dir() => below.push(entry.path()),
+                _ => {}
+            }
+        }
+        below.retain(|d| !NO_SAVES_INSIDE.contains(&lower_name(d).as_str()));
+        depth < 3 && below.iter().any(|d| look(d, depth + 1))
+    }
+    look(dir, 0)
+}
+
+/// Every save-named folder inside a game install folder.
+fn find_save_subdirs(game_dir: &Path) -> Vec<PathBuf> {
+    let mut saves = Vec::new();
+    let mut to_open = VecDeque::from([(game_dir.to_path_buf(), 0)]);
+    let mut opened = 0;
+    while let Some((dir, depth)) = to_open.pop_front() {
+        opened += 1;
+        if opened > MAX_FOLDERS {
+            break;
+        }
+        for sub in subdirs(&dir) {
+            if crate::sync::should_skip_pub(&lower_name(&sub)) {
+                continue;
+            }
+            // Check only the path BELOW `game_dir` so a Steam library sitting inside
+            // a folder named "Saves" or "Profiles" does not match every subfolder.
+            let is_save = sub
+                .strip_prefix(game_dir)
+                .is_ok_and(|rel| is_game_path(&rel.to_string_lossy()));
+            if is_save && has_file(&sub) {
+                saves.push(sub);
+            } else if depth < 3 {
+                to_open.push_back((sub, depth + 1));
             }
         }
     }
+    saves
+}
 
-    // 3. Documents\WB Games\<game>\... — protect at game level (base = game folder)
-    let wb = docs.join("WB Games");
-    if let Ok(entries) = std::fs::read_dir(&wb) {
-        for e in entries.flatten() {
-            let game_dir = e.path();
-            if game_dir.is_dir() && dir_nonempty(&game_dir) {
-                push(game_dir.clone(), &game_dir, "WB Games", &mut out);
-            }
+// ==================== WHAT MAY BE OFFERED ====================
+
+/// A whole place, a whole game or anything above them, like a drive or the user folder.
+fn is_too_big(dir: &Path, places: &Places) -> bool {
+    let dir = comparable(&dir.to_string_lossy());
+    places.roots().any(|root| is_inside(&comparable(&root.to_string_lossy()), &dir))
+}
+
+/// Offer every folder once. A sure result wins over an unsure one, then the outer folder.
+fn without_overlaps(mut all: Vec<FoundSave>, taken: &[String]) -> Vec<FoundSave> {
+    all.sort_by_key(|f| (!f.sure, f.protect.components().count()));
+    let mut seen: Vec<String> = taken.iter().map(|t| comparable(t)).collect();
+    all.retain(|f| {
+        let dir = comparable(&f.protect.to_string_lossy());
+        let is_new = !seen.iter().any(|s| is_inside(&dir, s) || is_inside(s, &dir));
+        if is_new {
+            seen.push(dir);
         }
-    }
+        is_new
+    });
+    all.sort_by_key(|f| (!f.sure, f.name.to_lowercase()));
+    all
+}
 
-    // 4. Steam: registry SteamPath + libraryfolders.vdf → game installs ONLY.
-    //    v1.6.2: userdata (official Steam Cloud) is deliberately EXCLUDED —
-    //    Steam syncs those itself; backing them up is redundant.
-    //    v1.6.2b: ALSO skip install-dir saves for games with ACTIVE Steam Cloud
-    //    (Auto-Cloud games like KSP sync their install-dir saves through Steam).
-    //    Detection is pure local truth: appmanifest → appid, then Steam root's
-    //    userdata/<id>/<appid>/ shows a sync record (remotecache.vdf or remote/).
-    let libs = steam_libraries();
-    let steam_root = libs.first().cloned().unwrap_or_default();
-    for lib in &libs {
-        let common = lib.join("steamapps").join("common");
-        if let Ok(games) = std::fs::read_dir(&common) {
-            for g in games.flatten() {
-                let game_dir = g.path();
-                if !game_dir.is_dir() { continue; }
-                let name = g.file_name().to_string_lossy().to_string();
-                // look for save-shaped subdirs (BMGame/SaveData etc.) — bounded depth
-                if let Some(save_dir) = find_save_subdir(&game_dir) {
-                    // Only NOW check cloud (cheaper: manifest reads only for
-                    // save-shaped games, not every installed game).
-                    if !steam_cloud_active(&steam_root, lib, &name) {
-                        push(save_dir, &game_dir, "game install folder (save data only)", &mut out);
-                    } // else: Steam already syncs this game's saves — skip
-                }
-            }
-        }
-    }
+/// Small letters, one kind of slash and no short 8.3 names (`RUNNER~1`), so the same folder
+/// is always the same text.
+fn comparable(path: &str) -> String {
+    let path = crate::pathutil::expand_short_path(path).to_lowercase().replace('/', "\\");
+    path.trim_end_matches('\\').to_string()
+}
 
-    // 5. MS Store games: %LOCALAPPDATA%\Packages\<pkg>\SystemAppData\wgs (base = package folder)
-    let pkgs = std::env::var("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Packages")).unwrap_or_default();
-    if let Ok(entries) = std::fs::read_dir(&pkgs) {
-        for e in entries.flatten() {
-            let pkg_dir = e.path();
-            let wgs = pkg_dir.join("SystemAppData").join("wgs");
-            if wgs.is_dir() && dir_nonempty(&wgs) {
-                push(pkg_dir.clone(), &pkg_dir, "Microsoft Store game saves (wgs)", &mut out);
-            }
-        }
-    }
+/// Is `dir` the same folder as `outer` or below it? Both from `comparable`.
+fn is_inside(dir: &str, outer: &str) -> bool {
+    dir.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
 
-    out.into_iter().take(20).collect() // sanity cap
+// ==================== HELPERS ====================
+
+fn folder_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+fn lower_name(path: &Path) -> String {
+    folder_name(path).to_lowercase()
+}
+
+fn is_number(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+}
+
+/// The folders in `dir`, without links: they lead to a folder that is somewhere else.
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn dir_nonempty(p: &Path) -> bool {
     std::fs::read_dir(p).map(|mut d| d.next().is_some()).unwrap_or(false)
-}
-
-fn steam_libraries() -> Vec<PathBuf> {
-    let mut libs = Vec::new();
-    // SteamPath from registry
-    let steam = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey("Software\\Valve\\Steam")
-        .and_then(|k| k.get_value::<String, _>("SteamPath"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files (x86)\Steam"));
-    if steam.is_dir() { libs.push(steam.clone()); }
-    // Extra libraries from libraryfolders.vdf — value QUOTES matter:
-    // lines look like  "path"		"D:\\SteamLibrary"  — extract the value string.
-    let vdf = steam.join("steamapps").join("libraryfolders.vdf");
-    if let Ok(text) = std::fs::read_to_string(&vdf) {
-        for line in text.lines() {
-            if let Some(idx) = line.find("\"path\"") {
-                let after_key = &line[idx + 6..]; // skip past the "path" key
-                if let (Some(a), Some(b)) = (after_key.find('"'), after_key.rfind('"')) {
-                    if a < b {
-                        let p = after_key[a + 1..b].replace("\\\\", "\\");
-                        let pb = PathBuf::from(&p);
-                        if pb.is_dir() && !libs.contains(&pb) {
-                            libs.push(pb);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    libs
-}
-
-/// Inside a game install dir, find a save-shaped SUBDIRECTORY (never the install).
-/// True when the game ACTIVELY uses Steam Cloud: its appid shows a sync
-/// record (remotecache.vdf — Auto-Cloud games like KSP — or a non-empty
-/// remote/ — Remote Storage API games) under the Steam ROOT's userdata.
-/// Note: userdata lives only at the registry SteamPath, never in extra
-/// libraries — the appid comes from the library's appmanifest_<appid>.acf.
-fn steam_cloud_active(steam_root: &Path, lib: &Path, game_dir_name: &str) -> bool {
-    if steam_root.as_os_str().is_empty() { return false; }
-    // 1. Find the appid whose installdir matches this game folder
-    let manifests = match std::fs::read_dir(lib.join("steamapps")) { Ok(e) => e, Err(_) => return false };
-    let mut appid = String::new();
-    for m in manifests.flatten() {
-        let fname = m.file_name().to_string_lossy().to_string();
-        if !(fname.starts_with("appmanifest_") && fname.ends_with(".acf")) { continue; }
-        if let Ok(text) = std::fs::read_to_string(m.path()) {
-            let has_dir = text.lines().any(|l| {
-                let l = l.trim();
-                if !l.starts_with("\"installdir\"") { return false; }
-                // EXACT quoted value match (case-insensitive) — substring
-                // matching would let "Portal" match "Portal Stories Mel".
-                let val = l.split("installdir\"").nth(1)
-                    .map(|s| s.trim().trim_matches('"').to_lowercase())
-                    .unwrap_or_default();
-                !val.is_empty() && val == game_dir_name.to_lowercase()
-            });
-            if has_dir {
-                if let Some(a) = text.lines().find(|l| l.trim().starts_with("\"appid\"")) {
-                    appid = a.trim().trim_matches(['\t', ' '])
-                        .replace("\"appid\"", "").trim().trim_matches('"').to_string();
-                    break;
-                }
-            }
-        }
-    }
-    if appid.is_empty() { return false; }
-    // 2. Sync record under the Steam root's userdata (any user id)
-    let userdata = steam_root.join("userdata");
-    if let Ok(users) = std::fs::read_dir(&userdata) {
-        for u in users.flatten() {
-            let rec = u.path().join(&appid);
-            if rec.join("remotecache.vdf").is_file() { return true; } // Auto-Cloud
-            let remote = rec.join("remote");
-            if remote.is_dir() && dir_nonempty(&remote) { return true; } // Remote Storage
-        }
-    }
-    false
-}
-
-fn find_save_subdir(game_dir: &Path) -> Option<PathBuf> {
-    let mut visited = 0usize;
-    find_save_subdir_inner(game_dir, game_dir, 0, &mut visited)
-}
-fn find_save_subdir_inner(
-    game_dir: &Path,
-    dir: &Path,
-    depth: usize,
-    visited: &mut usize,
-) -> Option<PathBuf> {
-    if depth > 3 || *visited > 60 { return None; }
-    *visited += 1;
-    let entries: Vec<_> = std::fs::read_dir(dir).ok()?.flatten().collect();
-    for e in &entries {
-        let p = e.path();
-        if !p.is_dir() { continue; }
-        let name = e.file_name().to_string_lossy().to_string();
-        if crate::sync::should_skip_pub(&name.to_lowercase()) { continue; }
-        // Check only the path BELOW `game_dir` so a Steam library sitting inside
-        // a folder named "Saves" or "Profiles" does not match every subfolder.
-        if let Ok(rel) = p.strip_prefix(game_dir) {
-            if is_game_path(&rel.to_string_lossy()) && dir_nonempty(&p) {
-                return Some(p);
-            }
-        }
-    }
-    for e in &entries {
-        let p = e.path();
-        if p.is_dir() {
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if crate::sync::should_skip_pub(&name) { continue; }
-            if let Some(found) = find_save_subdir_inner(game_dir, &p, depth + 1, visited) {
-                return Some(found);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -478,70 +613,219 @@ mod tests {
         );
     }
 
+    use crate::gameplaces::InstalledGame;
+    use crate::testdir::TestDir;
+
+    /// (folder below the test folder with `/`, name, selected) of everything found.
+    fn search(t: &TestDir, taken: &[&str]) -> Vec<(String, String, bool)> {
+        search_with_games(t, &[], taken)
+    }
+
+    fn search_with_games(t: &TestDir, games: &[(&str, bool)], taken: &[&str]) -> Vec<(String, String, bool)> {
+        let mut places = Places::of_profile(&t.path(""));
+        places.games = games
+            .iter()
+            .map(|(dir, in_steam_cloud)| InstalledGame { dir: t.path(dir), in_steam_cloud: *in_steam_cloud })
+            .collect();
+        let taken: Vec<String> = taken.iter().map(|p| t.path(p).to_string_lossy().to_string()).collect();
+        let mut found: Vec<_> = find_in(&places, &taken)
+            .into_iter()
+            .map(|f| {
+                let below = f.protect.strip_prefix(t.path("")).unwrap().to_string_lossy().replace('\\', "/");
+                (below, f.name, f.sure)
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn one(dir: &str, name: &str, sure: bool) -> Vec<(String, String, bool)> {
+        vec![(dir.to_string(), name.to_string(), sure)]
+    }
+
+    /// The folders of real games, as they are on a real PC.
     #[test]
-    fn test_find_save_subdir_ignores_parent_library_name() {
-        let root = std::env::temp_dir().join(format!(
-            "lrgex_gamescan_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+    fn test_games_that_must_be_found() {
+        for (file, dir, name) in [
+            // Unreal
+            ("AppData/Local/ReadyOrNot/Saved/SaveGames/Slot.sav", "AppData/Local/ReadyOrNot/Saved/SaveGames", "ReadyOrNot"),
+            ("AppData/Local/Chameleon/Saved/SaveGames/a.sav", "AppData/Local/Chameleon/Saved/SaveGames", "Chameleon"),
+            ("AppData/Local/Studio/Game/Saved/SaveGames/765/a.sav", "AppData/Local/Studio/Game/Saved/SaveGames", "Game"),
+            // Unity
+            ("AppData/LocalLow/It's Happening/PlateUp/Profile/16.plateupsave", "AppData/LocalLow/It's Happening/PlateUp", "PlateUp"),
+            ("AppData/LocalLow/Lizard/Shape of Dreams/QuickSave/a.json", "AppData/LocalLow/Lizard/Shape of Dreams", "Shape of Dreams"),
+            ("AppData/LocalLow/Not Knowing/Cleared Hot/savegame.json", "AppData/LocalLow/Not Knowing/Cleared Hot", "Cleared Hot"),
+            ("AppData/LocalLow/OneFolderGame/save.dat", "AppData/LocalLow/OneFolderGame", "OneFolderGame"),
+            // Other engines
+            ("AppData/Roaming/RenPy/Novel-123/1-1-LT1.save", "AppData/Roaming/RenPy/Novel-123", "Novel-123"),
+            ("AppData/Roaming/Godot/app_userdata/Tiny Game/x.tres", "AppData/Roaming/Godot/app_userdata/Tiny Game", "Tiny Game"),
+            // A save folder with files
+            ("AppData/Roaming/StardewValley/Saves/Farm_1/Farm_1", "AppData/Roaming/StardewValley/Saves", "StardewValley"),
+            ("Documents/Studio/Big Game/Save Games/1.x", "Documents/Studio/Big Game/Save Games", "Big Game"),
+            ("ProgramData/Old Game/savegame/a.x", "ProgramData/Old Game/savegame", "Old Game"),
+            ("Documents/The Witcher 3/gamesaves/AutoSave_51d43.sav", "Documents/The Witcher 3/gamesaves", "The Witcher 3"),
+            ("Documents/Bannerlord/Game Saves/Native/lrg.sav", "Documents/Bannerlord/Game Saves", "Bannerlord"),
+            // The file name and the extension say it
+            ("Documents/Racer/slot1.dat", "Documents/Racer", "Racer"),
+            ("AppData/Roaming/Racer/Save_Slot 02.json", "AppData/Roaming/Racer", "Racer"),
+            // The folder above the ID, so a new ID is protected too
+            ("AppData/Roaming/Shooter/players/76561/save.dat", "AppData/Roaming/Shooter/players", "Shooter"),
+            ("Documents/The Game/123/SaveData/a.x", "Documents/The Game", "The Game"),
+            ("Public/Documents/Emu/RUNE/3768760/remote/x", "Public/Documents/Emu/RUNE", "RUNE"),
+            // As in 1.7.5
+            ("Documents/My Games/Skyrim/anything.txt", "Documents/My Games/Skyrim", "Skyrim"),
+            ("Documents/WB Games/Batman/313100/SaveData/a", "Documents/WB Games/Batman", "Batman"),
+            ("Saved Games/id Software/base/a.x", "Saved Games", "Saved Games"),
+        ] {
+            let t = TestDir::new("found");
+            t.file(file, "x");
+            assert_eq!(search(&t, &[]), one(dir, name, true), "{file}");
+        }
+    }
 
-        // Steam library placed inside a folder named "Saves":
-        // 1. A game with NO save subdir must NOT match its Binaries folder.
-        let no_save_game = root
-            .join("Saves")
-            .join("Steam")
-            .join("steamapps")
-            .join("common")
-            .join("NoSaveGame");
-        let binaries = no_save_game.join("Binaries");
-        std::fs::create_dir_all(&binaries).unwrap();
-        std::fs::write(binaries.join("game.dll"), b"dll").unwrap();
-        assert_eq!(
-            find_save_subdir(&no_save_game),
-            None,
-            "parent library named 'Saves' must not make non-save subfolders look like saves"
-        );
-
-        // 2. A game in the same library that DOES have BmGame\SaveData must still find SaveData,
-        //    never its Binaries folder.
-        let real_game = root
-            .join("Saves")
-            .join("Steam")
-            .join("steamapps")
-            .join("common")
-            .join("Batman");
-        let real_bin = real_game.join("Binaries");
-        let real_save = real_game.join("BmGame").join("SaveData");
-        std::fs::create_dir_all(&real_bin).unwrap();
-        std::fs::create_dir_all(&real_save).unwrap();
-        std::fs::write(real_bin.join("game.dll"), b"dll").unwrap();
-        std::fs::write(real_save.join("slot1.sav"), b"save").unwrap();
-        assert_eq!(find_save_subdir(&real_game), Some(real_save));
-
-        // 3. Same check for a Steam library under "Profiles".
-        let prof_game = root
-            .join("Profiles")
-            .join("Steam")
-            .join("steamapps")
-            .join("common")
-            .join("PlainGame");
-        let assets = prof_game.join("Assets");
-        std::fs::create_dir_all(&assets).unwrap();
-        std::fs::write(assets.join("tex.bin"), b"tex").unwrap();
-        assert_eq!(find_save_subdir(&prof_game), None);
-
-        let _ = std::fs::remove_dir_all(&root);
+    /// Programs of a real PC that look a little like games.
+    #[test]
+    fn test_programs_that_must_not_be_offered() {
+        let t = TestDir::new("programs");
+        for file in [
+            "AppData/Roaming/kdenlive/profiles/customprofile",
+            "AppData/Roaming/Typora/profile.data",
+            "AppData/Roaming/ElegooSlicer/ota/profiles/Elegoo.json",
+            "AppData/Roaming/Ulanzi/UlanziDeck/System/Images/ScreenSave/a.png",
+            "AppData/Roaming/Ulanzi/UlanziDeck/ProfilesV2/a.ulanziProfile/Profiles/a.json",
+            "AppData/Roaming/DisplayFusion/settings.xml",
+            "AppData/Roaming/Editor/settings.json",
+            "AppData/Roaming/Editor/saved_searches.json",
+            "AppData/Local/CrashReportClient/Saved/Config/a.ini",
+            "AppData/Local/EpicGamesLauncher/Saved/SaveGames/a.sav",
+            "AppData/Local/UnrealEngine/5.6/Saved/SaveGames/a.sav",
+            "AppData/Local/Epic Games/Epic Online Services/InstallHelper/CrashLogs/Saved/a.txt",
+            "AppData/Local/Autodesk/Autodesk Fusion 360/X/CrashRecovery/AutoSavedFileList.xml",
+            "AppData/Local/PowerToys/DSCModules/microsoft.powertoys.KeyboardManager.profile.dsc.resource.json",
+            "AppData/Local/NVIDIA Corporation/NVIDIA App/NvBackend/Recommendations/squad/a.json",
+            "AppData/Local/hermes/skills/.archive/game-save-management/SKILL.md",
+            "AppData/Local/Origin/Cloud Saves/a.x",
+            "AppData/Local/Google/Chrome/User Data/Saves/a.x",
+            "AppData/Local/Packages/Studio.Game_abc/SystemAppData/wgs/a",
+            "AppData/Local/Player/screen.saver",
+            "ProgramData/Mozilla-1de4eec8/profile_count_308046B0AF4A39CB.json",
+            "Documents/backup.bak",
+            "Documents/loose.sav",
+            "Documents/Work/report.txt",
+            "Documents/Project/node_modules/lib/saves/a.js",
+            // Only logs: the save of these games is somewhere else
+            "AppData/LocalLow/Squad/Kerbal Space Program/Player.log",
+            "AppData/LocalLow/Squad/Kerbal Space Program/Unity/39811e89-d29d/Analytics/values",
+            "AppData/LocalLow/Eleon/Empyrion/output_log.txt",
+            "AppData/LocalLow/Unity/CrashReports/a.x",
+            // No files in it
+            "AppData/Roaming/Empty Game/Saves/desktop.ini",
+        ] {
+            t.file(file, "x");
+        }
+        std::fs::create_dir_all(t.path("Documents/Never Played/Saves/Slot")).unwrap();
+        assert_eq!(search(&t, &[]), []);
     }
 
     #[test]
-    fn test_discovery_overlap_exclusion() {
-        // Existing junction must suppress nested/overlapping candidates
-        let existing = vec![r"C:\Users\X\Documents\My Games".to_string()];
-        let _ = &existing;
-        let game = Path::new(r"C:\Users\X\Documents\My Games\Cyberpunk");
-        let protect = protection_level(game, game);
-        let pl = protect.to_string_lossy().to_lowercase();
-        assert!(pl.starts_with(r"c:\users\x\documents\my games")); // would be inside existing → excluded by find_game_saves
+    fn test_one_sign_is_offered_but_not_selected() {
+        for (file, dir, name) in [
+            // SPSS saves its data as .sav
+            ("Documents/Statistics/answers.sav", "Documents/Statistics", "Statistics"),
+            ("AppData/Roaming/Tool/MyToolSaves/a.x", "AppData/Roaming/Tool/MyToolSaves", "MyToolSaves"),
+        ] {
+            let t = TestDir::new("unsure");
+            t.file(file, "x");
+            assert_eq!(search(&t, &[]), one(dir, name, false), "{file}");
+        }
+        // Unity without any sign of a save
+        let t = TestDir::new("unsure");
+        t.file("AppData/LocalLow/Keepsake/Jump Space/Player.log", "x");
+        t.file("AppData/LocalLow/Keepsake/Jump Space/state.x", "x");
+        assert_eq!(search(&t, &[]), one("AppData/LocalLow/Keepsake/Jump Space", "Jump Space", false));
+    }
+
+    #[test]
+    fn test_every_save_folder_once() {
+        let t = TestDir::new("once");
+        // Both save folders of a game, but nothing inside them again
+        t.file("AppData/Local/Game/Saved/SaveGames/Slots/slot1.sav", "x");
+        t.file("AppData/Local/Game/Other/Saves/slot1.sav", "x");
+        // A sure folder wins over the unsure one around it
+        t.file("Documents/Lab/a.sav", "x");
+        t.file("Documents/Lab/Game/Saves/a.x", "x");
+        // Two users of one game are one folder
+        t.file("Documents/Shooter/users/111/savedata/a", "x");
+        t.file("Documents/Shooter/users/222/savedata/a", "x");
+        let dirs: Vec<String> = search(&t, &[]).into_iter().map(|f| f.0).collect();
+        assert_eq!(dirs, [
+            "AppData/Local/Game/Other/Saves",
+            "AppData/Local/Game/Saved/SaveGames",
+            "Documents/Lab/Game/Saves",
+            "Documents/Shooter/users",
+        ]);
+    }
+
+    #[test]
+    fn test_more_than_twenty_games_are_all_shown() {
+        let t = TestDir::new("many");
+        for i in 0..45 {
+            t.file(&format!("Documents/My Games/Game {i}/a.x"), "x");
+        }
+        assert_eq!(search(&t, &[]).len(), 45);
+    }
+
+    #[test]
+    fn test_protected_folders_are_not_offered_again() {
+        let t = TestDir::new("taken");
+        t.file("AppData/Local/Game/Saved/SaveGames/a.sav", "x");
+        t.file("AppData/Local/Game 2/Saved/SaveGames/a.sav", "x");
+        let second = one("AppData/Local/Game 2/Saved/SaveGames", "Game 2", true);
+        for taken in [
+            "AppData/Local/Game/Saved/SaveGames",
+            "AppData/Local/Game",
+            "AppData/Local/Game/Saved/SaveGames/deeper",
+            "appdata/local/GAME/saved",
+        ] {
+            // "Game 2" starts with the same letters, but is another folder
+            assert_eq!(search(&t, &[taken]), second, "{taken}");
+        }
+    }
+
+    #[test]
+    fn test_installed_games() {
+        let t = TestDir::new("installed");
+        t.file("Saves/common/Batman/Binaries/game.dll", "x");
+        t.file("Saves/common/Batman/BmGame/SaveData/slot1.sav", "x");
+        t.file("Saves/common/Batman/Second/Saves/slot1.sav", "x");
+        t.file("Saves/common/140/313100/SaveData/a", "x");
+        t.file("Saves/common/Cloudy/saves/a", "x");
+        t.file("Saves/common/No Save/Binaries/game.dll", "x");
+        let games = [
+            ("Saves/common/Batman", false),
+            ("Saves/common/140", false),
+            ("Saves/common/Cloudy", true),
+            ("Saves/common/No Save", false),
+        ];
+        let found = search_with_games(&t, &games, &[]);
+        assert_eq!(found, [
+            // Never the whole game, and never because the library is in a folder named "Saves"
+            ("Saves/common/140/313100/SaveData".to_string(), "140".to_string(), true),
+            ("Saves/common/Batman/BmGame/SaveData".to_string(), "Batman".to_string(), true),
+            ("Saves/common/Batman/Second/Saves".to_string(), "Batman".to_string(), true),
+        ]);
+    }
+
+    #[test]
+    fn test_too_big_folders_are_never_offered() {
+        let t = TestDir::new("big");
+        let mut places = Places::of_profile(&t.path(""));
+        places.games = vec![InstalledGame { dir: t.path("Games/One"), in_steam_cloud: false }];
+        for dir in ["", "Documents", "AppData", "AppData/Local", "AppData/Roaming", "Games", "Games/One", "ProgramData"] {
+            assert!(is_too_big(&t.path(dir), &places), "{dir}");
+        }
+        for dir in ["Documents/Game", "AppData/Local/Game", "Games/One/Saves", "Other"] {
+            assert!(!is_too_big(&t.path(dir), &places), "{dir}");
+        }
     }
 }
