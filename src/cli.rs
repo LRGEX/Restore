@@ -206,8 +206,8 @@ impl ProgressPrinter {
                                     "  {} — {}% ({}/{})",
                                     st.label,
                                     pct,
-                                    format_bytes(st.bytes_done),
-                                    format_bytes(st.bytes_total)
+                                    ops::format_bytes(st.bytes_done),
+                                    ops::format_bytes(st.bytes_total)
                                 )
                             } else if st.files_done > 0 {
                                 format!("  {} — {} files", st.label, st.files_done)
@@ -386,6 +386,8 @@ struct JsonScanAdd {
     count: usize,
     found: Vec<ops::FoundSaveInfo>,
     results: Vec<JsonScanAddItem>,
+    /// Found, but not sure enough to add without a choice.
+    not_added_count: usize,
     added_count: usize,
     fail_count: usize,
     exit_code: i32,
@@ -665,7 +667,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         short_usage: "scan [--add]",
         usage: "lr scan [--add]",
         summary: "Find game save folders on this PC",
-        description: "Search common game save locations on this PC for folders that are not\nprotected yet. Without --add, nothing is changed.",
+        description: "Search common game save locations on this PC for folders that are not\nprotected yet, with the size of each one. Without --add, nothing is\nchanged.",
         options: &[
             HelpOption {
                 flag: "--add",
@@ -677,7 +679,9 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             },
         ],
         warning: None,
-        good_to_know: None,
+        good_to_know: Some(
+            "\"Maybe a game\" means that only one sign was found. --add leaves these\nout, add them with 'lr add <path>' if you want them. Saves inside a folder\nof a game store (Steam, Ubisoft, Game Pass) are not shown, the store\nkeeps them.",
+        ),
         uses_target: false,
         examples: &["lr scan", "lr scan --add --yes"],
     },
@@ -2574,7 +2578,7 @@ fn cmd_list(json: bool, quiet: bool) -> i32 {
                 let vc = f.version_count.unwrap_or(0);
                 format!(
                     "{}, {}, {} {}",
-                    format_bytes(f.backup_size_bytes.unwrap_or(0)),
+                    ops::format_bytes(f.backup_size_bytes.unwrap_or(0)),
                     age,
                     vc,
                     if vc == 1 { "version" } else { "versions" }
@@ -2618,7 +2622,7 @@ fn cmd_versions(target: &str, json: bool) -> i32 {
                         "  {}  {}  {}\n",
                         v.id,
                         v.display,
-                        format_bytes(v.size_bytes)
+                        ops::format_bytes(v.size_bytes)
                     ));
                 }
                 write_stdout(&out);
@@ -2685,8 +2689,28 @@ fn cmd_config_show(json: bool) -> i32 {
     EXIT_OK
 }
 
+/// What Find Game Saves shows, with the sizes.
+fn scan_games() -> Result<Vec<ops::FoundSaveInfo>, String> {
+    let mut found = ops::try_scan_games()?;
+    found.iter_mut().for_each(ops::measure_found_save);
+    Ok(found)
+}
+
+fn found_saves_text(found: &[ops::FoundSaveInfo]) -> String {
+    let mut out = format!(
+        "Found {} game save {}:\n",
+        found.len(),
+        if found.len() == 1 { "location" } else { "locations" }
+    );
+    for f in found {
+        let size = f.size_bytes.map(|b| format!(", {}", ops::format_bytes(b))).unwrap_or_default();
+        out.push_str(&format!("  {}  [{}{}]\n    {}\n", f.name, f.reason, size, f.protect_path));
+    }
+    out
+}
+
 fn cmd_scan(json: bool) -> i32 {
-    let found = match ops::try_scan_games() {
+    let found = match scan_games() {
         Ok(f) => f,
         Err(msg) => return emit_error(&msg, EXIT_ERR, json),
     };
@@ -2695,21 +2719,11 @@ fn cmd_scan(json: bool) -> i32 {
             count: found.len(),
             found,
         });
-        return EXIT_OK;
-    }
-    if found.is_empty() {
+    } else if found.is_empty() {
         write_stdout("No new game save locations found.\n");
-        return EXIT_OK;
+    } else {
+        write_stdout(&found_saves_text(&found));
     }
-    let mut out = format!(
-        "Found {} game save {}:\n",
-        found.len(),
-        if found.len() == 1 { "location" } else { "locations" }
-    );
-    for f in &found {
-        out.push_str(&format!("  {}  [{}]\n    {}\n", f.name, f.reason, f.protect_path));
-    }
-    write_stdout(&out);
     EXIT_OK
 }
 
@@ -2944,48 +2958,49 @@ fn cmd_repair(target: &str, new_path: &str, json: bool) -> i32 {
 }
 
 fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
-    let found = match ops::try_scan_games() {
+    let found = match scan_games() {
         Ok(f) => f,
         Err(msg) => return emit_error(&msg, EXIT_ERR, json),
     };
+    // The window does not select the unsure ones either
+    let sure: Vec<&ops::FoundSaveInfo> = found.iter().filter(|f| f.sure).collect();
+    let not_added_count = found.len() - sure.len();
 
-    if found.is_empty() {
+    // Section 6: show the found list first before asking.
+    if !json {
+        let mut preview = if found.is_empty() {
+            "No new game save locations found.\n".to_string()
+        } else {
+            found_saves_text(&found)
+        };
+        if not_added_count > 0 {
+            preview.push_str(&format!(
+                "{} marked \"Maybe a game\" will not be added. To add one: lr add \"<path>\"\n",
+                not_added_count
+            ));
+        }
+        write_stdout(&preview);
+    }
+    if sure.is_empty() {
         if json {
             emit_json(&JsonScanAdd {
-                count: 0,
-                found: vec![],
+                count: found.len(),
+                found,
                 results: vec![],
+                not_added_count,
                 added_count: 0,
                 fail_count: 0,
                 exit_code: EXIT_OK,
             });
-        } else {
-            write_stdout("No new game save locations found.\n");
         }
         return EXIT_OK;
-    }
-
-    // Section 6: show the found list first before asking.
-    if !json {
-        let mut preview = format!(
-            "Found {} game save {}:\n",
-            found.len(),
-            if found.len() == 1 { "location" } else { "locations" }
-        );
-        for f in &found {
-            preview.push_str(&format!(
-                "  {}  [{}]\n    {}\n",
-                f.name, f.reason, f.protect_path
-            ));
-        }
-        write_stdout(&preview);
     }
 
     if let Err(code) = require_confirmation(
         &format!(
             "Add and back up {} game save {}?",
-            found.len(),
-            if found.len() == 1 { "folder" } else { "folders" }
+            sure.len(),
+            if sure.len() == 1 { "folder" } else { "folders" }
         ),
         "add scanned game save folders",
         yes,
@@ -2995,11 +3010,11 @@ fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
     }
 
     let progress = ProgressPrinter::start(quiet, json);
-    let mut results = Vec::with_capacity(found.len());
+    let mut results = Vec::with_capacity(sure.len());
     let mut added_count = 0usize;
     let mut fail_count = 0usize;
 
-    for f in &found {
+    for f in sure {
         match ops::add_folder(&f.protect_path, true, true, true) {
             Ok(r) if r.sync_ok => {
                 added_count += 1;
@@ -3041,6 +3056,7 @@ fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
             count: found.len(),
             found,
             results,
+            not_added_count,
             added_count,
             fail_count,
             exit_code,
@@ -3642,18 +3658,6 @@ fn format_duration(secs: u64) -> String {
         } else {
             format!("{}d {}h", d, h)
         }
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{} B", bytes)
-    } else if bytes < 1_048_576 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1_073_741_824 {
-        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
-    } else {
-        format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
     }
 }
 

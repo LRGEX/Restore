@@ -240,6 +240,10 @@ pub struct FoundSaveInfo {
     pub protect_path: String,
     pub found_path: String,
     pub reason: String,
+    /// `false`: it may be something else than a game, so the customer has to select it.
+    pub sure: bool,
+    /// What a backup would take. `None` until `measure_found_save`, or when unreadable.
+    pub size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1848,24 +1852,44 @@ pub fn restore_version(target: &str, version_id: &str) -> Result<String, String>
 
 pub fn try_scan_games() -> Result<Vec<FoundSaveInfo>, String> {
     let cfg = config::try_load_config()?;
-    let existing: Vec<String> = cfg
+    let mut taken: Vec<String> = cfg
         .junctions
         .iter()
         .map(|j| j.source_path.clone())
         .collect();
-    Ok(gamescan::find_game_saves(&existing)
+    // The backups themselves are full of saves
+    taken.push(config::script_dir().to_string_lossy().to_string());
+    Ok(gamescan::find_game_saves(&taken)
         .into_iter()
         .map(|f| FoundSaveInfo {
-            name: f
-                .protect
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default(),
+            name: f.name,
             protect_path: f.protect.to_string_lossy().to_string(),
             found_path: f.found.to_string_lossy().to_string(),
             reason: f.reason,
+            sure: f.sure,
+            size_bytes: None,
         })
         .collect())
+}
+
+/// Fill in the size, counted like a backup does it. Can take long for a big folder, so it is
+/// not a part of the search.
+pub fn measure_found_save(save: &mut FoundSaveInfo) {
+    let excluded = config::load_config().excluded_names;
+    save.size_bytes =
+        sync::walk_tree(Path::new(&save.protect_path), &excluded).map(|(_, bytes, _)| bytes);
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1_048_576 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1_073_741_824 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else {
+        format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
+    }
 }
 
 pub fn repair_folder(target: &str, new_raw_path: &str) -> Result<RepairResult, String> {
@@ -3122,6 +3146,7 @@ mod tests {
 
     #[test]
     fn test_repair_folder_rekeys_backup_and_updates_config() {
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let th = TempHome::new("repair");
         let old_dir = th.sources.join("old_loc").join("MySaves");
         let new_dir = th.sources.join("new_loc").join("MySaves");
@@ -3883,6 +3908,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_repair_folder_cancels_when_rekey_fails_and_preserves_backup_and_versions() {
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let th = TempHome::new("repair_rekey_fail");
         let old_dir = th.sources.join("old_loc_rekey").join("RepairSaves");
         let new_dir = th.sources.join("new_loc_rekey").join("RepairSaves");
@@ -4420,6 +4446,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_all_folders_waiting_never_claims_protected_and_clears_on_unlock_remove_repair() {
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let th = TempHome::new("all_waiting_and_clear");
         let t0: u64 = 1_700_100_000;
         config::set_test_now_secs(Some(t0));
@@ -5675,6 +5702,7 @@ mod tests {
 
     #[test]
     fn test_window_config_state_changes_after_repair_auto_restore_and_import() {
+        let _pair_guard = sync::acquire_pair_lock(30_000).expect("test pair lock");
         let th = TempHome::new("window_state_changes");
         let dir_a = th.sources.join("FolderA");
         let dir_b = th.sources.join("FolderB");
@@ -5852,7 +5880,7 @@ mod tests {
         for (file, src, needle) in [
             ("src/sync.rs", include_str!("sync.rs"), "\"LRGEX_TEST_LOCK_TIMEOUT_MS\""),
             ("src/sync.rs", include_str!("sync.rs"), "\"LRGEX_TEST_TASK_REGISTER\""),
-            ("src/gamescan.rs", include_str!("gamescan.rs"), "\"LRGEX_TEST_SCAN_PROFILE\""),
+            ("src/gameplaces.rs", include_str!("gameplaces.rs"), "\"LRGEX_TEST_SCAN_PROFILE\""),
         ] {
             let matches: Vec<usize> = src.match_indices(needle).map(|(i, _)| i).collect();
             assert!(!matches.is_empty(), "{} missing {}", file, needle);

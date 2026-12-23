@@ -6,12 +6,15 @@ mod synclog;
 mod health;
 mod gui;
 mod update;
+mod gameplaces;
 mod gamescan;
 mod crashlog;
 mod ops;
 mod cli;
 mod cmdline;
 mod lr_path;
+#[cfg(test)]
+mod testdir;
 
 fn main() {
     let typed = match cmdline::Typed::read() {

@@ -91,6 +91,12 @@ fn sh_get_known_folder_path(folder_id: &GUID) -> Option<String> {
     }
 }
 
+/// The real path of one of `KNOWN_FOLDERS`, also when the user or a cloud drive moved it.
+pub fn known_folder(name: &str) -> Option<std::path::PathBuf> {
+    let (_, id) = KNOWN_FOLDERS.iter().find(|(known, _)| *known == name)?;
+    sh_get_known_folder_path(id).map(std::path::PathBuf::from)
+}
+
 /// Expand Windows 8.3 short path segments (e.g. `C:\Users\RUNNER~1\...` ->
 /// `C:\Users\runneradmin\...`) via `GetLongPathNameW` WITHOUT resolving
 /// symlinks/junctions or adding a `\\?\` prefix.

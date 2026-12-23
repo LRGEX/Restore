@@ -1570,7 +1570,7 @@ pub fn run() {
             let w = w.clone();
             std::thread::spawn(move || {
                 // Scan on a worker thread — bounded, read-only.
-                let found = match ops::try_scan_games() {
+                let mut found = match ops::try_scan_games() {
                     Ok(f) => f,
                     Err(_) => {
                         show_unread_list_dialog();
@@ -1580,25 +1580,38 @@ pub fn run() {
                 if found.is_empty() {
                     rfd::MessageDialog::new()
                         .set_title("Find Game Saves")
-                        .set_description("No new game save locations found.\n\n(Scanned: Saved Games, Documents\\My Games, WB Games, Steam, Microsoft Store. Already-protected folders are skipped.)")
+                        .set_description("No new game save locations found.\n\n(Scanned: Saved Games, Documents, AppData, ProgramData and the folders of your installed games. Already-protected folders are skipped.)")
                         .set_buttons(rfd::MessageButtons::Ok)
                         .show();
                     return;
                 }
-                let found_data: Vec<(String, String, String)> = found.into_iter()
-                    .map(|f| (f.name, f.protect_path, f.reason))
-                    .collect();
+                let to_show = found.clone();
                 let _ = w.upgrade_in_event_loop(move |a| {
-                    let model = slint::VecModel::from_iter(found_data.iter().map(|(name, path, reason)| GameSaveEntry {
-                        name: name.clone().into(),
-                        path: path.clone().into(),
-                        reason: reason.clone().into(),
-                        selected: true,
+                    a.set_findgames_all_checked(to_show.iter().all(|f| f.sure));
+                    let model = slint::VecModel::from_iter(to_show.into_iter().map(|f| GameSaveEntry {
+                        name: f.name.into(),
+                        path: f.protect_path.into(),
+                        reason: f.reason.into(),
+                        selected: f.sure,
                     }));
                     a.set_findgames_list(slint::ModelRc::new(model));
-                    a.set_findgames_all_checked(true);
                     a.set_findgames_visible(true);
                 });
+                // The list is there at once, the sizes follow
+                for (i, save) in found.iter_mut().enumerate() {
+                    ops::measure_found_save(save);
+                    let Some(bytes) = save.size_bytes else { continue };
+                    let path = save.protect_path.clone();
+                    let text = format!("{} • {}", save.reason, ops::format_bytes(bytes));
+                    let _ = w.upgrade_in_event_loop(move |a| {
+                        let list = a.get_findgames_list();
+                        // The customer may have started a new search
+                        if let Some(mut entry) = list.row_data(i).filter(|e| e.path == path.as_str()) {
+                            entry.reason = text.into();
+                            list.set_row_data(i, entry);
+                        }
+                    });
+                }
             });
         });
     }
