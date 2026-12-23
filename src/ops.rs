@@ -2926,6 +2926,7 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
         }
         #[cfg(not(test))]
         config::set_home_override(Some(home.clone()));
+        crate::lr_path::ensure(&home);
     } else {
         #[cfg(test)]
         config::set_test_home_override(Some(home.clone()));
@@ -6095,6 +6096,7 @@ mod tests {
             fail_registry: true,
             fail_schedule: false,
             fail_right_click: false,
+            ..Default::default()
         };
         config::test_os_seam::save(&initial).unwrap();
 

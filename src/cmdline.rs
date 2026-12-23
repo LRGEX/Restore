@@ -24,6 +24,9 @@ pub struct Typed {
     /// Arguments that CMD may have cut or changed, because they were not fully inside
     /// quotes. Always empty when the full line is known.
     pub unsure: Vec<String>,
+    /// What `lr.cmd` passed on, for `hand_to`.
+    line: Option<std::ffi::OsString>,
+    full: bool,
 }
 
 impl Typed {
@@ -36,6 +39,7 @@ impl Typed {
         std::env::remove_var(FULL_VAR);
 
         let via_lr = line.is_some();
+        let kept = line.clone();
         let own: Vec<String> = std::env::args().collect();
         if full {
             let line = line
@@ -43,7 +47,7 @@ impl Typed {
                 .ok_or_else(|| UNCLEAR_MSG.to_string())?;
             let mut args: Vec<String> = own.into_iter().take(1).collect();
             args.extend(args_from_full_line(&line)?);
-            return Ok(Self { args, via_lr, unsure: Vec::new() });
+            return Ok(Self { args, via_lr, unsure: Vec::new(), line: kept, full });
         }
 
         let words = split_words(&own_command_line());
@@ -58,7 +62,28 @@ impl Typed {
             // Cannot tell which one had quotes: check all of them.
             own.iter().skip(1).cloned().collect()
         };
-        Ok(Self { args: own, via_lr, unsure })
+        Ok(Self { args: own, via_lr, unsure, line: kept, full })
+    }
+
+    /// Let another `LRGEXRestore.exe` run this command, exactly as it was typed, and
+    /// return its exit code. `None`: it could not be started.
+    #[cfg(windows)]
+    pub fn hand_to(&self, exe: &Path) -> Option<i32> {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.raw_arg(after_program(&own_command_line()));
+        if let Some(line) = &self.line {
+            cmd.env(LINE_VAR, line);
+        }
+        if self.full {
+            cmd.env(FULL_VAR, "1");
+        }
+        cmd.status().ok()?.code()
+    }
+
+    #[cfg(not(windows))]
+    pub fn hand_to(&self, _exe: &Path) -> Option<i32> {
+        None
     }
 }
 
@@ -83,6 +108,15 @@ fn own_command_line() -> String {
 #[cfg(not(windows))]
 fn own_command_line() -> String {
     String::new()
+}
+
+/// The command line without the program itself, untouched.
+fn after_program(line: &str) -> &str {
+    let end = match line.strip_prefix('"') {
+        Some(rest) => rest.find('"').map(|i| i + 2),
+        None => line.find([' ', '\t']),
+    };
+    end.map_or("", |i| line[i..].trim_start())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -269,6 +303,14 @@ mod tests {
         assert_eq!(split_words(r#""C:\R\\" x"#), vec![w(r"C:\R\", true), w("x", false)]);
         assert_eq!(split_words(r#"a\"b "c""d""#), vec![w(r#"a"b"#, false), w(r#"c"d"#, true)]);
         assert!(split_words("  ").is_empty());
+    }
+
+    #[test]
+    fn test_after_program() {
+        assert_eq!(after_program(r#""C:\My App\x.exe"  add "C:\R" C:\S"#), r#"add "C:\R" C:\S"#);
+        assert_eq!(after_program(r"C:\x.exe status"), "status");
+        assert_eq!(after_program(r#""C:\x.exe""#), "");
+        assert_eq!(after_program(r"C:\x.exe"), "");
     }
 
     #[test]

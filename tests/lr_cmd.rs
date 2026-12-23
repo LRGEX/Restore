@@ -285,6 +285,60 @@ fn test_cmd_with_yes_needs_quotes_even_when_nothing_shows_the_cut() {
     assert!(env.list().is_empty() && env.backups().is_empty());
 }
 
+/// Set the file version of a copied exe (`VS_FIXEDFILEINFO`).
+fn set_version(exe: &std::path::Path, major: u16, minor: u16, patch: u16) {
+    let mut bytes = std::fs::read(exe).unwrap();
+    let at = bytes
+        .windows(4)
+        .position(|w| w == 0xFEEF_04BDu32.to_le_bytes())
+        .expect("version block");
+    bytes[at + 8..at + 12].copy_from_slice(&((major as u32) << 16 | minor as u32).to_le_bytes());
+    bytes[at + 12..at + 16].copy_from_slice(&((patch as u32) << 16).to_le_bytes());
+    std::fs::write(exe, bytes).unwrap();
+}
+
+/// The installed app hands the command to a newer app in the home folder, and never
+/// starts an older one.
+#[test]
+fn test_newer_app_in_the_home_folder_runs_the_command() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let env = Env::new("app");
+    let home_exe = env.home.join("LRGEXRestore.exe");
+
+    // A copy of cmd.exe shows which app ran: only it understands "/c exit 7".
+    let cmd_exe = PathBuf::from(std::env::var("ComSpec").unwrap());
+    std::fs::copy(&cmd_exe, &home_exe).unwrap();
+    set_version(&home_exe, 99, 0, 0);
+    let shown = env.cmd(&["lr /c exit 7", "echo CODE=%ERRORLEVEL%="]);
+    assert!(shown.contains("CODE=7="), "{shown}");
+
+    let own: Vec<u16> = env!("CARGO_PKG_VERSION").split('.').map(|n| n.parse().unwrap()).collect();
+    for (a, b, c) in [(1, 7, 5), (own[0], own[1], own[2])] {
+        set_version(&home_exe, a, b, c);
+        let shown = env.cmd(&["lr /c exit 7", "echo CODE=%ERRORLEVEL%="]);
+        assert!(shown.contains("CODE=2="), "v{a}.{b}.{c}\n{shown}");
+    }
+    std::fs::write(&home_exe, "not an app").unwrap();
+    assert_eq!(env.cmd_c("lr status").status.code(), Some(0));
+
+    // The exact path also arrives through two apps.
+    std::fs::copy(BIN, &home_exe).unwrap();
+    set_version(&home_exe, 99, 0, 0);
+    for name in ["R", "R&D", "R & D"] {
+        env.folder(name, "x");
+    }
+    let w = env.work.to_string_lossy().to_string();
+    let shown = env.cmd(&[&format!(r"lr add --no-sync {w}\R&D")]);
+    assert!(shown.contains("Did you mean") && env.list().is_empty(), "{shown}");
+    env.cmd(&[&format!(r#"lr add --no-sync "{w}\R""#)]);
+    assert!(env.has("R") && env.list().len() == 1);
+    for ps in powershells() {
+        env.powershell(ps, &format!("lr add '{w}\\R&D' --no-sync\r\nlr add '{w}\\R & D' --no-sync"));
+        assert!(env.has("R&D") && env.has("R & D") && env.list().len() == 3, "{ps} {:?}", env.list());
+        assert!(env.powershell(ps, "lr").contains("First steps:"), "{ps}");
+    }
+}
+
 fn stop_line(shown: &str) -> String {
     shown
         .lines()

@@ -5,7 +5,7 @@
 # LRGEX Restore
 Your Windows folders. Remembered.
 
-**Version 1.7.5**
+**Version 1.8.0**
 
 **Automatic folder backup, versioning, and restore after a Windows reinstall.**
 
@@ -76,6 +76,7 @@ Hours of progress and years of customization disappear because Windows doesn't p
 - **Export/Import** — move your folder list to a new PC
 - **Health lamp** — live status: green (safe), amber (syncing), red (problem)
 - **Auto-update** — the app checks for new versions and updates itself
+- **Command line** — do the same from a terminal or a script with `lr`
 
 ### What happens when you delete files?
 
@@ -99,6 +100,19 @@ Every item in **Tools**, what it does, and when to use it:
 | **Import Configuration** | Loads a previously exported configuration | On a new PC, to restore your folder list in one step |
 | **Right-Click Sync** (toggle) | Enables/disables the "Add to LRGEX Restore" entry in Windows Explorer's right-click menu — ON by default | If you don't want the context-menu entry, or want it back after disabling |
 | **Unlink from Windows…** | Removes the scheduled task, right-click menu, and registry entries — full clean uninstall of Windows integration | When you want to stop using the app or reset its Windows hooks |
+
+### The `lr` command
+
+Open a new terminal (CMD or PowerShell) and type `lr`. It shows every command with a short explanation.
+
+```text
+lr status                          Show backup health
+lr add "C:\Games\MyGame\Saves"     Protect a folder and back it up now
+lr sync                            Back up everything that changed
+lr restore "Saves"                 Restore the latest backup
+```
+
+Always put paths in quotes. Scripts can add `--json` for clean output and `--yes` to skip questions.
 
 ---
 
@@ -135,6 +149,7 @@ Windows Defender may flag LRGEX Restore as a false positive (`Trojan:Win32/Bearf
 - Copies itself to your chosen home folder (self-copy)
 - Creates a scheduled task for automatic syncing (persistence)
 - Registers a right-click context menu (registry persistence)
+- Adds its folder to your user PATH, so the `lr` command works
 
 These are the app's core features, not malware behavior. The source code is fully open under GPL-3.0.
 

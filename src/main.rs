@@ -11,6 +11,7 @@ mod crashlog;
 mod ops;
 mod cli;
 mod cmdline;
+mod lr_path;
 
 fn main() {
     let typed = match cmdline::Typed::read() {
@@ -20,7 +21,7 @@ fn main() {
             std::process::exit(cli::refuse_unclear(&msg));
         }
     };
-    let mut args = typed.args;
+    let mut args = typed.args.clone();
     // `lr` alone shows the help page. `LRGEXRestore.exe` alone opens the window.
     if typed.via_lr && args.len() <= 1 {
         args.push("help".into());
@@ -37,6 +38,10 @@ fn main() {
                 crate::synclog::write(&msg);
             }
         }));
+        // The installed app may be older than the one in the home folder.
+        if let Some(code) = lr_path::newer_app_in_home().and_then(|exe| typed.hand_to(&exe)) {
+            std::process::exit(code);
+        }
         let code = cli::run(&args[1..], &typed.unsure, typed.via_lr);
         std::process::exit(code);
     }

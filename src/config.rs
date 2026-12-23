@@ -930,6 +930,13 @@ pub(crate) mod test_os_seam {
         pub right_click_enabled: bool,
         #[serde(default)]
         pub right_click_exe: Option<String>,
+        /// `None`: PATH cannot be read.
+        #[serde(default)]
+        pub user_path: Option<String>,
+        #[serde(default)]
+        pub machine_path: String,
+        #[serde(default)]
+        pub lr_path: Option<String>,
         #[serde(default)]
         pub fail_registry: bool,
         #[serde(default)]
@@ -1032,6 +1039,8 @@ pub fn set_canonical_home(path: &Path) {
 }
 
 pub fn clear_canonical_home() {
+    // Our PATH entry is remembered in the same registry key, so it goes first.
+    crate::lr_path::remove();
     #[cfg(debug_assertions)]
     if let Some(mut st) = test_os_seam::load() {
         st.home_path = None;

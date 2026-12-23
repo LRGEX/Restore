@@ -1,5 +1,23 @@
 # Patch Notes — LRGEX Restore
 
+## v1.8.0 — The `lr` command line
+
+### New: `lr`
+- Do everything from a terminal or a script: `lr status`, `lr add`, `lr sync`, `lr restore` and more. Type `lr` to see every command with an explanation
+- Works on the same backup folder, folder list and schedule as the window
+- `--json` for scripts and AI tools, clear exit codes, and a question before anything is replaced or deleted
+- Comes with the installer, the update inside the app and the portable file. Open a new terminal after updating
+- A path with special characters like `R&D` never leads to another folder: `lr` works on the exact folder, or it stops
+
+### Safer backups
+- The folder list is never saved over when it could not be read (for example while the cloud drive is offline)
+- A folder that waits for a locked backup is shown honestly, and turns the light red after 1 day
+- Moving saves to a new account number after a restore is all or nothing, and a failure is never shown as done
+- A real error is shown when a save, export, import or delete fails
+
+### Fixed
+- Find Game Saves no longer offers the whole `C:\Users` folder when the Windows user name is a number
+
 ## v1.7.5 — Windows Installer (Desktop + Start Menu) + Atomic Config Recovery
 
 ### Unified Windows Installer (`LRGEXRestore-Setup.exe`)

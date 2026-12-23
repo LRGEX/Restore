@@ -3,10 +3,10 @@
 ; Creates Desktop + Start Menu shortcuts and adds install dir to PATH immediately at install time.
 ; Never touches the user's cloud backup folder (LRGEX-saves) on uninstall.
 ;
-; TO COMPILE: ISCC.exe /DMyAppVersion=1.7.5 installer\lrgex-restore.iss
+; TO COMPILE: ISCC.exe /DMyAppVersion=1.8.0 installer\lrgex-restore.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.7.5"
+  #define MyAppVersion "1.8.0"
 #endif
 #define MyAppName      "LRGEX Restore"
 #define MyAppPublisher "LRGEX"
@@ -41,6 +41,8 @@ SetupIconFile=..\assets\app-icon.ico
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; The lr command: a small text file that starts the app next to it
+Source: "..\assets\lr.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; Created unconditionally (including /VERYSILENT for WinGet and Chocolatey)
