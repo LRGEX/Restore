@@ -125,6 +125,8 @@ pub struct FolderInfo {
     pub backup_size_bytes: Option<u64>,
     pub backup_age_secs: Option<u64>,
     pub version_count: Option<usize>,
+    pub before_restore_count: Option<usize>,
+    pub before_restore_files: Option<usize>,
     pub waiting_for_move: bool,
     pub waiting_since: Option<u64>,
     pub waiting_secs: Option<u64>,
@@ -215,6 +217,9 @@ pub struct RestorePairResult {
     pub path: String,
     pub ok: bool,
     pub message: String,
+    pub kept_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_restore_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,6 +229,7 @@ pub struct RestoreReport {
     pub results: Vec<RestorePairResult>,
     pub ok_count: usize,
     pub fail_count: usize,
+    pub total_kept_files: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -233,6 +239,16 @@ pub struct VersionInfo {
     #[serde(skip_serializing)]
     pub path: PathBuf,
     pub size_bytes: u64,
+    pub is_before_restore: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VersionRestoreOutcome {
+    pub message: String,
+    pub kept_count: usize,
+    pub before_restore_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -582,6 +598,8 @@ fn list_folders_basic_from_cfg(cfg: &mut Config, persist_is_game: bool) -> Vec<F
                 backup_size_bytes: None,
                 backup_age_secs: None,
                 version_count: None,
+                before_restore_count: None,
+                before_restore_files: None,
                 waiting_for_move: false,
                 waiting_since: j.waiting_since,
                 waiting_secs: None,
@@ -596,11 +614,17 @@ fn list_folders_basic_from_cfg(cfg: &mut Config, persist_is_game: bool) -> Vec<F
 }
 
 /// Fast folder list for GUI UI-thread refresh: reads config + caches newly
-/// detected `is_game = true` flags WITHOUT hitting the cloud drive for backup
-/// `stat` or `_versions` `read_dir` calls.
+/// detected `is_game = true` flags and checks `_versions/<key>` for any
+/// `"Before restore"` entries (for the orange dot) WITHOUT stat-ing backups.
 pub fn list_folders_basic() -> Vec<FolderInfo> {
     let mut cfg = config::load_config();
-    list_folders_basic_from_cfg(&mut cfg, true)
+    let mut out = list_folders_basic_from_cfg(&mut cfg, true);
+    for f in &mut out {
+        let (br_count, br_files) = sync::before_restore_summary(&config::trash_path_for(&f.path));
+        f.before_restore_count = Some(br_count);
+        f.before_restore_files = Some(br_files);
+    }
+    out
 }
 
 fn list_folders_from_cfg(cfg: &Config) -> Vec<FolderInfo> {
@@ -640,6 +664,9 @@ fn list_folders_from_cfg(cfg: &Config) -> Vec<FolderInfo> {
             f.backup_age_secs = None;
         }
         f.version_count = Some(count_versions_for_path(&f.path));
+        let (br_count, br_files) = sync::before_restore_summary(&config::trash_path_for(&f.path));
+        f.before_restore_count = Some(br_count);
+        f.before_restore_files = Some(br_files);
     }
     out
 }
@@ -1705,6 +1732,7 @@ where
             results: vec![],
             ok_count: 0,
             fail_count: 0,
+            total_kept_files: 0,
         };
     }
 
@@ -1725,6 +1753,7 @@ where
             results: vec![],
             ok_count: 0,
             fail_count: 0,
+            total_kept_files: 0,
         };
     }
 
@@ -1742,27 +1771,31 @@ where
     let mut results = Vec::with_capacity(total);
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
+    let mut total_kept_files = 0usize;
 
     for (i, source) in runnable.iter().enumerate() {
         let leaf = leaf_name(source);
         on_each(i, total, &leaf);
-        let (ok, reason) = sync::restore_pair_from_cloud(source);
+        let det = sync::restore_pair_from_cloud_detailed(source);
         synclog::write(&format!(
             "  [RESTORE] {} — {} — {}",
-            if ok { "OK" } else { "FAIL" },
+            if det.ok { "OK" } else { "FAIL" },
             leaf,
-            reason
+            det.message
         ));
-        if ok {
+        if det.ok {
             ok_count += 1;
+            total_kept_files += det.kept_count;
         } else {
             fail_count += 1;
         }
         results.push(RestorePairResult {
             name: leaf,
             path: source.clone(),
-            ok,
-            message: reason,
+            ok: det.ok,
+            message: det.message,
+            kept_count: det.kept_count,
+            before_restore_id: det.before_restore_id,
         });
     }
 
@@ -1777,6 +1810,7 @@ where
         results,
         ok_count,
         fail_count,
+        total_kept_files,
     }
 }
 
@@ -1857,11 +1891,55 @@ fn dir_size_shallow(dir: &Path) -> u64 {
 
 pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
     let versions_folder = config::trash_path_for(source);
+    let mut before_restores: Vec<VersionInfo> = vec![];
     let mut snapshots: Vec<VersionInfo> = vec![];
     if let Ok(entries) = std::fs::read_dir(&versions_folder) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if sync::is_snapshot_name(&name) && entry.path().is_dir() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            if sync::is_before_restore_name(&name) {
+                let meta = sync::read_before_restore_meta(&entry.path());
+                let created = meta
+                    .as_ref()
+                    .map(|m| m.created.clone())
+                    .unwrap_or_else(|| {
+                        let ts = &name[sync::BEFORE_RESTORE_PREFIX.len()..];
+                        if ts.len() >= 15 && sync::is_snapshot_name(&ts[..15]) {
+                            format!(
+                                "{}-{}-{} {}:{}:{}",
+                                &ts[0..4],
+                                &ts[4..6],
+                                &ts[6..8],
+                                &ts[9..11],
+                                &ts[11..13],
+                                &ts[13..15]
+                            )
+                        } else {
+                            ts.to_string()
+                        }
+                    });
+                let file_count = meta.as_ref().map(|m| m.file_count);
+                let display = match file_count {
+                    Some(n) => format!(
+                        "Before restore — {} ({} {})",
+                        created,
+                        n,
+                        if n == 1 { "file" } else { "files" }
+                    ),
+                    None => format!("Before restore — {}", created),
+                };
+                let size_bytes = dir_size_shallow(&entry.path());
+                before_restores.push(VersionInfo {
+                    id: name,
+                    display,
+                    path: entry.path(),
+                    size_bytes,
+                    is_before_restore: true,
+                    file_count,
+                });
+            } else if sync::is_snapshot_name(&name) {
                 let display = format!(
                     "{}-{}-{} {}:{}:{}",
                     &name[0..4],
@@ -1877,12 +1955,16 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
                     display,
                     path: entry.path(),
                     size_bytes,
+                    is_before_restore: false,
+                    file_count: None,
                 });
             }
         }
     }
+    before_restores.sort_by(|a, b| b.id.cmp(&a.id)); // newest first
     snapshots.sort_by(|a, b| b.id.cmp(&a.id)); // newest first
-    snapshots
+    before_restores.extend(snapshots);
+    before_restores
 }
 
 pub fn list_versions(target: &str) -> Result<(String, Vec<VersionInfo>), String> {
@@ -1900,7 +1982,10 @@ pub fn list_versions(target: &str) -> Result<(String, Vec<VersionInfo>), String>
     Ok((source, versions))
 }
 
-pub fn restore_version(target: &str, version_id: &str) -> Result<String, String> {
+pub fn restore_version_detailed(
+    target: &str,
+    version_id: &str,
+) -> Result<VersionRestoreOutcome, String> {
     let cfg = config::try_load_config()?;
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     let j = &cfg.junctions[idx];
@@ -1931,21 +2016,99 @@ pub fn restore_version(target: &str, version_id: &str) -> Result<String, String>
                 available.join(", ")
             )
         })?;
-    let (ok, msg) = sync::restore_snapshot(&snap.path, &source);
-    if ok {
-        Ok(format!(
-            "Restored '{}' from snapshot {} ({}).",
+    let det = sync::restore_snapshot_detailed(&snap.path, &source);
+    if det.ok {
+        let mut msg = format!(
+            "Restored '{}' from {} ({}).",
             leaf_name(&source),
             snap.id,
             snap.display
-        ))
+        );
+        if det.kept_count > 0 {
+            msg.push_str(&format!(
+                " {} {} from this PC kept in Versions -> \"Before restore\".",
+                det.kept_count,
+                if det.kept_count == 1 { "file" } else { "files" }
+            ));
+        }
+        Ok(VersionRestoreOutcome {
+            message: msg,
+            kept_count: det.kept_count,
+            before_restore_id: det.before_restore_id,
+        })
     } else {
-        Err(if msg.is_empty() {
-            "Snapshot restore failed.".into()
+        Err(if det.message.is_empty() {
+            "Version restore failed.".into()
         } else {
-            msg
+            det.message
         })
     }
+}
+
+pub fn restore_version(target: &str, version_id: &str) -> Result<String, String> {
+    restore_version_detailed(target, version_id).map(|o| o.message)
+}
+
+/// Delete a `"Before restore"` entry for `target`. Refuses normal version snapshots.
+pub fn delete_before_restore(target: &str, version_id: &str) -> Result<String, String> {
+    let cfg = config::try_load_config()?;
+    let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
+    let j = &cfg.junctions[idx];
+    if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
+        return Err(format!(
+            "Folder '{}' is waiting for a locked backup move — cannot delete kept files now.",
+            leaf_name(&j.source_path)
+        ));
+    }
+
+    let (source, versions) = list_versions(target)?;
+    let needle = version_id.trim();
+    let snap = versions
+        .iter()
+        .find(|v| v.id == needle)
+        .ok_or_else(|| {
+            let available: Vec<&str> = versions
+                .iter()
+                .filter(|v| v.is_before_restore)
+                .map(|v| v.id.as_str())
+                .collect();
+            if available.is_empty() {
+                format!("No 'Before restore' entries found for '{}'.", leaf_name(&source))
+            } else {
+                format!(
+                    "'Before restore' entry '{}' not found for '{}'. Available: {}",
+                    version_id,
+                    leaf_name(&source),
+                    available.join(", ")
+                )
+            }
+        })?;
+    if !snap.is_before_restore || !sync::is_before_restore_name(&snap.id) {
+        return Err(
+            "Delete works only on 'Before restore' entries — normal saved versions cannot be deleted here."
+                .into(),
+        );
+    }
+
+    let _pair_lock = sync::acquire_pair_lock(sync::effective_lock_timeout_ms(10_000)).ok_or_else(
+        || {
+            "A sync is running — cannot delete 'Before restore' right now. Try again in a moment."
+                .to_string()
+        },
+    )?;
+
+    sync::remove_tree_readonly_safe(&snap.path);
+    if snap.path.exists() {
+        return Err(format!(
+            "Could not delete '{}' (a file may be locked by a cloud drive or another app).",
+            snap.id
+        ));
+    }
+    Ok(format!(
+        "Deleted '{}' for '{}'.",
+        snap.display,
+        leaf_name(&source)
+    ))
 }
 
 // ==================== SCAN & REPAIR ====================
@@ -6939,5 +7102,298 @@ mod tests {
             started.elapsed().as_secs_f64()
         );
         clear_readonly_and_remove(&src);
+    }
+
+    #[test]
+    fn test_restore_faults_every_step_leaves_folder_intact_or_recovers() {
+        use std::collections::BTreeMap;
+
+        fn snap_dir(root: &Path) -> BTreeMap<String, Vec<u8>> {
+            fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+                let Ok(rd) = std::fs::read_dir(cur) else { return };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let Ok(ft) = e.file_type() else { continue };
+                    if ft.is_symlink() { continue; }
+                    if ft.is_dir() {
+                        walk(base, &p, out);
+                    } else if ft.is_file() {
+                        let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                        out.insert(rel, std::fs::read(&p).unwrap());
+                    }
+                }
+            }
+            let mut m = BTreeMap::new();
+            if root.exists() {
+                walk(root, root, &mut m);
+            }
+            m
+        }
+
+        let th = TempHome::new("restore_faults");
+        let src = th.sources.join("CustomerDocs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("old.txt"), b"backup-old").unwrap();
+        std::fs::write(src.join("shared.txt"), b"backup-shared").unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        assert!(add_folder(&src_str, true, false, true).unwrap().sync_ok);
+
+        // Customer adds a new file and edits shared.txt on the new PC.
+        std::fs::write(src.join("new_pc.txt"), b"customer-new-file").unwrap();
+        std::fs::write(src.join("shared.txt"), b"customer-edited-shared").unwrap();
+        let before_pc = snap_dir(&src);
+        let versions_dir = config::trash_path_for(&src_str);
+
+        // 1. Real locked file in destination -> rename(dest, bak) fails, folder & versions untouched.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(src.join("new_pc.txt"))
+                .unwrap();
+            let det = sync::restore_pair_from_cloud_detailed(&src_str);
+            assert!(!det.ok, "locked destination must fail cleanly");
+            drop(_lock);
+            assert_eq!(snap_dir(&src), before_pc, "locked failure must leave folder unchanged");
+            assert_eq!(sync::before_restore_summary(&versions_dir).0, 0, "no orphan Before restore on locked failure");
+        }
+
+        // 2. Failure while saving "Before restore" -> folder untouched, no partial Before restore.
+        sync::set_test_restore_fault(Some(sync::TestRestoreFault::FailKeepingBeforeRestore));
+        let det = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(!det.ok);
+        assert_eq!(snap_dir(&src), before_pc);
+        assert_eq!(sync::before_restore_summary(&versions_dir).0, 0);
+
+        // 3. Real I/O error while saving "Before restore" (file blocking _versions/<key>) -> folder untouched.
+        let _ = std::fs::remove_dir_all(&versions_dir);
+        std::fs::create_dir_all(versions_dir.parent().unwrap()).unwrap();
+        std::fs::write(&versions_dir, b"blocking-file").unwrap();
+        let det = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(!det.ok, "blocked versions dir must fail before touching destination");
+        assert_eq!(snap_dir(&src), before_pc);
+        std::fs::remove_file(&versions_dir).unwrap();
+
+        // 4. Failure while copying PC-only file into staging -> folder untouched, Before restore rolled back.
+        sync::set_test_restore_fault(Some(sync::TestRestoreFault::FailCopyingPcOnly));
+        let det = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(!det.ok);
+        assert_eq!(snap_dir(&src), before_pc);
+        assert_eq!(sync::before_restore_summary(&versions_dir).0, 0);
+
+        // 5. Failure right before swap -> folder untouched, Before restore rolled back.
+        sync::set_test_restore_fault(Some(sync::TestRestoreFault::FailBeforeSwapRenameDest));
+        let det = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(!det.ok);
+        assert_eq!(snap_dir(&src), before_pc);
+        assert_eq!(sync::before_restore_summary(&versions_dir).0, 0);
+
+        // 6. Simulated kill right after rename(dest, bak) BEFORE rename(temp, dest):
+        //    dest is temporarily missing, bak holds 100% of original folder, Before restore is safe.
+        //    Next restore automatically recovers bak -> dest first and completes with zero data loss!
+        sync::set_test_restore_fault(Some(sync::TestRestoreFault::FailAfterRenameDestBeforeRenameTemp));
+        let det = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(!det.ok);
+        assert!(!src.exists(), "simulated kill left dest at bak");
+        let det2 = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(det2.ok, "recovery restore must succeed: {}", det2.message);
+        assert_eq!(std::fs::read(src.join("old.txt")).unwrap(), b"backup-old");
+        assert_eq!(std::fs::read(src.join("shared.txt")).unwrap(), b"backup-shared");
+        assert_eq!(std::fs::read(src.join("new_pc.txt")).unwrap(), b"customer-new-file");
+        assert!(sync::before_restore_summary(&versions_dir).0 >= 1);
+
+        // 7. Simulated kill right after rename(temp, dest) BEFORE deleting bak:
+        //    dest already has all restored + PC-only files, and next sweep cleans bak!
+        std::fs::write(src.join("shared.txt"), b"edited-again").unwrap();
+        sync::set_test_restore_fault(Some(sync::TestRestoreFault::FailAfterSwapBeforeCleanupBak));
+        let det3 = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(det3.ok);
+        assert_eq!(std::fs::read(src.join("shared.txt")).unwrap(), b"backup-shared");
+        assert_eq!(std::fs::read(src.join("new_pc.txt")).unwrap(), b"customer-new-file");
+
+        // 8. sweep_orphaned_restore_dirs recovers a dead PID's bak when dest is missing!
+        let dead_bak = th.sources.join("CustomerDocs.lrgex_bak.999999");
+        std::fs::rename(&src, &dead_bak).unwrap();
+        assert!(!src.exists());
+        let cfg = config::load_config();
+        sync::sweep_orphaned_restore_dirs(&cfg);
+        assert!(src.exists(), "sweep must recover dead PID bak back to dest");
+        assert_eq!(std::fs::read(src.join("new_pc.txt")).unwrap(), b"customer-new-file");
+    }
+
+    #[test]
+    fn test_restore_game_versions_before_restore_links_legacy_raw_and_cleanup_immunity() {
+        let th = TempHome::new("restore_rules_matrix");
+
+        // --- A. Game folder: replaced completely (never mixed), whole save to Before restore ---
+        let game_dir = th.sources.join("Saved Games").join("MyRpg");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(game_dir.join("slot1.sav"), b"old-game-save").unwrap();
+        let game_str = game_dir.to_string_lossy().to_string();
+        let added_game = add_folder(&game_str, true, true, true).unwrap();
+        assert!(added_game.sync_ok);
+
+        std::fs::write(game_dir.join("slot1.sav"), b"new-game-save").unwrap();
+        std::fs::write(game_dir.join("slot2.sav"), b"new-extra-slot").unwrap();
+        let det = sync::restore_pair_from_cloud_detailed(&game_str);
+        assert!(det.ok);
+        assert_eq!(det.kept_count, 2, "whole game save (2 files) must be kept");
+        let game_br_id = det.before_restore_id.clone().expect("game Before restore id");
+        assert_eq!(std::fs::read(game_dir.join("slot1.sav")).unwrap(), b"old-game-save");
+        assert!(!game_dir.join("slot2.sav").exists(), "game folder must not mix saves");
+
+        // Restoring game's Before restore returns the whole previous game save!
+        let g_back = restore_version_detailed(&game_str, &game_br_id).unwrap();
+        assert_eq!(std::fs::read(game_dir.join("slot1.sav")).unwrap(), b"new-game-save");
+        assert_eq!(std::fs::read(game_dir.join("slot2.sav")).unwrap(), b"new-extra-slot");
+        assert_eq!(g_back.kept_count, 1, "replaced backup save also kept in Before restore");
+
+        // --- B. Normal version restore + Before restore overlay + Max Versions immunity + Delete ---
+        let doc_dir = th.sources.join("NormalDocs");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        std::fs::write(doc_dir.join("file1.txt"), b"v1-content").unwrap();
+        std::fs::write(doc_dir.join("stay.txt"), b"v1-stay").unwrap();
+        let doc_str = doc_dir.to_string_lossy().to_string();
+        assert!(add_folder(&doc_str, true, false, true).unwrap().sync_ok);
+
+        // Sync v2 so v1 becomes a normal version snapshot
+        std::fs::write(doc_dir.join("file1.txt"), b"v2-content").unwrap();
+        assert_eq!(sync_one(&doc_str, true).unwrap().outcome, "ok");
+        let normal_v1_id = list_versions_for_source(&doc_str)
+            .into_iter()
+            .find(|v| !v.is_before_restore)
+            .expect("normal v1 snapshot")
+            .id;
+
+        // Add PC-only file + edit file1 -> restore normal v1 makes folder exact v1,
+        // and puts BOTH pc_only.txt and edited file1.txt into Before restore!
+        std::fs::write(doc_dir.join("pc_only.txt"), b"added-after-v2").unwrap();
+        std::fs::write(doc_dir.join("file1.txt"), b"v2-edited").unwrap();
+        let vr = restore_version_detailed(&doc_str, &normal_v1_id).unwrap();
+        assert_eq!(vr.kept_count, 2);
+        let br_id = vr.before_restore_id.expect("Before restore from version restore");
+        assert_eq!(std::fs::read(doc_dir.join("file1.txt")).unwrap(), b"v1-content");
+        assert_eq!(std::fs::read(doc_dir.join("stay.txt")).unwrap(), b"v1-stay");
+        assert!(!doc_dir.join("pc_only.txt").exists(), "normal version restore matches that version");
+
+        // Modify stay.txt, then restore Before restore: must return ONLY its files (file1 + pc_only)
+        // and leave stay.txt untouched!
+        std::fs::write(doc_dir.join("stay.txt"), b"touched-after-restore").unwrap();
+        let _ = restore_version_detailed(&doc_str, &br_id).unwrap();
+        assert_eq!(std::fs::read(doc_dir.join("file1.txt")).unwrap(), b"v2-edited");
+        assert_eq!(std::fs::read(doc_dir.join("pc_only.txt")).unwrap(), b"added-after-v2");
+        assert_eq!(
+            std::fs::read(doc_dir.join("stay.txt")).unwrap(),
+            b"touched-after-restore",
+            "restoring Before restore must not touch the rest of the folder"
+        );
+
+        // Max Versions = 1 + multiple syncs must NEVER delete Before restore!
+        set_max_versions(1).unwrap();
+        for i in 0..3 {
+            std::fs::write(doc_dir.join("file1.txt"), format!("sync-{}", i)).unwrap();
+            let _ = sync_one(&doc_str, true).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let all_vers = list_versions_for_source(&doc_str);
+        let normal_count = all_vers.iter().filter(|v| !v.is_before_restore).count();
+        let br_entries: Vec<_> = all_vers.iter().filter(|v| v.is_before_restore).collect();
+        assert!(normal_count <= 1, "max_versions=1 must prune normal versions");
+        assert!(!br_entries.is_empty(), "Before restore must survive automatic cleanup");
+
+        // Delete refuses normal version, succeeds on Before restore!
+        if let Some(norm) = all_vers.iter().find(|v| !v.is_before_restore) {
+            assert!(
+                delete_before_restore(&doc_str, &norm.id).is_err(),
+                "delete_before_restore must refuse normal versions"
+            );
+        }
+        for br in br_entries {
+            delete_before_restore(&doc_str, &br.id).unwrap();
+        }
+        assert_eq!(
+            list_versions_for_source(&doc_str)
+                .iter()
+                .filter(|v| v.is_before_restore)
+                .count(),
+            0
+        );
+
+        // --- C. SQLite WAL companions: main DB same bytes + PC WAL -> both kept together, no WAL leak ---
+        let db_dir = th.sources.join("DbFolder");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(db_dir.join("app.db"), b"sqlite-main-bytes-v1").unwrap();
+        let db_str = db_dir.to_string_lossy().to_string();
+        assert!(add_folder(&db_str, true, false, true).unwrap().sync_ok);
+
+        // On PC: app.db has IDENTICAL bytes, but app.db-wal and app.db-shm hold uncheckpointed edits!
+        std::fs::write(db_dir.join("app.db-wal"), b"wal-new-rows").unwrap();
+        std::fs::write(db_dir.join("app.db-shm"), b"shm-index").unwrap();
+        let db_det = sync::restore_pair_from_cloud_detailed(&db_str);
+        assert!(db_det.ok);
+        assert_eq!(db_det.kept_count, 3, "app.db + app.db-wal + app.db-shm must be kept together");
+        assert!(!db_dir.join("app.db-wal").exists(), "PC WAL must not remain next to restored app.db");
+        assert!(!db_dir.join("app.db-shm").exists(), "PC SHM must not remain next to restored app.db");
+        assert_eq!(std::fs::read(db_dir.join("app.db")).unwrap(), b"sqlite-main-bytes-v1");
+
+        // --- D. Directory junction inside folder stays as a junction, never followed ---
+        #[cfg(windows)]
+        {
+            let link_folder = th.sources.join("FolderWithJunction");
+            let ext_target = th.sources.join("ExternalJunctionTarget");
+            std::fs::create_dir_all(&link_folder).unwrap();
+            std::fs::create_dir_all(&ext_target).unwrap();
+            std::fs::write(link_folder.join("doc.txt"), b"v1").unwrap();
+            std::fs::write(ext_target.join("secret.txt"), b"external-data").unwrap();
+            let lf_str = link_folder.to_string_lossy().to_string();
+            assert!(add_folder(&lf_str, true, false, true).unwrap().sync_ok);
+
+            let junc_path = link_folder.join("LinkedSub");
+            let st = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junc_path.to_string_lossy(),
+                    &ext_target.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(st.success());
+
+            let ldet = sync::restore_pair_from_cloud_detailed(&lf_str);
+            assert!(ldet.ok, "restore with junction failed: {}", ldet.message);
+            let meta = std::fs::symlink_metadata(&junc_path).expect("junction must still exist");
+            assert!(meta.file_type().is_symlink(), "junction must stay a link, not copied dir");
+            assert_eq!(
+                std::fs::read(ext_target.join("secret.txt")).unwrap(),
+                b"external-data",
+                "junction target must never be modified or deleted"
+            );
+            let _ = std::fs::remove_dir(&junc_path);
+        }
+
+        // --- E. Legacy raw-folder backup fallback uses the same safe restore engine ---
+        let raw_dir = th.sources.join("LegacyRawDocs");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        let raw_str = raw_dir.to_string_lossy().to_string();
+        add_folder_config(&raw_str, true, false).unwrap();
+        let legacy_src = th.home.join("LegacyRawDocs");
+        std::fs::create_dir_all(&legacy_src).unwrap();
+        std::fs::write(legacy_src.join("old.txt"), b"legacy-old").unwrap();
+        std::fs::write(legacy_src.join("shared.txt"), b"legacy-shared").unwrap();
+
+        std::fs::write(raw_dir.join("new_pc.txt"), b"pc-only-legacy").unwrap();
+        std::fs::write(raw_dir.join("shared.txt"), b"pc-edited-legacy").unwrap();
+
+        let rdet = sync::restore_pair_from_cloud_detailed(&raw_str);
+        assert!(rdet.ok, "legacy raw restore failed: {}", rdet.message);
+        assert_eq!(rdet.kept_count, 1);
+        assert_eq!(std::fs::read(raw_dir.join("old.txt")).unwrap(), b"legacy-old");
+        assert_eq!(std::fs::read(raw_dir.join("shared.txt")).unwrap(), b"legacy-shared");
+        assert_eq!(std::fs::read(raw_dir.join("new_pc.txt")).unwrap(), b"pc-only-legacy");
     }
 }

@@ -149,7 +149,7 @@ The files come from your backup, not from the old disk:
 > **Tip:** Update to **v1.8.0** before moving to a new PC. Earlier versions (up to v1.7.5) could follow a Windows-drive folder onto the old Windows disk when it was plugged in.
 >
 > **If a folder already shows the letter of the old disk:**
-> - **To keep your old backup and version history:** unplug the old disk, create the target folder on the Windows drive if needed, and use **Tools → Repair Missing Folders…** (or run `lr repair "<old path>" "<new path>"`). Press **Restore Now** only if the folder on the Windows drive has no newer files you want to keep — restoring replaces the whole folder.
+> - **To keep your old backup and version history:** unplug the old disk, create the target folder on the Windows drive if needed, and use **Tools → Repair Missing Folders…** (or run `lr repair "<old path>" "<new path>"`). Press **Restore Now** only if you want the backed-up files back on top of this PC's folder (new files on this PC stay in normal folders, and any replaced files are kept in **Versions → "Before restore"**; game folders are replaced completely after keeping this PC's save in **"Before restore"**).
 > - **If your newer files are already on the Windows drive:** click **Stop Protecting**, answer **No** to deleting the backup, and protect the folder on the Windows drive again (this starts a fresh backup there).
 
 ---

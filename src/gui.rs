@@ -8,6 +8,8 @@ slint::slint! {
         name: string,
         auto_restore: string,
         is_game: bool,
+        before_restore_count: int,
+        before_restore_files: int,
     }
 
     export struct GameSaveEntry {
@@ -19,6 +21,7 @@ slint::slint! {
 
     export struct VersionEntry {
         display: string,
+        is_before_restore: bool,
     }
 
     component MenuItem inherits Rectangle {
@@ -56,6 +59,7 @@ slint::slint! {
         in-out property <bool> menu-open: false;
         in-out property <int> selected-index: -1;
         in-out property <bool> versions-visible: false;
+        in-out property <bool> versions-has-before-restore: false;
         in-out property <[VersionEntry]> versions-list: [];
 
         // v1.7.2: Find Game Saves — checkbox selection panel
@@ -98,6 +102,7 @@ slint::slint! {
         callback uninstall-clicked();
         callback versions-clicked(int);
         callback restore-version();
+        callback delete-version();
         callback find-games-clicked();
         callback repair-paths-clicked();
         callback preview-version();
@@ -261,7 +266,32 @@ slint::slint! {
                                 background: vbtn.has-hover ? #3a3a3a : #2d2d2d;
                                 border-radius: 3px;
                                 Text { text: "Versions"; color: #cb803c; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                                if entry.before_restore_count > 0 : Rectangle {
+                                    x: parent.width - 7px;
+                                    y: 2px;
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #ff9800;
+                                }
                                 vbtn := TouchArea { clicked => { root.versions-clicked(i); } }
+                                if vbtn.has-hover && entry.before_restore_count > 0 : Rectangle {
+                                    x: -170px;
+                                    y: -26px;
+                                    width: 238px;
+                                    height: 22px;
+                                    background: #111;
+                                    border-radius: 3px;
+                                    border-width: 1px;
+                                    border-color: #ff9800;
+                                    Text {
+                                        text: "Before restore: " + entry.before_restore_files + (entry.before_restore_files == 1 ? " file kept" : " files kept");
+                                        color: #ffcc80;
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
                         }
                     }
@@ -444,14 +474,15 @@ slint::slint! {
                                 vta := TouchArea { clicked => { root.selected-version = i; } }
                                 Text {
                                     text: entry.display;
-                                    color: i == root.selected-version ? white : #f0f0f0;
+                                    color: i == root.selected-version ? white : (entry.is_before_restore ? #ffb74d : #f0f0f0);
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
                         }
                     }
 
-                    HorizontalLayout {
+                    if !root.versions-has-before-restore : HorizontalLayout {
                         spacing: 12px;
                         alignment: center;
                         Rectangle {
@@ -474,6 +505,38 @@ slint::slint! {
                             border-radius: 4px;
                             Text { text: "Close"; color: #f0f0f0; horizontal-alignment: center; vertical-alignment: center; }
                             cbtn := TouchArea { clicked => { root.close-versions(); } }
+                        }
+                    }
+                    if root.versions-has-before-restore : HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: pbtn2.has-hover ? #3a3a3a : #2d2d2d;
+                            border-radius: 4px;
+                            Text { text: "Preview"; color: #cb803c; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; }
+                            pbtn2 := TouchArea { clicked => { root.preview-version(); } }
+                        }
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: rbtn2.has-hover ? #d89554 : #cb803c;
+                            border-radius: 4px;
+                            Text { text: "Restore"; color: white; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; }
+                            rbtn2 := TouchArea { clicked => { root.restore-version(); } }
+                        }
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: dbtn.has-hover ? #5a2626 : #3a2222;
+                            border-radius: 4px;
+                            Text { text: "Delete"; color: #ff8a80; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; }
+                            dbtn := TouchArea { clicked => { root.delete-version(); } }
+                        }
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: cbtn2.has-hover ? #3a3a3a : #2d2d2d;
+                            border-radius: 4px;
+                            Text { text: "Close"; color: #f0f0f0; horizontal-alignment: center; vertical-alignment: center; }
+                            cbtn2 := TouchArea { clicked => { root.close-versions(); } }
                         }
                     }
                 }
@@ -1188,7 +1251,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                 });
                 stop_hb.store(true, std::sync::atomic::Ordering::Relaxed);
 
-                let (msg, failed) = if report.aborted {
+                let (mut msg, failed) = if report.aborted {
                     let m = format!(
                         "RESTORE ABORTED — all {} folder(s) failed pre-check:\n\n{}",
                         report.precheck_skipped.len(),
@@ -1219,7 +1282,16 @@ pub fn run() -> Option<std::path::PathBuf> {
                     }
                     (m, report.fail_count > 0)
                 };
+                if report.total_kept_files > 0 {
+                    msg.push_str(&format!(
+                        "\n\n{} {} from this PC {} kept in Versions -> \"Before restore\".",
+                        report.total_kept_files,
+                        if report.total_kept_files == 1 { "file" } else { "files" },
+                        if report.total_kept_files == 1 { "was" } else { "were" }
+                    ));
+                }
                 w2.upgrade_in_event_loop(move |a| {
+                    refresh_folders(&a);
                     a.set_restore_msg(msg.into());
                     a.set_restore_failed(failed);
                     a.set_restore_done(true);
@@ -1825,12 +1897,17 @@ pub fn run() -> Option<std::path::PathBuf> {
             }
 
             // Populate Slint model
+            let has_before_restore = snapshots.iter().any(|v| v.is_before_restore);
             let model = slint::VecModel::from_iter(
-                snapshots.iter().map(|v| VersionEntry { display: v.display.clone().into() })
+                snapshots.iter().map(|v| VersionEntry {
+                    display: v.display.clone().into(),
+                    is_before_restore: v.is_before_restore,
+                })
             );
             *vs.borrow_mut() = (snapshots, source);
 
             a.set_versions_title(format!("Versions ({})", leaf).into());
+            a.set_versions_has_before_restore(has_before_restore);
             a.set_versions_list(slint::ModelRc::new(model));
             a.set_selected_version(-1);
             a.set_versions_visible(true);
@@ -1856,20 +1933,36 @@ pub fn run() -> Option<std::path::PathBuf> {
             let i = idx as usize;
             if i >= versions.len() { return; }
 
+            let confirm_desc = if versions[i].is_before_restore {
+                "Restore the kept files from this 'Before restore' copy?\nAny replaced files will also be kept in Versions -> \"Before restore\"."
+            } else {
+                "Restore entire folder from this version?\nReplaced or removed files will be kept in Versions -> \"Before restore\"."
+            };
             let confirm = rfd::MessageDialog::new()
                 .set_title("Confirm Restore")
-                .set_description("Restore entire folder from this version?\nThis will overwrite current files.")
+                .set_description(confirm_desc)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show() == rfd::MessageDialogResult::Yes;
             if !confirm { return; }
 
-            let res = ops::restore_version(&source, &versions[i].id);
+            let res = ops::restore_version_detailed(&source, &versions[i].id);
             a.set_versions_visible(false);
+            refresh_folders(&a);
             match res {
-                Ok(_) => {
+                Ok(outcome) => {
+                    let desc = if outcome.kept_count > 0 {
+                        format!(
+                            "Folder restored successfully.\n\n{} {} from this PC {} kept in Versions -> \"Before restore\".",
+                            outcome.kept_count,
+                            if outcome.kept_count == 1 { "file" } else { "files" },
+                            if outcome.kept_count == 1 { "was" } else { "were" }
+                        )
+                    } else {
+                        "Folder restored successfully.".to_string()
+                    };
                     rfd::MessageDialog::new()
                         .set_title("Restored")
-                        .set_description("Folder restored successfully.")
+                        .set_description(&desc)
                         .set_buttons(rfd::MessageButtons::Ok)
                         .show();
                 }
@@ -1877,6 +1970,73 @@ pub fn run() -> Option<std::path::PathBuf> {
                     rfd::MessageDialog::new()
                         .set_title("Restore Failed")
                         .set_description(&format!("Error: {}", msg))
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
+            }
+        });
+    }
+
+    // --- Delete selected "Before restore" entry (asks once; refuses normal versions) ---
+    {
+        let w = app.as_weak();
+        let vs = version_state.clone();
+        app.on_delete_version(move || {
+            let a = match w.upgrade() { Some(a) => a, None => return };
+            let idx = a.get_selected_version();
+            if idx < 0 {
+                rfd::MessageDialog::new()
+                    .set_title("Delete")
+                    .set_description("Select a 'Before restore' entry first.")
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                return;
+            }
+            let (versions, source) = vs.borrow().clone();
+            let i = idx as usize;
+            if i >= versions.len() { return; }
+            if !versions[i].is_before_restore {
+                rfd::MessageDialog::new()
+                    .set_title("Delete")
+                    .set_description("Delete works only on 'Before restore' entries. Normal saved versions cannot be deleted here.")
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                return;
+            }
+            let confirm = rfd::MessageDialog::new()
+                .set_title("Delete Kept Files")
+                .set_description(&format!(
+                    "Delete this 'Before restore' copy?\n\n{}\n\nThese kept files will be permanently deleted.",
+                    versions[i].display
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show() == rfd::MessageDialogResult::Yes;
+            if !confirm { return; }
+
+            match ops::delete_before_restore(&source, &versions[i].id) {
+                Ok(_) => {
+                    let updated = ops::list_versions_for_source(&source);
+                    let has_br = updated.iter().any(|v| v.is_before_restore);
+                    let model = slint::VecModel::from_iter(
+                        updated.iter().map(|v| VersionEntry {
+                            display: v.display.clone().into(),
+                            is_before_restore: v.is_before_restore,
+                        })
+                    );
+                    let is_empty = updated.is_empty();
+                    *vs.borrow_mut() = (updated, source);
+                    a.set_versions_has_before_restore(has_br);
+                    a.set_versions_list(slint::ModelRc::new(model));
+                    a.set_selected_version(-1);
+                    if is_empty {
+                        a.set_versions_visible(false);
+                    }
+                    refresh_folders(&a);
+                }
+                Err(msg) => {
+                    rfd::MessageDialog::new()
+                        .set_title("Error")
+                        .set_description(&msg)
                         .set_buttons(rfd::MessageButtons::Ok)
                         .show();
                 }
@@ -2689,6 +2849,8 @@ fn refresh_folders(app: &App) {
         name: f.name.into(),
         auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
         is_game: f.is_game,
+        before_restore_count: f.before_restore_count.unwrap_or(0) as i32,
+        before_restore_files: f.before_restore_files.unwrap_or(0) as i32,
     }));
     app.set_folders(slint::ModelRc::new(model));
 }

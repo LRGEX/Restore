@@ -669,6 +669,140 @@ Test 'Buttons: the older versions of a folder' {
     } finally { Close-Window; Good restore $normal --yes | Out-Null }
 }
 
+Test 'Restore keeps new files, shows Before restore with Delete, works for games and SQLite' {
+    $before = Get-Protected
+    $appDir = "$data\ProgramNotes"
+    $gameDir = "$data\Saved Games\RobotKeepGame"
+    $dbDir = "$data\AppSqlDb"
+    $status = "$cloud\.lrgex\sync-status.json"
+    try {
+        # 1. Normal folder: backed up, then recreated with a new file + one edited file.
+        New-Item -ItemType Directory $appDir -Force | Out-Null
+        Set-Content "$appDir\old.txt" 'from-backup' -NoNewline
+        Set-Content "$appDir\shared.txt" 'backup-v1' -NoNewline
+        Good add $appDir | Out-Null
+
+        Set-Content "$appDir\new_customer.txt" 'keep-this-new-file' -NoNewline
+        Set-Content "$appDir\shared.txt" 'edited-on-new-pc' -NoNewline
+
+        # Pin status bar timestamp for deterministic picture comparison.
+        $now = Get-Content $status -Raw | ConvertFrom-Json
+        $now.last_sync = '2026-01-01 12:00:00 PM'
+        $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
+
+        Open-Window
+        Press 'ProgramNotes'
+        Press 'Restore Now'
+        Wait-For { Find-Text 'Restore Complete' } 'Restore did not complete' 60 | Out-Null
+        Need ((@(Get-Shown).Name -join ' ') -like '*1 file from this PC was kept in Versions*Before restore*') 'Restore Complete did not mention kept file in Before restore'
+        Press 'OK'
+
+        Need ((Get-Content "$appDir\old.txt" -Raw) -eq 'from-backup') 'Backup file did not return'
+        Need ((Get-Content "$appDir\shared.txt" -Raw) -eq 'backup-v1') 'Conflicting file did not restore from backup'
+        Need ((Get-Content "$appDir\new_customer.txt" -Raw) -eq 'keep-this-new-file') 'PC-only customer file was lost'
+        $listEntry = (Json list).folders | Where-Object { $_.name -eq 'ProgramNotes' }
+        Need ($listEntry.before_restore_count -eq 1 -and $listEntry.before_restore_files -eq 1) 'lr list did not report 1 kept file'
+
+        # Capture new picture of the main window showing the orange dot on Versions.
+        Press 'ProgramNotes'  # deselect row for clean main picture
+        Look 'kept-dot'
+
+        # Open Versions, capture new picture showing Before restore + Delete button.
+        Press 'Versions' -row 'ProgramNotes'
+        $brDisplay = (Json versions $appDir).versions[0].display
+        Need ($brDisplay -like 'Before restore*1 file*') "Unexpected Before restore label: $brDisplay"
+        Look 'versions-delete' '^v\d+\.\d+\.\d+$|\d{4}-\d\d-\d\d '
+
+        # Preview Before restore.
+        $others = @(Get-Process).Id
+        Press $brDisplay
+        Press 'Preview'
+        Wait-For { @(Get-Shown).Name -match '^(Opened in archiver|Preview opened in Explorer)\.$' } 'Preview of Before restore did not open' | Out-Null
+        Start-Sleep 2
+        Get-Process 7zFM -ErrorAction SilentlyContinue | Where-Object Id -notin $others | Stop-Process -Force
+
+        # Restore Before restore: brings back ONLY its file without touching the rest.
+        Press 'Restore'
+        Answer 'Confirm Restore' 'Yes'
+        Answer 'Restored' 'OK' '*successfully*'
+        Need ((Get-Content "$appDir\shared.txt" -Raw) -eq 'edited-on-new-pc') 'Restoring Before restore did not return edited file'
+        Need ((Get-Content "$appDir\old.txt" -Raw) -eq 'from-backup') 'Restoring Before restore touched unrelated backup file'
+        Need ((Get-Content "$appDir\new_customer.txt" -Raw) -eq 'keep-this-new-file') 'Restoring Before restore touched PC-only file'
+
+        # Delete every Before restore entry via the Versions Delete button.
+        while (@((Json versions $appDir).versions | Where-Object { $_.is_before_restore }).Count -gt 0) {
+            Press 'Versions' -row 'ProgramNotes'
+            $brItem = @((Json versions $appDir).versions | Where-Object { $_.is_before_restore })[0].display
+            Press $brItem
+            Press 'Delete'
+            Answer 'Delete Kept Files' 'Yes'
+            Start-Sleep -Milliseconds 500
+            if (Find-Text 'Close') { Press 'Close' }
+        }
+        $afterDel = (Json list).folders | Where-Object { $_.name -eq 'ProgramNotes' }
+        Need ($afterDel.before_restore_count -eq 0) 'Before restore was not deleted'
+        Close-Window
+
+        # 2. Game folder: replaced completely (never mixed), whole PC save kept in Before restore.
+        New-Item -ItemType Directory $gameDir -Force | Out-Null
+        Set-Content "$gameDir\slot1.sav" 'backup-game-v1' -NoNewline
+        Good add $gameDir | Out-Null
+        Set-Content "$gameDir\slot1.sav" 'new-pc-game-v2' -NoNewline
+        Set-Content "$gameDir\slot2.sav" 'new-pc-extra-slot' -NoNewline
+
+        $gr = Json restore $gameDir --yes
+        Need ($gr.total_kept_files -eq 2) "Expected 2 kept game files, got $($gr.total_kept_files)"
+        Need ((Get-Content "$gameDir\slot1.sav" -Raw) -eq 'backup-game-v1') 'Game backup did not restore'
+        Need (-not (Test-Path "$gameDir\slot2.sav")) 'Game folder mixed old and new saves'
+        $gameBrId = $gr.results[0].before_restore_id
+        Good versions restore $gameDir $gameBrId --yes | Out-Null
+        Need ((Get-Content "$gameDir\slot1.sav" -Raw) -eq 'new-pc-game-v2') 'Game Before restore did not return slot1'
+        Need ((Get-Content "$gameDir\slot2.sav" -Raw) -eq 'new-pc-extra-slot') 'Game Before restore did not return slot2'
+
+        # 3. Real SQLite database in WAL mode: companions kept with DB, no corrupt WAL left behind.
+        New-Item -ItemType Directory $dbDir -Force | Out-Null
+        $pyInit = "import sqlite3; c=sqlite3.connect(r'$dbDir\app.db'); c.execute('PRAGMA journal_mode=WAL'); c.execute('CREATE TABLE t(v TEXT)'); c.execute(""INSERT INTO t VALUES ('from-backup')""); c.commit(); c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()"
+        python -c $pyInit
+        Need ($LASTEXITCODE -eq 0) 'Could not create SQLite DB'
+        Good add $dbDir | Out-Null
+
+        # Write an uncheckpointed WAL transaction and preserve the live -wal/-shm on disk.
+        $walTmp = "$work\wal_snap"
+        New-Item -ItemType Directory $walTmp -Force | Out-Null
+        $pyWal = "import sqlite3, shutil, os; c=sqlite3.connect(r'$dbDir\app.db'); c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA wal_autocheckpoint=0'); c.execute(""INSERT INTO t VALUES ('only-on-new-pc')""); c.commit(); [shutil.copy2(r'$dbDir\\'+n, r'$walTmp\\'+n) for n in ('app.db','app.db-wal','app.db-shm') if os.path.exists(r'$dbDir\\'+n)]; c.close()"
+        python -c $pyWal
+        Need ($LASTEXITCODE -eq 0) 'Could not create SQLite WAL state'
+        Copy-Item "$walTmp\*" $dbDir -Force
+        Need (Test-Path "$dbDir\app.db-wal") 'SQLite WAL file was not staged'
+
+        $dr = Json restore $dbDir --yes
+        Need (-not (Test-Path "$dbDir\app.db-wal")) 'Stale SQLite WAL leaked after restore'
+        Need (-not (Test-Path "$dbDir\app.db-shm")) 'Stale SQLite SHM leaked after restore'
+        $pyCheck = "import sqlite3; c=sqlite3.connect(r'$dbDir\app.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; rows=[r[0] for r in c.execute('SELECT v FROM t')]; assert rows==['from-backup'], rows; c.close()"
+        python -c $pyCheck
+        Need ($LASTEXITCODE -eq 0) 'Restored SQLite DB failed integrity or row check'
+
+        # Restoring Before restore brings back the WAL transaction cleanly!
+        $dbBrId = $dr.results[0].before_restore_id
+        Good versions restore $dbDir $dbBrId --yes | Out-Null
+        $pyCheck2 = "import sqlite3; c=sqlite3.connect(r'$dbDir\app.db'); assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'; rows=[r[0] for r in c.execute('SELECT v FROM t')]; assert 'only-on-new-pc' in rows, rows; c.close()"
+        python -c $pyCheck2
+        Need ($LASTEXITCODE -eq 0) 'Before restore SQLite DB did not keep WAL rows'
+
+        Need-Looks 2
+    } finally {
+        Close-Window
+        $script:looks.Clear()
+        foreach ($d in @($appDir, $gameDir, $dbDir)) {
+            Lr-Run remove $d --delete-backup --yes | Out-Null
+            Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item "$work\wal_snap" -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    'kept new files, orange dot, Versions Delete, game replace, and SQLite WAL all worked'
+}
+
 Test 'Tools: every line of the menu' {
     $before = Get-Protected
     $export = "$work\from the window.json"
