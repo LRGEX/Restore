@@ -305,7 +305,7 @@ pub fn update_list_copy() {
     }
 }
 
-fn parse_config_file(path: &Path) -> Option<(Config, String)> {
+pub(crate) fn parse_config_file(path: &Path) -> Option<(Config, String)> {
     let raw = std::fs::read_to_string(path).ok()?;
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
     if is_newer_format(&clean) {

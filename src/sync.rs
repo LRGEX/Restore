@@ -52,22 +52,55 @@ pub fn sweep_orphaned_restore_dirs(cfg: &crate::config::Config) {
         return;
     }
     for j in &cfg.junctions {
-        let parent = match std::path::Path::new(&j.source_path).parent() {
+        let dest = std::path::Path::new(&j.source_path);
+        let parent = match dest.parent() {
             Some(p) => p.to_path_buf(),
             None => continue,
         };
-        let entries = match std::fs::read_dir(&parent) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(pid_part) = name.strip_prefix(".lrgex_restore_") {
-                // <pid>_<seq> — parse the PID prefix, ignore the seq suffix
-                if let Some(pid_str) = pid_part.split('_').next() {
-                    if let Ok(pid) = pid_str.parse::<u32>() {
+        let leaf = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let bak_prefix = format!("{}.lrgex_bak.", leaf);
+
+        if let Ok(entries) = std::fs::read_dir(&parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(pid_part) = name.strip_prefix(".lrgex_restore_") {
+                    if let Some(pid_str) = pid_part.split('_').next() {
+                        if let Ok(pid) = pid_str.parse::<u32>() {
+                            if pid != std::process::id() && !crate::synclog::is_pid_alive(pid) {
+                                remove_tree_readonly_safe(&entry.path());
+                            }
+                        }
+                    }
+                } else if !leaf.is_empty() && name.starts_with(&bak_prefix) {
+                    if let Ok(pid) = name[bak_prefix.len()..].parse::<u32>() {
                         if pid != std::process::id() && !crate::synclog::is_pid_alive(pid) {
-                            let _ = std::fs::remove_dir_all(entry.path());
+                            if !dest.exists() {
+                                // Crash happened between rename(dest, bak) and rename(temp, dest):
+                                // recover the customer's original folder untouched.
+                                let _ = std::fs::rename(entry.path(), dest);
+                            } else {
+                                remove_tree_readonly_safe(&entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also sweep dead temp Before-restore staging dirs in _versions/<key>/.
+        let vdir = config::trash_path_for(&j.source_path);
+        if let Ok(entries) = std::fs::read_dir(&vdir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(pid_part) = name.strip_prefix(".tmp_before_restore_") {
+                    if let Some(pid_str) = pid_part.split('_').next() {
+                        if let Ok(pid) = pid_str.parse::<u32>() {
+                            if pid != std::process::id() && !crate::synclog::is_pid_alive(pid) {
+                                remove_tree_readonly_safe(&entry.path());
+                            }
                         }
                     }
                 }
@@ -85,7 +118,7 @@ pub fn sweep_orphaned_restore_dirs(cfg: &crate::config::Config) {
                 if let Some(pid_str) = pid_part.split('_').next() {
                     if let Ok(pid) = pid_str.parse::<u32>() {
                         if pid != std::process::id() && !crate::synclog::is_pid_alive(pid) {
-                            let _ = std::fs::remove_dir_all(entry.path());
+                            remove_tree_readonly_safe(&entry.path());
                         }
                     }
                 }
@@ -1179,8 +1212,111 @@ impl std::io::Read for CountingReader {
     }
 }
 
+#[cfg(windows)]
+fn mark_hidden_temp(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_TEMPORARY,
+    };
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY);
+    }
+}
+
+#[cfg(not(windows))]
+fn mark_hidden_temp(_dir: &Path) {}
+
+/// Remove a directory tree safely even when it contains read-only files or
+/// symlinks/junctions (never follows links into their targets).
+pub(crate) fn remove_tree_readonly_safe(path: &Path) {
+    if !path.exists() && std::fs::symlink_metadata(path).is_err() {
+        return;
+    }
+    fn clear_ro(p: &Path) {
+        let Ok(meta) = std::fs::symlink_metadata(p) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.permissions().readonly() {
+            let mut perm = meta.permissions();
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(p, perm);
+        }
+        if meta.file_type().is_dir() {
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for entry in rd.flatten() {
+                    clear_ro(&entry.path());
+                }
+            }
+        }
+    }
+    clear_ro(path);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[cfg(windows)]
+fn recreate_link(link_path: &Path, target: &Path, is_junction: bool, is_dir_link: bool) -> Result<(), String> {
+    if let Some(parent) = link_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create parent for link '{}': {}", link_path.display(), e))?;
+    }
+    // Strip leading \\?\ prefix when creating junctions via mklink /J.
+    let target_str = target.to_string_lossy();
+    let clean_target = target_str.strip_prefix(r"\\?\").unwrap_or(&target_str);
+
+    if is_junction {
+        let out = Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                clean_target,
+            ])
+            .creation_flags(0x08000000u32)
+            .output()
+            .map_err(|e| format!("mklink /J failed for '{}': {}", link_path.display(), e))?;
+        if !out.status.success() {
+            return Err(format!(
+                "mklink /J failed for '{}': {}",
+                link_path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        return Ok(());
+    }
+    if is_dir_link {
+        if let Err(e) = std::os::windows::fs::symlink_dir(clean_target, link_path) {
+            if e.raw_os_error() == Some(1314) {
+                // Non-admin fallback for directory links: create a junction.
+                return recreate_link(link_path, Path::new(clean_target), true, false);
+            }
+            return Err(format!("symlink_dir failed for '{}': {}", link_path.display(), e));
+        }
+        return Ok(());
+    }
+    std::os::windows::fs::symlink_file(clean_target, link_path)
+        .map_err(|e| format!("symlink_file failed for '{}': {}", link_path.display(), e))
+}
+
+#[cfg(not(windows))]
+fn recreate_link(link_path: &Path, target: &Path, _is_junction: bool, _is_dir_link: bool) -> Result<(), String> {
+    if let Some(parent) = link_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::os::unix::fs::symlink(target, link_path).map_err(|e| e.to_string())
+}
+
 /// Unpack an archive into dest with a FRESH decoder (the zstd stream is
 /// single-use). `preserve_mtime=false` for the legacy/FAT32 fallback.
+/// Handles symlinks/junctions safely without requiring admin privileges.
 fn unpack_fresh(
     archive: &Path,
     dest: &Path,
@@ -1194,127 +1330,179 @@ fn unpack_fresh(
     let mut tar = tar::Archive::new(decoder);
     tar.set_preserve_mtime(preserve_mtime);
     tar.set_preserve_permissions(false);
-    tar.unpack(dest).map_err(|e| e.to_string())
+    let entries = tar.entries().map_err(|e| e.to_string())?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        if entry.header().entry_type().is_symlink() {
+            let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
+            // Reject absolute or parent-traversal paths for safety.
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!("unsafe link path in archive: {}", rel.display()));
+            }
+            let target = entry
+                .link_name()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("missing link target for '{}'", rel.display()))?
+                .into_owned();
+            let dst_link = dest.join(&rel);
+            let is_dir_target = target.is_dir() || entry.header().mode().ok() == Some(0o777);
+            recreate_link(&dst_link, &target, is_dir_target, false)?;
+        } else {
+            entry.unpack_in(dest).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
-pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
-    let _ = std::fs::create_dir_all(dest);
-    let temp_dir = dest.parent().unwrap_or(std::path::Path::new("."))
+fn new_staging_dir(dest: &Path) -> PathBuf {
+    let temp_dir = dest
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
         .join(format!(".lrgex_restore_{}_{}", std::process::id(), {
-            // Unique per call: parallel decompressions in one process (tests, or a
-            // restore racing a snapshot restore) must not share a staging dir.
             use std::sync::atomic::{AtomicU64, Ordering};
             static SEQ: AtomicU64 = AtomicU64::new(0);
             SEQ.fetch_add(1, Ordering::SeqCst)
         }));
-    let _ = std::fs::remove_dir_all(&temp_dir);
+    remove_tree_readonly_safe(&temp_dir);
     let _ = std::fs::create_dir_all(&temp_dir);
-    // M5: mark staging HIDDEN + TEMPORARY (attrib) — OneDrive/Syncthing watchers
-    // skip hidden temp dirs, so a restore inside a synced tree stops re-uploading
-    // gigabytes of transient extraction data. No new deps: attrib is in-box.
-    let _ = std::process::Command::new("attrib")
-        .args(["+h", "+t", temp_dir.to_string_lossy().as_ref()])
-        .creation_flags(0x08000000u32)
-        .output();
+    mark_hidden_temp(&temp_dir);
+    temp_dir
+}
 
+fn recover_or_sweep_dest_baks(dest: &Path) {
+    if let Some(parent) = dest.parent() {
+        let name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let bak_prefix = format!("{}.lrgex_bak.", name);
+        if !dest.exists() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let en = entry.file_name().to_string_lossy().to_string();
+                    if en.starts_with(&bak_prefix) {
+                        let _ = std::fs::rename(entry.path(), dest);
+                        break;
+                    }
+                }
+            }
+        } else if let Ok(entries) = std::fs::read_dir(parent) {
+            let own_suffix = format!(".{}", std::process::id());
+            for entry in entries.flatten() {
+                let en = entry.file_name().to_string_lossy().to_string();
+                if en.starts_with(&bak_prefix) && !en.ends_with(&own_suffix) {
+                    remove_tree_readonly_safe(&entry.path());
+                }
+            }
+        }
+    }
+}
+
+fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<(), String> {
     let arch_size = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
-    let leaf_name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    crate::synclog::write(&format!("  [DECOMPRESS] {} size={} bytes", leaf_name, arch_size));
+    let leaf_name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    crate::synclog::write(&format!(
+        "  [DECOMPRESS] {} size={} bytes",
+        leaf_name, arch_size
+    ));
 
     let bytes_read = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
-    let stop_clone = stop.clone();
-    let bytes_clone = bytes_read.clone();
-    let total = arch_size;
-    let leaf_clone = leaf_name.clone();
-    std::thread::spawn(move || {
-        while !stop_clone.load(Ordering::Relaxed) {
-            let read = bytes_clone.load(Ordering::Relaxed);
-            let pct = if total > 0 { (read * 100 / total).min(100) } else { 0 };
-            let read_mb = read as f64 / 1048576.0;
-            let total_mb = total as f64 / 1048576.0;
-            crate::synclog::write_progress(&format!("Decompressing {} - {:.0}/{:.0} MB ({}%)", leaf_clone, read_mb, total_mb, pct));
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
-    });
+    if arch_size >= 1_048_576 {
+        let stop_clone = stop.clone();
+        let bytes_clone = bytes_read.clone();
+        let total = arch_size;
+        let leaf_clone = leaf_name.clone();
+        std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                let read = bytes_clone.load(Ordering::Relaxed);
+                let pct = if total > 0 { (read * 100 / total).min(100) } else { 0 };
+                let read_mb = read as f64 / 1048576.0;
+                let total_mb = total as f64 / 1048576.0;
+                crate::synclog::write_progress(&format!(
+                    "Decompressing {} - {:.0}/{:.0} MB ({}%)",
+                    leaf_clone, read_mb, total_mb, pct
+                ));
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    }
 
     // Unpack with a FRESH decoder per attempt — the zstd stream is consumed
     // by the first unpack and cannot be replayed.
-    let mut unpack_result = unpack_fresh(archive, &temp_dir, true, bytes_read.clone());
+    let mut unpack_result = unpack_fresh(archive, temp_dir, true, bytes_read.clone());
     if unpack_result.is_err() {
         // LEGACY-ARCHIVE FALLBACK: pre-v1.7 archives carry mtime=0 (1970)
         // which FAT32 rejects (pre-1980 impossible). Retry WITHOUT metadata —
         // content is what matters; a failed restore is worse than lost dates.
-        crate::synclog::write("  [DECOMPRESS] retry without metadata (legacy archive / FAT32 destination)");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        let _ = std::fs::create_dir_all(&temp_dir);
-        unpack_result = unpack_fresh(archive, &temp_dir, false, bytes_read.clone());
+        crate::synclog::write(
+            "  [DECOMPRESS] retry without metadata (legacy archive / FAT32 destination)",
+        );
+        remove_tree_readonly_safe(temp_dir);
+        let _ = std::fs::create_dir_all(temp_dir);
+        mark_hidden_temp(temp_dir);
+        unpack_result = unpack_fresh(archive, temp_dir, false, bytes_read.clone());
     }
+    stop.store(true, Ordering::Relaxed);
+    crate::synclog::write_progress("");
+
     if let Err(e) = unpack_result {
-        stop.store(true, Ordering::Relaxed);
-        crate::synclog::write_progress("");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        return (false, format!("extract failed: {}", e));
+        return Err(format!("extract failed: {}", e));
     }
-    {
-        {
-            stop.store(true, Ordering::Relaxed);
-            crate::synclog::write_progress("");
-            let ec = std::fs::read_dir(&temp_dir).map(|d| d.count()).unwrap_or(0);
-            crate::synclog::write(&format!("  [DECOMPRESS] unpack OK - {} entries, {} bytes archive", ec, arch_size));
-            // M4: PID-suffixed bak name is collision-proof; a crash-recovery bak
-            // (stale *.lrgex_bak.* + dest missing) is RECOVERED, never deleted.
-            // L-2: when dest EXISTS, any other-pid bak is provably stale (the
-            // pair lock makes a concurrent same-name restore impossible) —
-            // sweep it instead of leaking a full-size copy per crash.
-            if let Some(parent) = dest.parent() {
-                let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let bak_prefix = format!("{}.lrgex_bak.", name);
-                if !dest.exists() {
-                    if let Ok(entries) = std::fs::read_dir(parent) {
-                        for entry in entries.flatten() {
-                            let en = entry.file_name().to_string_lossy().to_string();
-                            if en.starts_with(&bak_prefix) {
-                                let _ = std::fs::rename(entry.path(), dest);
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    // dest present + stale baks => crash happened between rename
-                    // and bak-delete. Under the lock, no live sibling can own one.
-                    if let Ok(entries) = std::fs::read_dir(parent) {
-                        for entry in entries.flatten() {
-                            let en = entry.file_name().to_string_lossy().to_string();
-                            if en.starts_with(&bak_prefix)
-                                && !en.ends_with(&format!(".{}", std::process::id()).to_string()) {
-                                let _ = std::fs::remove_dir_all(entry.path());
-                            }
-                        }
-                    }
-                }
-            }
-            let backup_name = dest.parent()
-                .map(|p| p.join(format!("{}.lrgex_bak.{}",
-                    dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                    std::process::id())))
-                .unwrap_or_else(|| dest.with_extension("lrgex_bak"));
-            let _ = std::fs::remove_dir_all(&backup_name);
-            if dest.exists() {
-                if std::fs::rename(dest, &backup_name).is_err() {
-                    let _ = std::fs::remove_dir_all(&temp_dir);
-                    return (false, "cannot swap destination (locked?)".into());
-                }
-            }
-            if let Err(e) = std::fs::rename(&temp_dir, dest) {
-                if backup_name.exists() { let _ = std::fs::rename(&backup_name, dest); }
-                let _ = std::fs::remove_dir_all(&temp_dir);
-                return (false, format!("swap failed: {}", e));
-            }
-            let _ = std::fs::remove_dir_all(&backup_name);
-            (true, String::new())
+    let ec = std::fs::read_dir(temp_dir).map(|d| d.count()).unwrap_or(0);
+    crate::synclog::write(&format!(
+        "  [DECOMPRESS] unpack OK - {} entries, {} bytes archive",
+        ec, arch_size
+    ));
+    Ok(())
+}
+
+pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
+    let _ = std::fs::create_dir_all(dest);
+    let temp_dir = new_staging_dir(dest);
+
+    if let Err(e) = unpack_into_staging(archive, &temp_dir) {
+        remove_tree_readonly_safe(&temp_dir);
+        return (false, e);
+    }
+
+    recover_or_sweep_dest_baks(dest);
+    let backup_name = dest
+        .parent()
+        .map(|p| {
+            p.join(format!(
+                "{}.lrgex_bak.{}",
+                dest.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                std::process::id()
+            ))
+        })
+        .unwrap_or_else(|| dest.with_extension("lrgex_bak"));
+    remove_tree_readonly_safe(&backup_name);
+    if dest.exists() && std::fs::rename(dest, &backup_name).is_err() {
+        remove_tree_readonly_safe(&temp_dir);
+        return (false, "cannot swap destination (locked?)".into());
+    }
+    if let Err(e) = std::fs::rename(&temp_dir, dest) {
+        if backup_name.exists() {
+            let _ = std::fs::rename(&backup_name, dest);
         }
+        remove_tree_readonly_safe(&temp_dir);
+        return (false, format!("swap failed: {}", e));
     }
+    remove_tree_readonly_safe(&backup_name);
+    (true, String::new())
 }
 
 // compute_stats removed — merged into walk_tree (single shared walk for change-detection + compression)
@@ -1894,13 +2082,772 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
     failures
 }
 
-pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
+// ==================== SAFE RESTORE & "BEFORE RESTORE" ====================
+
+pub const BEFORE_RESTORE_PREFIX: &str = "before_restore_";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BeforeRestoreMeta {
+    pub kind: String,
+    pub created: String,
+    pub file_count: usize,
+    pub replace_whole: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RestoreDetails {
+    pub ok: bool,
+    pub message: String,
+    pub kept_count: usize,
+    pub before_restore_id: Option<String>,
+}
+
+pub fn is_before_restore_name(name: &str) -> bool {
+    name.starts_with(BEFORE_RESTORE_PREFIX)
+}
+
+pub fn read_before_restore_meta(dir: &Path) -> Option<BeforeRestoreMeta> {
+    let raw = std::fs::read_to_string(dir.join("meta.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Returns `(before_restore_snapshot_count, total_kept_files)` for a folder's
+/// `_versions/<key>` directory. Read-only, never touches normal snapshots.
+pub fn before_restore_summary(versions_dir: &Path) -> (usize, usize) {
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return (0, 0);
+    };
+    let mut snapshots = 0usize;
+    let mut files = 0usize;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if is_before_restore_name(&name) && e.path().is_dir() {
+            snapshots += 1;
+            files += read_before_restore_meta(&e.path())
+                .map(|m| m.file_count)
+                .unwrap_or(0);
+        }
+    }
+    (snapshots, files)
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestRestoreFault {
+    FailKeepingBeforeRestore,
+    FailCopyingPcOnly,
+    FailBeforeSwapRenameDest,
+    FailAfterRenameDestBeforeRenameTemp,
+    FailAfterSwapBeforeCleanupBak,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RESTORE_FAULT: std::cell::Cell<Option<TestRestoreFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_restore_fault(fault: Option<TestRestoreFault>) {
+    TEST_RESTORE_FAULT.with(|c| c.set(fault));
+}
+
+#[cfg(test)]
+fn take_test_restore_fault(expected: TestRestoreFault) -> bool {
+    TEST_RESTORE_FAULT.with(|c| {
+        if c.get() == Some(expected) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestorePolicy {
+    MergeKeepNew,
+    ReplaceWholeGame,
+    ReplaceVersionKeepReplaced,
+}
+
+enum RestorePayload<'a> {
+    Archive(&'a Path),
+    RawDir(&'a Path),
+}
+
+#[derive(Debug, Clone)]
+enum TreeEntryKind {
+    File,
+    Link {
+        target: PathBuf,
+        is_junction: bool,
+        is_dir_link: bool,
+    },
+    EmptyDir,
+}
+
+#[derive(Debug, Clone)]
+struct TreeEntry {
+    key: String,
+    rel: PathBuf,
+    abs: PathBuf,
+    kind: TreeEntryKind,
+}
+
+fn norm_rel_key(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase()
+}
+
+fn path_key_conflicts(a_key: &str, b_key: &str) -> bool {
+    let a_pref = format!("{}/", a_key);
+    let b_pref = format!("{}/", b_key);
+    b_key.starts_with(&a_pref) || a_key.starts_with(&b_pref)
+}
+
+fn walk_tree_exact(root: &Path) -> Result<Vec<TreeEntry>, String> {
+    fn walk(base: &Path, cur: &Path, out: &mut Vec<TreeEntry>) -> Result<bool, String> {
+        let rd = std::fs::read_dir(cur)
+            .map_err(|e| format!("could not read '{}': {}", cur.display(), e))?;
+        let mut has_children = false;
+        let mut items: Vec<_> = Vec::new();
+        for res in rd {
+            let entry = res.map_err(|e| format!("could not read entry in '{}': {}", cur.display(), e))?;
+            items.push(entry);
+        }
+        items.sort_by_key(|e| e.file_name().to_string_lossy().to_ascii_lowercase());
+        for entry in items {
+            has_children = true;
+            let p = entry.path();
+            let rel = p
+                .strip_prefix(base)
+                .map_err(|e| e.to_string())?
+                .to_path_buf();
+            let key = norm_rel_key(&rel);
+            let meta = std::fs::symlink_metadata(&p)
+                .map_err(|e| format!("could not inspect '{}': {}", p.display(), e))?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = std::fs::read_link(&p)
+                    .map_err(|e| format!("could not read link '{}': {}", p.display(), e))?;
+                #[cfg(windows)]
+                let (is_junction, is_dir_link) = {
+                    use std::os::windows::fs::FileTypeExt;
+                    let dir_sym = ft.is_symlink_dir();
+                    let file_sym = ft.is_symlink_file();
+                    (!dir_sym && !file_sym, dir_sym)
+                };
+                #[cfg(not(windows))]
+                let (is_junction, is_dir_link) = (false, false);
+                out.push(TreeEntry {
+                    key,
+                    rel,
+                    abs: p,
+                    kind: TreeEntryKind::Link {
+                        target,
+                        is_junction,
+                        is_dir_link,
+                    },
+                });
+            } else if ft.is_dir() {
+                let child_has_items = walk(base, &p, out)?;
+                if !child_has_items {
+                    out.push(TreeEntry {
+                        key,
+                        rel,
+                        abs: p,
+                        kind: TreeEntryKind::EmptyDir,
+                    });
+                }
+            } else if ft.is_file() {
+                out.push(TreeEntry {
+                    key,
+                    rel,
+                    abs: p,
+                    kind: TreeEntryKind::File,
+                });
+            }
+        }
+        Ok(has_children)
+    }
+
+    if !root.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn files_identical(a: &Path, b: &Path) -> Result<bool, String> {
+    let ma = std::fs::metadata(a).map_err(|e| format!("stat '{}': {}", a.display(), e))?;
+    let mb = std::fs::metadata(b).map_err(|e| format!("stat '{}': {}", b.display(), e))?;
+    if ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let mut fa = std::fs::File::open(a).map_err(|e| format!("open '{}': {}", a.display(), e))?;
+    let mut fb = std::fs::File::open(b).map_err(|e| format!("open '{}': {}", b.display(), e))?;
+    let mut ba = [0u8; 65536];
+    let mut bb = [0u8; 65536];
+    loop {
+        let na = fa.read(&mut ba).map_err(|e| format!("read '{}': {}", a.display(), e))?;
+        if na == 0 {
+            return Ok(true);
+        }
+        fb.read_exact(&mut bb[..na])
+            .map_err(|e| format!("read '{}': {}", b.display(), e))?;
+        if ba[..na] != bb[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+fn copy_file_preserve(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir '{}': {}", parent.display(), e))?;
+    }
+    let src_meta = std::fs::metadata(src)
+        .map_err(|e| format!("read metadata '{}': {}", src.display(), e))?;
+    let was_readonly = src_meta.permissions().readonly();
+    let mtime = src_meta.modified().ok();
+
+    {
+        let mut fin = std::fs::File::open(src)
+            .map_err(|e| format!("open '{}': {}", src.display(), e))?;
+        let mut fout = std::fs::File::create(dst)
+            .map_err(|e| format!("create '{}': {}", dst.display(), e))?;
+        std::io::copy(&mut fin, &mut fout)
+            .map_err(|e| format!("copy '{}' -> '{}': {}", src.display(), dst.display(), e))?;
+        if let Some(t) = mtime {
+            let _ = fout.set_modified(t);
+        }
+        fout.flush()
+            .map_err(|e| format!("flush '{}': {}", dst.display(), e))?;
+    }
+    if was_readonly {
+        if let Ok(m) = std::fs::metadata(dst) {
+            let mut perm = m.permissions();
+            perm.set_readonly(true);
+            let _ = std::fs::set_permissions(dst, perm);
+        }
+    }
+    Ok(())
+}
+
+fn stage_raw_dir(src_raw: &Path, temp_dir: &Path) -> Result<(), String> {
+    let entries = walk_tree_exact(src_raw)?;
+    for entry in entries {
+        let dst = temp_dir.join(&entry.rel);
+        match entry.kind {
+            TreeEntryKind::File => copy_file_preserve(&entry.abs, &dst)?,
+            TreeEntryKind::Link {
+                ref target,
+                is_junction,
+                is_dir_link,
+            } => recreate_link(&dst, target, is_junction, is_dir_link)?,
+            TreeEntryKind::EmptyDir => {
+                std::fs::create_dir_all(&dst)
+                    .map_err(|e| format!("create dir '{}': {}", dst.display(), e))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn save_before_restore(
+    versions_dir: &Path,
+    pair_key: &str,
+    entries: &[TreeEntry],
+    replace_whole: bool,
+) -> Result<(String, PathBuf, usize), String> {
+    #[cfg(test)]
+    if take_test_restore_fault(TestRestoreFault::FailKeepingBeforeRestore) {
+        return Err("simulated failure while saving Before restore".into());
+    }
+
+    std::fs::create_dir_all(versions_dir)
+        .map_err(|e| format!("could not create versions folder '{}': {}", versions_dir.display(), e))?;
+
+    let seq = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static BR_SEQ: AtomicU64 = AtomicU64::new(0);
+        BR_SEQ.fetch_add(1, Ordering::SeqCst)
+    };
+    let tmp_dir = versions_dir.join(format!(".tmp_before_restore_{}_{}", std::process::id(), seq));
+    remove_tree_readonly_safe(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("could not create temp Before restore dir: {}", e))?;
+
+    let arch_path = tmp_dir.join(format!("{}.tar.zst", pair_key));
+    let pack_res: Result<usize, String> = (|| {
+        let f = std::fs::File::create(&arch_path)
+            .map_err(|e| format!("could not create Before restore archive: {}", e))?;
+        let enc = zstd::Encoder::new(f, 3)
+            .map_err(|e| format!("could not start Before restore compression: {}", e))?;
+        let mut builder = tar::Builder::new(enc);
+        let mut file_count = 0usize;
+
+        for entry in entries {
+            let rel_str = entry.rel.to_string_lossy().replace('\\', "/");
+            match &entry.kind {
+                TreeEntryKind::File => {
+                    let mut src_f = std::fs::File::open(&entry.abs).map_err(|e| {
+                        format!(
+                            "could not read '{}' to keep in Before restore: {}",
+                            entry.rel.display(),
+                            e
+                        )
+                    })?;
+                    let meta = src_f.metadata().map_err(|e| {
+                        format!(
+                            "could not inspect '{}' to keep in Before restore: {}",
+                            entry.rel.display(),
+                            e
+                        )
+                    })?;
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut h = tar::Header::new_gnu();
+                    h.set_size(meta.len());
+                    h.set_mode(if meta.permissions().readonly() { 0o444 } else { 0o644 });
+                    h.set_mtime(mtime);
+                    h.set_cksum();
+                    builder
+                        .append_data(&mut h, &rel_str, &mut src_f)
+                        .map_err(|e| {
+                            format!(
+                                "could not write '{}' to Before restore: {}",
+                                entry.rel.display(),
+                                e
+                            )
+                        })?;
+                    file_count += 1;
+                }
+                TreeEntryKind::Link {
+                    target,
+                    is_junction,
+                    is_dir_link,
+                } => {
+                    let mut h = tar::Header::new_gnu();
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    h.set_mode(if *is_junction || *is_dir_link { 0o777 } else { 0o644 });
+                    h.set_cksum();
+                    builder
+                        .append_link(&mut h, &rel_str, target)
+                        .map_err(|e| {
+                            format!(
+                                "could not save link '{}' in Before restore: {}",
+                                entry.rel.display(),
+                                e
+                            )
+                        })?;
+                    file_count += 1;
+                }
+                TreeEntryKind::EmptyDir => {
+                    let mut h = tar::Header::new_gnu();
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_size(0);
+                    h.set_mode(0o755);
+                    h.set_cksum();
+                    let empty: &[u8] = &[];
+                    builder
+                        .append_data(&mut h, &rel_str, empty)
+                        .map_err(|e| format!("could not save dir '{}': {}", rel_str, e))?;
+                }
+            }
+        }
+        builder
+            .finish()
+            .map_err(|e| format!("could not finalize Before restore archive: {}", e))?;
+        let mut enc = builder
+            .into_inner()
+            .map_err(|e| format!("could not finish Before restore stream: {}", e))?;
+        enc.flush()
+            .map_err(|e| format!("could not flush Before restore archive: {}", e))?;
+        let file = enc
+            .finish()
+            .map_err(|e| format!("could not close Before restore archive: {}", e))?;
+        file.sync_all()
+            .map_err(|e| format!("could not sync Before restore archive: {}", e))?;
+        Ok(file_count)
+    })();
+
+    let file_count = match pack_res {
+        Ok(c) => c,
+        Err(e) => {
+            remove_tree_readonly_safe(&tmp_dir);
+            return Err(e);
+        }
+    };
+
+    let now = chrono::Local::now();
+    let base_id = format!("{}{}", BEFORE_RESTORE_PREFIX, now.format("%Y%m%d_%H%M%S"));
+    let meta = BeforeRestoreMeta {
+        kind: "before_restore".into(),
+        created: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        file_count,
+        replace_whole,
+    };
+    let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::write(tmp_dir.join("meta.json"), meta_json) {
+        remove_tree_readonly_safe(&tmp_dir);
+        return Err(format!("could not write Before restore metadata: {}", e));
+    }
+
+    // Atomically publish into _versions/<key>/before_restore_<timestamp>[_<n>].
+    let mut final_id = base_id.clone();
+    let mut final_dir = versions_dir.join(&final_id);
+    let mut suffix = 1usize;
+    while final_dir.exists() {
+        final_id = format!("{}_{}", base_id, suffix);
+        final_dir = versions_dir.join(&final_id);
+        suffix += 1;
+    }
+    if let Err(e) = std::fs::rename(&tmp_dir, &final_dir) {
+        remove_tree_readonly_safe(&tmp_dir);
+        return Err(format!("could not publish Before restore: {}", e));
+    }
+    Ok((final_id, final_dir, file_count))
+}
+
+fn is_source_known_game(source: &str) -> bool {
+    if let Some((cfg, _)) = config::parse_config_file(&config::config_path()) {
+        if let Some(j) = cfg
+            .junctions
+            .iter()
+            .find(|j| config::same_path(&j.source_path, source))
+        {
+            return j.is_game;
+        }
+    }
+    false
+}
+
+/// Unified, crash-safe restore engine used by EVERY restore entry point:
+/// - `restore_pair_from_cloud` (Restore Now, Restore All, auto-restore, lr restore, legacy raw folder)
+/// - `restore_snapshot` (normal versions AND "Before restore" snapshots, .tar.zst AND legacy raw)
+///
+/// Safety order:
+///   1. Recover any prior crash `*.lrgex_bak.*` before touching anything.
+///   2. Stage the backup/snapshot into hidden temp dir next to `dest`.
+///   3. Classify `dest` against staging (read-only).
+///   4. Save any replaced/conflicting/DB-companion files to `"Before restore"` FIRST.
+///      If saving fails, abort and leave `dest` completely untouched.
+///   5. Copy PC-only files/links (for MergeKeepNew) into staging BEFORE the swap.
+///      If copying fails, roll back staging + new `"Before restore"`, leaving `dest` untouched.
+///   6. Atomic rename swap `dest -> bak`, `staging -> dest`, then delete `bak`.
+fn restore_payload_safe(
+    source: &str,
+    payload: RestorePayload<'_>,
+    policy: RestorePolicy,
+) -> RestoreDetails {
+    let dest = Path::new(source);
+    let fail = |msg: String| RestoreDetails {
+        ok: false,
+        message: msg,
+        kept_count: 0,
+        before_restore_id: None,
+    };
+
+    // Step 1: recover a crashed swap before reading `dest`.
+    recover_or_sweep_dest_baks(dest);
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return fail(format!("cannot create parent folder: {}", e));
+            }
+        }
+    }
+
+    // Step 2: stage backup into hidden+temp dir on the same volume as `dest`.
+    let temp_dir = new_staging_dir(dest);
+    let stage_res = match payload {
+        RestorePayload::Archive(arch) => unpack_into_staging(arch, &temp_dir),
+        RestorePayload::RawDir(raw) => stage_raw_dir(raw, &temp_dir),
+    };
+    if let Err(e) = stage_res {
+        remove_tree_readonly_safe(&temp_dir);
+        return fail(e);
+    }
+
+    // Step 3: classify `dest` against `temp_dir` (read-only).
+    let pc_entries = match walk_tree_exact(dest) {
+        Ok(v) => v,
+        Err(e) => {
+            remove_tree_readonly_safe(&temp_dir);
+            return fail(e);
+        }
+    };
+    let backup_entries = match walk_tree_exact(&temp_dir) {
+        Ok(v) => v,
+        Err(e) => {
+            remove_tree_readonly_safe(&temp_dir);
+            return fail(e);
+        }
+    };
+
+    let mut backup_by_key: std::collections::HashMap<String, &TreeEntry> =
+        std::collections::HashMap::with_capacity(backup_entries.len());
+    for be in &backup_entries {
+        backup_by_key.insert(be.key.clone(), be);
+    }
+
+    // Database companions: whenever a file `P` is in the backup, any PC file
+    // `P-wal`, `P-shm`, or `P-journal` belongs with it and goes to Before restore
+    // (along with PC's `P` if present, even if `P`'s main bytes match).
+    let mut db_comp_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut db_main_with_comp: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let pc_file_keys: std::collections::HashSet<&str> = pc_entries
+        .iter()
+        .filter(|e| matches!(e.kind, TreeEntryKind::File))
+        .map(|e| e.key.as_str())
+        .collect();
+    for be in &backup_entries {
+        if !matches!(be.kind, TreeEntryKind::File) {
+            continue;
+        }
+        for suf in ["-wal", "-shm", "-journal"] {
+            let comp = format!("{}{}", be.key, suf);
+            if pc_file_keys.contains(comp.as_str()) {
+                db_comp_keys.insert(comp);
+                db_main_with_comp.insert(be.key.clone());
+            }
+        }
+    }
+
+    let mut to_keep: Vec<TreeEntry> = Vec::new();
+    let mut pc_only_to_copy: Vec<TreeEntry> = Vec::new();
+    let mut any_pc_diff_or_extra = false;
+
+    for pe in &pc_entries {
+        let is_empty_dir = matches!(pe.kind, TreeEntryKind::EmptyDir);
+        let in_backup = backup_by_key.get(&pe.key).copied();
+        let clashes = backup_entries.iter().any(|be| {
+            !matches!(be.kind, TreeEntryKind::EmptyDir) && path_key_conflicts(&pe.key, &be.key)
+        });
+        let is_db_comp = db_comp_keys.contains(&pe.key);
+        let is_db_main_forced = db_main_with_comp.contains(&pe.key);
+
+        if is_empty_dir {
+            if policy == RestorePolicy::MergeKeepNew && in_backup.is_none() && !clashes {
+                pc_only_to_copy.push(pe.clone());
+            }
+            continue;
+        }
+
+        let same_as_backup = match (in_backup, &pe.kind) {
+            (Some(be), TreeEntryKind::File) if matches!(be.kind, TreeEntryKind::File) => {
+                match files_identical(&pe.abs, &be.abs) {
+                    Ok(eq) => eq,
+                    Err(e) => {
+                        remove_tree_readonly_safe(&temp_dir);
+                        return fail(e);
+                    }
+                }
+            }
+            (
+                Some(TreeEntry {
+                    kind: TreeEntryKind::Link { target: bt, .. },
+                    ..
+                }),
+                TreeEntryKind::Link { target: pt, .. },
+            ) => bt == pt,
+            _ => false,
+        };
+
+        match policy {
+            RestorePolicy::MergeKeepNew => {
+                if in_backup.is_some() {
+                    if !same_as_backup || is_db_main_forced {
+                        to_keep.push(pe.clone());
+                    }
+                } else if clashes || is_db_comp {
+                    to_keep.push(pe.clone());
+                } else {
+                    pc_only_to_copy.push(pe.clone());
+                }
+            }
+            RestorePolicy::ReplaceVersionKeepReplaced => {
+                if in_backup.is_some() {
+                    if !same_as_backup || is_db_main_forced {
+                        to_keep.push(pe.clone());
+                    }
+                } else {
+                    // Normal version restore removes PC-only files too -> keep them first!
+                    to_keep.push(pe.clone());
+                }
+            }
+            RestorePolicy::ReplaceWholeGame => {
+                if !same_as_backup || is_db_comp || is_db_main_forced || clashes {
+                    any_pc_diff_or_extra = true;
+                }
+            }
+        }
+    }
+
+    if policy == RestorePolicy::ReplaceWholeGame && any_pc_diff_or_extra {
+        to_keep = pc_entries
+            .iter()
+            .filter(|e| !matches!(e.kind, TreeEntryKind::EmptyDir))
+            .cloned()
+            .collect();
+    }
+
+    // Step 4: keep this PC's files in "Before restore" FIRST.
+    let mut created_br: Option<(String, PathBuf, usize)> = None;
+    if !to_keep.is_empty() {
+        let versions_dir = config::trash_path_for(source);
+        let pair_key = config::pair_key(source);
+        let replace_whole = policy == RestorePolicy::ReplaceWholeGame;
+        match save_before_restore(&versions_dir, &pair_key, &to_keep, replace_whole) {
+            Ok(info) => created_br = Some(info),
+            Err(e) => {
+                remove_tree_readonly_safe(&temp_dir);
+                return fail(format!("could not keep existing files before restore: {}", e));
+            }
+        }
+    }
+
+    let rollback_new_br = |br: &Option<(String, PathBuf, usize)>| {
+        if let Some((_, ref dir, _)) = br {
+            remove_tree_readonly_safe(dir);
+        }
+    };
+
+    // Step 5: copy PC-only files/links into `temp_dir` BEFORE the swap.
+    if !pc_only_to_copy.is_empty() {
+        #[cfg(test)]
+        if take_test_restore_fault(TestRestoreFault::FailCopyingPcOnly) {
+            remove_tree_readonly_safe(&temp_dir);
+            rollback_new_br(&created_br);
+            return fail("simulated failure while copying PC-only file".into());
+        }
+        for pe in &pc_only_to_copy {
+            let dst_in_stage = temp_dir.join(&pe.rel);
+            let res = match &pe.kind {
+                TreeEntryKind::File => copy_file_preserve(&pe.abs, &dst_in_stage),
+                TreeEntryKind::Link {
+                    target,
+                    is_junction,
+                    is_dir_link,
+                } => recreate_link(&dst_in_stage, target, *is_junction, *is_dir_link),
+                TreeEntryKind::EmptyDir => std::fs::create_dir_all(&dst_in_stage)
+                    .map_err(|e| format!("create dir '{}': {}", dst_in_stage.display(), e)),
+            };
+            if let Err(e) = res {
+                remove_tree_readonly_safe(&temp_dir);
+                rollback_new_br(&created_br);
+                return fail(format!("could not keep PC file '{}': {}", pe.rel.display(), e));
+            }
+        }
+    }
+
+    // Step 6: atomic swap `dest` <-> `temp_dir`.
+    let backup_name = dest
+        .parent()
+        .map(|p| {
+            p.join(format!(
+                "{}.lrgex_bak.{}",
+                dest.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                std::process::id()
+            ))
+        })
+        .unwrap_or_else(|| dest.with_extension("lrgex_bak"));
+    remove_tree_readonly_safe(&backup_name);
+
+    #[cfg(test)]
+    if take_test_restore_fault(TestRestoreFault::FailBeforeSwapRenameDest) {
+        remove_tree_readonly_safe(&temp_dir);
+        rollback_new_br(&created_br);
+        return fail("simulated failure before swap".into());
+    }
+
+    if dest.exists() && std::fs::rename(dest, &backup_name).is_err() {
+        remove_tree_readonly_safe(&temp_dir);
+        rollback_new_br(&created_br);
+        return fail("cannot swap destination (locked?)".into());
+    }
+
+    #[cfg(test)]
+    if take_test_restore_fault(TestRestoreFault::FailAfterRenameDestBeforeRenameTemp) {
+        // Simulates an abrupt process kill right after `rename(dest, bak)` and
+        // BEFORE `rename(temp_dir, dest)`: leaves `bak` and `temp_dir` on disk
+        // without rolling back, so the test can verify crash recovery!
+        return fail("simulated kill during swap window".into());
+    }
+
+    if let Err(e) = std::fs::rename(&temp_dir, dest) {
+        if backup_name.exists() {
+            let _ = std::fs::rename(&backup_name, dest);
+        }
+        remove_tree_readonly_safe(&temp_dir);
+        rollback_new_br(&created_br);
+        return fail(format!("swap failed: {}", e));
+    }
+
+    #[cfg(test)]
+    if take_test_restore_fault(TestRestoreFault::FailAfterSwapBeforeCleanupBak) {
+        let (br_id, kept_count) = match created_br {
+            Some((id, _, count)) => (Some(id), count),
+            None => (None, 0),
+        };
+        return RestoreDetails {
+            ok: true,
+            message: String::new(),
+            kept_count,
+            before_restore_id: br_id,
+        };
+    }
+
+    remove_tree_readonly_safe(&backup_name);
+
+    let (br_id, kept_count) = match created_br {
+        Some((id, _, count)) => (Some(id), count),
+        None => (None, 0),
+    };
+    if kept_count > 0 {
+        crate::synclog::write(&format!(
+            "  [KEEP] {} file(s) saved to Before restore ({})",
+            kept_count,
+            br_id.as_deref().unwrap_or("")
+        ));
+    }
+    RestoreDetails {
+        ok: true,
+        message: String::new(),
+        kept_count,
+        before_restore_id: br_id,
+    }
+}
+
+pub fn restore_pair_from_cloud_detailed(source: &str) -> RestoreDetails {
+    let fail = |msg: String| RestoreDetails {
+        ok: false,
+        message: msg,
+        kept_count: 0,
+        before_restore_id: None,
+    };
+
     // C3: hold the global mutation lock for the whole operation.
     let _pair_lock = match acquire_pair_lock(120_000) {
         Some(l) => l,
-        None => return (false, "another LRGEX operation is running — try again in a moment".into()),
+        None => {
+            return fail(
+                "another LRGEX operation is running — try again in a moment".into(),
+            )
+        }
     };
-    let leaf = Path::new(source).file_name()
+    let leaf = Path::new(source)
+        .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
 
@@ -1909,51 +2856,35 @@ pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
             "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping restore",
             leaf, pm.old_key, pm.new_key
         ));
-        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
+        return fail("backup move is waiting on a file lock — will retry when unlocked".into());
     }
 
     // C2: migrate BEFORE resolving keyed paths — a fresh reinstall may run
     // restore before any sync ever fires (OneDrive carried the old leaf dirs).
     config::migrate_pair_key(source);
+    let policy = if is_source_known_game(source) {
+        RestorePolicy::ReplaceWholeGame
+    } else {
+        RestorePolicy::MergeKeepNew
+    };
     let backup_7z = config::backup_file_for(source);
 
     // Try .tar.zst first (new format)
     if backup_7z.exists() {
-        let (ok, msg) = decompress_archive(&backup_7z, Path::new(source));
-        if ok {
-            return (true, String::new());
-        }
-        return (false, if msg.is_empty() { "decompression failed".into() } else { msg });
+        return restore_payload_safe(source, RestorePayload::Archive(&backup_7z), policy);
     }
 
-    // Fallback: old raw folder format
-    // C-1: safe resolver — never robocopy from the app's own store (reserved
-    // names / home structure) into a user source folder.
+    // Fallback: old raw folder format (uses the SAME safe restore engine!)
     if let Some(old_backup) = config::legacy_raw_folder(source) {
-        return robocopy_tree(&old_backup, source);
+        return restore_payload_safe(source, RestorePayload::RawDir(&old_backup), policy);
     }
 
-    (false, "backup missing".into())
+    fail("backup missing".into())
 }
 
-/// L-8: single robocopy-tree helper (was duplicated verbatim in two restores).
-pub fn robocopy_tree(src: &Path, dst: &str) -> (bool, String) {
-    let _ = std::fs::create_dir_all(dst);
-    let args: Vec<String> = vec![
-        src.to_string_lossy().to_string(), dst.into(),
-        "/E".into(), "/XJ".into(), "/NFL".into(), "/NDL".into(),
-        "/NJH".into(), "/NJS".into(), "/NP".into(), "/R:5".into(), "/W:5".into(),
-    ];
-    let output = Command::new("robocopy.exe").args(&args)
-        .creation_flags(0x08000000).output();
-    match output {
-        Ok(out) => {
-            let code = out.status.code().unwrap_or(16);
-            if code < 8 { (true, String::new()) }
-            else { (false, format!("robocopy exit {}", code)) }
-        }
-        Err(e) => (false, e.to_string()),
-    }
+pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
+    let d = restore_pair_from_cloud_detailed(source);
+    (d.ok, d.message)
 }
 
 pub fn sync_all_pairs() {
@@ -1962,39 +2893,72 @@ pub fn sync_all_pairs() {
 
 // ==================== RESTORE FROM SNAPSHOT ====================
 
-/// Restore a specific snapshot version to the source location
-pub fn restore_snapshot(snapshot_dir: &Path, source: &str) -> (bool, String) {
+/// Restore a specific snapshot version (or "Before restore") to the source location.
+pub fn restore_snapshot_detailed(snapshot_dir: &Path, source: &str) -> RestoreDetails {
+    let fail = |msg: String| RestoreDetails {
+        ok: false,
+        message: msg,
+        kept_count: 0,
+        before_restore_id: None,
+    };
+
     // C3: hold the global mutation lock for the whole operation.
     let _pair_lock = match acquire_pair_lock(120_000) {
         Some(l) => l,
-        None => return (false, "another LRGEX operation is running — try again in a moment".into()),
+        None => {
+            return fail(
+                "another LRGEX operation is running — try again in a moment".into(),
+            )
+        }
     };
     if let Some(pm) = config::pending_move_for_source(source) {
-        let leaf = Path::new(source).file_name()
+        let leaf = Path::new(source)
+            .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         crate::synclog::write(&format!(
             "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping version restore",
             leaf, pm.old_key, pm.new_key
         ));
-        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
+        return fail("backup move is waiting on a file lock — will retry when unlocked".into());
     }
+
+    let snap_name = snapshot_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let policy = if is_before_restore_name(&snap_name) {
+        let replace_whole = read_before_restore_meta(snapshot_dir)
+            .map(|m| m.replace_whole)
+            .unwrap_or_else(|| is_source_known_game(source));
+        if replace_whole {
+            RestorePolicy::ReplaceWholeGame
+        } else {
+            RestorePolicy::MergeKeepNew
+        }
+    } else if is_source_known_game(source) {
+        RestorePolicy::ReplaceWholeGame
+    } else {
+        RestorePolicy::ReplaceVersionKeepReplaced
+    };
+
     // Look for .tar.zst file in the snapshot directory
     if let Ok(entries) = std::fs::read_dir(snapshot_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|e| e == "zst").unwrap_or(false) {
-                let _ = std::fs::create_dir_all(source);
-                let (ok, msg) = decompress_archive(&path, Path::new(source));
-                if ok {
-                    return (true, String::new());
-                }
-                return (false, if msg.is_empty() { "decompression failed".into() } else { msg });
+                return restore_payload_safe(source, RestorePayload::Archive(&path), policy);
             }
         }
     }
-    // Fallback: old-style raw files snapshot
-    robocopy_tree(snapshot_dir, source)
+    // Fallback: old-style raw files snapshot (uses the SAME safe restore engine!)
+    restore_payload_safe(source, RestorePayload::RawDir(snapshot_dir), policy)
+}
+
+#[cfg(test)]
+pub fn restore_snapshot(snapshot_dir: &Path, source: &str) -> (bool, String) {
+    let d = restore_snapshot_detailed(snapshot_dir, source);
+    (d.ok, d.message)
 }
 
 /// List files inside a .tar.zst archive (without extracting)
