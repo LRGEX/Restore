@@ -16,6 +16,7 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int how);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint what, IntPtr a, IntPtr b);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -38,6 +39,7 @@ public static class Win {
 $approved = "$PSScriptRoot\pictures"
 $allowedPixels = 8
 $script:app = $null       # the process of the open window
+$script:window = [IntPtr]::Zero
 $script:looks = [Collections.Generic.List[string]]::new()
 
 # The screen of GitHub is smaller than the window, the lowest buttons would be behind the taskbar.
@@ -60,9 +62,12 @@ function Wait-For([scriptblock]$ask, [string]$problem, [int]$seconds = 20) {
 # What a person would see now, for the message of a failed test.
 function Get-Situation {
     try {
-        $picture = Get-Picture
+        $screen = [Windows.Forms.SystemInformation]::VirtualScreen
+        $picture = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
+        $graphics = [Drawing.Graphics]::FromImage($picture)
+        $graphics.CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $picture.Size)
         $picture.Save("$Results\problem-$(Get-Date -Format HHmmss).png")
-        $picture.Dispose()
+        $graphics.Dispose(); $picture.Dispose()
         $questions = @(Get-Dialogs | ForEach-Object { "[$($_.Current.Name)] $(Get-DialogText $_)" })
         "Open questions: $($questions -join ' ; '). The window shows: $((Get-Shown).Name -join ' | ')"
     } catch { "The window cannot be read: $($_.Exception.Message)" }
@@ -77,13 +82,19 @@ function Open-Window {
 }
 
 function Use-OpenWindow {
-    Wait-For { $script:app.Refresh(); $script:app.HasExited -or $script:app.MainWindowHandle -ne 0 } 'No window appeared' 60 | Out-Null
+    # The app first makes an invisible window without a size, that is not the one
+    Wait-For {
+        $script:app.Refresh(); $script:window = $script:app.MainWindowHandle
+        $script:app.HasExited -or ($script:window -ne 0 -and (Get-Area).Width -gt 200)
+    } 'No window appeared' 60 | Out-Null
     Need (-not $script:app.HasExited) "The app closed by itself, exit code $($script:app.ExitCode)"
-    [Win]::SetWindowPos($script:app.MainWindowHandle, 0, 60, 20, 0, 0, 5) | Out-Null    # move it, keep its size
+    [Win]::SetWindowPos($script:window, 0, 60, 20, 0, 0, 5) | Out-Null    # move it, keep its size
     Wait-For { Find-Text 'Protect Folder' } 'The window does not show its buttons' 30 | Out-Null
     $area = Get-Area
     Press-Mouse ($area.X + 200) ($area.Y - 12)    # the title bar, so the window is in front
 }
+
+function Press-X { [Win]::PostMessage($script:window, 0x10, 0, 0) | Out-Null }
 
 function Close-Window {
     if ($script:app -and -not $script:app.HasExited) { Stop-Process -Id $script:app.Id -Force; $script:app.WaitForExit() }
@@ -92,15 +103,15 @@ function Close-Window {
 # The place of the window on the screen, without its frame.
 function Get-Area {
     $size = [Win+Rect]::new(); $corner = [Win+Point]::new()
-    [Win]::GetClientRect($script:app.MainWindowHandle, [ref]$size) | Out-Null
-    [Win]::ClientToScreen($script:app.MainWindowHandle, [ref]$corner) | Out-Null
+    [Win]::GetClientRect($script:window, [ref]$size) | Out-Null
+    [Win]::ClientToScreen($script:window, [ref]$corner) | Out-Null
     [Drawing.Rectangle]::new($corner.X, $corner.Y, $size.Right, $size.Bottom)
 }
 
 # Every text and box that is inside the window now. What is on top comes last.
 function Get-Shown {
     $area = Get-Area
-    $root = [Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
+    $root = [Windows.Automation.AutomationElement]::FromHandle($script:window)
     foreach ($element in $root.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) {
         $now = $element.Current
         $box = $now.BoundingRectangle
@@ -164,7 +175,7 @@ function Write-Box([string]$text) {
 function Get-Dialogs {
     $ofApp = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $script:app.Id)
     foreach ($dialog in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $ofApp)) {
-        if ($dialog.Current.NativeWindowHandle -ne $script:app.MainWindowHandle -and $dialog.Current.ClassName -eq '#32770') { $dialog }
+        if ($dialog.Current.NativeWindowHandle -ne $script:window -and $dialog.Current.ClassName -eq '#32770') { $dialog }
     }
 }
 

@@ -4634,6 +4634,11 @@ mod tests {
         assert_eq!(h_ok.status, "GREEN");
         assert!(h_ok.label.starts_with("✔ 2 folders protected • "), "got: {}", h_ok.label);
 
+        // The last backup had a third folder that is not in the list any more
+        health::write_status(3, 0, 0, &[]);
+        let h_removed = health::evaluate_health(true, false);
+        assert!(h_removed.label.starts_with("✔ 2 folders protected • "), "got: {}", h_removed.label);
+
         // Failed sync -> exact 1.7.5 RED text
         health::write_status(1, 1, 0, &[]);
         let h_fail = health::evaluate_health(true, false);

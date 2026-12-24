@@ -462,7 +462,7 @@ Test 'The window opens, stays open, and closes with the X' {
         Need ($open.Count -eq 1) "$($open.Count) windows after a second start"
         Good remove $extra --delete-backup --yes | Out-Null
         Need ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $path) 'PATH changed'
-        $script:app.CloseMainWindow() | Out-Null
+        Press-X
         Need ($script:app.WaitForExit(10000)) 'The app still runs 10 seconds after the X'
         Need-OneOfEverything
     } finally { Close-Window }
@@ -489,7 +489,7 @@ Test 'Every part of the window looks as approved' {
         Press 'Saves'; Look 'selected'; Press 'Saves'
         # Minimized and back, five times: nothing may stay unpainted
         foreach ($i in 1..5) {
-            foreach ($how in 6, 9) { [Win]::ShowWindow($script:app.MainWindowHandle, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
+            foreach ($how in 6, 9) { [Win]::ShowWindow($script:window, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
         }
         Look 'main'
         Need-Looks 8

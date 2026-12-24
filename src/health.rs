@@ -227,20 +227,14 @@ pub(crate) fn evaluate_health(task_registered: bool, task_is_running: bool) -> H
                 reason: String::new(),
             };
         }
-        // BUG-A fix: "N folders protected" counts live protected junctions,
-        // NEVER counting folders waiting on a locked backup move.
-        // When nothing is waiting, preserve exact 1.7.5 count formula.
-        let count = if waiting_count > 0 {
-            protected_count
-        } else {
-            total.max(s.ok as usize)
-        };
+        // Counts the list as it is now, without folders that wait on a locked backup move.
+        // Not `s.ok`: that is the last backup, which still had a folder removed since then.
         return HealthResult {
             status: "GREEN".into(),
             label: format!(
                 "✔ {} {} protected • {}",
-                count,
-                if count == 1 { "folder" } else { "folders" },
+                protected_count,
+                if protected_count == 1 { "folder" } else { "folders" },
                 friendly_time(&s.last_sync)
             ),
             reason: String::new(),
