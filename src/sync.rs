@@ -2472,8 +2472,8 @@ fn files_identical(a: &Path, b: &Path) -> Result<bool, String> {
     }
     let mut fa = std::fs::File::open(a).map_err(|e| format!("open '{}': {}", a.display(), e))?;
     let mut fb = std::fs::File::open(b).map_err(|e| format!("open '{}': {}", b.display(), e))?;
-    let mut ba = [0u8; 65536];
-    let mut bb = [0u8; 65536];
+    let mut ba = vec![0u8; RETIRE_STREAM_BUF_BYTES];
+    let mut bb = vec![0u8; RETIRE_STREAM_BUF_BYTES];
     loop {
         let na = fa.read(&mut ba).map_err(|e| format!("read '{}': {}", a.display(), e))?;
         if na == 0 {
@@ -2543,64 +2543,91 @@ fn place_pc_only_file(src: &Path, dst: &Path) -> Result<(), String> {
     copy_file_preserve(src, dst)
 }
 
-#[derive(Debug)]
-enum ArchivedEntry {
-    File(Vec<u8>),
-    Link(PathBuf),
+/// Fixed streaming buffer size used by `retire_dest_bak` and `files_identical`.
+/// Whole files and `"Before restore"` archives are NEVER buffered in memory.
+pub(crate) const RETIRE_STREAM_BUF_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+static TEST_RETIRE_MAX_BUF: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_RETIRE_ARCHIVES_OPENED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_RETIRE_ENTRIES_HASHED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub fn reset_test_retire_stats() {
+    TEST_RETIRE_MAX_BUF.store(0, Ordering::SeqCst);
+    TEST_RETIRE_ARCHIVES_OPENED.store(0, Ordering::SeqCst);
+    TEST_RETIRE_ENTRIES_HASHED.store(0, Ordering::SeqCst);
 }
 
-fn load_all_before_restore_entries(
-    versions_dir: &Path,
-) -> std::collections::HashMap<String, Vec<ArchivedEntry>> {
-    let mut map: std::collections::HashMap<String, Vec<ArchivedEntry>> =
-        std::collections::HashMap::new();
-    let Ok(rd) = std::fs::read_dir(versions_dir) else {
-        return map;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !is_before_restore_name(&name) || !e.path().is_dir() {
-            continue;
+#[cfg(test)]
+pub fn test_retire_stats() -> (usize, usize, usize) {
+    (
+        TEST_RETIRE_MAX_BUF.load(Ordering::SeqCst),
+        TEST_RETIRE_ARCHIVES_OPENED.load(Ordering::SeqCst),
+        TEST_RETIRE_ENTRIES_HASHED.load(Ordering::SeqCst),
+    )
+}
+
+#[cfg(test)]
+pub fn test_retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, String> {
+    retire_dest_bak(source, dest, bak)
+}
+
+fn stream_size_and_sha256<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+) -> Result<(u64, [u8; 32]), String> {
+    use sha2::{Digest, Sha256};
+    #[cfg(test)]
+    TEST_RETIRE_MAX_BUF.fetch_max(buf.len(), Ordering::SeqCst);
+
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    loop {
+        let n = reader
+            .read(buf)
+            .map_err(|e| format!("stream read: {}", e))?;
+        if n == 0 {
+            break;
         }
-        let Ok(inner) = std::fs::read_dir(e.path()) else {
-            continue;
-        };
-        for f in inner.flatten() {
-            if f.path().extension().and_then(|x| x.to_str()) != Some("zst") {
-                continue;
-            }
-            let Ok(file) = std::fs::File::open(f.path()) else {
-                continue;
-            };
-            let Ok(dec) = zstd::Decoder::new(file) else {
-                continue;
-            };
-            let mut tar = tar::Archive::new(dec);
-            let Ok(entries) = tar.entries() else {
-                continue;
-            };
-            for entry_res in entries.flatten() {
-                let mut entry = entry_res;
-                let Ok(rel) = entry.path().map(|p| p.into_owned()) else {
-                    continue;
-                };
-                let key = norm_rel_key(&rel);
-                if entry.header().entry_type().is_symlink() {
-                    if let Ok(Some(tgt)) = entry.link_name() {
-                        map.entry(key)
-                            .or_default()
-                            .push(ArchivedEntry::Link(tgt.into_owned()));
-                    }
-                } else if entry.header().entry_type().is_file() {
-                    let mut buf = Vec::new();
-                    if entry.read_to_end(&mut buf).is_ok() {
-                        map.entry(key).or_default().push(ArchivedEntry::File(buf));
-                    }
-                }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, hasher.finalize().into()))
+}
+
+/// Sort key for `before_restore_YYYYMMDD_HHMMSS[_N]` so newer folders sort higher.
+fn before_restore_sort_key(name: &str) -> (&str, usize) {
+    let rest = name.strip_prefix(BEFORE_RESTORE_PREFIX).unwrap_or(name);
+    if let Some((head, tail)) = rest.rsplit_once('_') {
+        if head.contains('_') {
+            if let Ok(n) = tail.parse::<usize>() {
+                return (head, n);
             }
         }
     }
-    map
+    (rest, 0)
+}
+
+enum PendingBakKind {
+    File {
+        size: u64,
+        sha256: Option<[u8; 32]>,
+    },
+    Link {
+        target: PathBuf,
+    },
+}
+
+struct PendingBakEntry {
+    entry: TreeEntry,
+    kind: PendingBakKind,
+    proven: bool,
 }
 
 /// THE ONE shared function allowed to delete any `*.lrgex_bak.*` directory.
@@ -2609,6 +2636,10 @@ fn load_all_before_restore_entries(
 /// safe (for example from a mid-swap crash where another program recreated `dest`,
 /// or a file written/edited in `dest` between classification and swap) is saved
 /// to `"Before restore"` FIRST. If saving fails, `bak` stays intact on disk.
+///
+/// Streams `"Before restore"` archives newest-first with a fixed 64 KB buffer
+/// (checking key -> size -> SHA-256, stopping as soon as every entry is proven)
+/// so memory stays flat even with tens of gigabytes of kept files.
 fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, String> {
     if !bak.exists() {
         return Ok(0);
@@ -2621,9 +2652,7 @@ fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, Strin
         dest_by_key.insert(de.key.clone(), de);
     }
 
-    let versions_dir = config::trash_path_for(source);
-    let mut br_cache: Option<std::collections::HashMap<String, Vec<ArchivedEntry>>> = None;
-    let mut unaccounted: Vec<TreeEntry> = Vec::new();
+    let mut pending: Vec<PendingBakEntry> = Vec::new();
 
     for be in bak_entries {
         if matches!(be.kind, TreeEntryKind::EmptyDir) {
@@ -2651,30 +2680,208 @@ fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, Strin
             continue;
         }
 
-        // 2. Proven present in an existing `"Before restore"` archive with exact same content?
-        let cache = br_cache.get_or_insert_with(|| load_all_before_restore_entries(&versions_dir));
-        let in_br_same = if let Some(cands) = cache.get(&be.key) {
-            match &be.kind {
-                TreeEntryKind::File => {
-                    let bytes = std::fs::read(&be.abs)
-                        .map_err(|e| format!("read bak file '{}': {}", be.rel.display(), e))?;
-                    cands.iter().any(|c| matches!(c, ArchivedEntry::File(b) if b == &bytes))
-                }
-                TreeEntryKind::Link { target, .. } => cands
-                    .iter()
-                    .any(|c| matches!(c, ArchivedEntry::Link(t) if t == target)),
-                TreeEntryKind::EmptyDir => true,
+        // Not in `dest` -> needs proof from an existing `"Before restore"` archive.
+        let kind = match &be.kind {
+            TreeEntryKind::File => {
+                let size = std::fs::symlink_metadata(&be.abs)
+                    .map_err(|e| format!("stat bak file '{}': {}", be.rel.display(), e))?
+                    .len();
+                PendingBakKind::File { size, sha256: None }
             }
-        } else {
-            false
+            TreeEntryKind::Link { target, .. } => PendingBakKind::Link {
+                target: target.clone(),
+            },
+            TreeEntryKind::EmptyDir => continue,
         };
-        if in_br_same {
-            continue;
-        }
-
-        // 3. Not proven safe in either place -> MUST be saved to Before restore first!
-        unaccounted.push(be);
+        pending.push(PendingBakEntry {
+            entry: be,
+            kind,
+            proven: false,
+        });
     }
+
+    let versions_dir = config::trash_path_for(source);
+
+    // 2. Stream existing `"Before restore"` archives newest-first, checking only
+    //    unproven keys (size first, then streaming SHA-256 with a fixed 64 KB buffer).
+    if !pending.is_empty() {
+        let mut open_by_key: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::with_capacity(pending.len());
+        for (idx, p) in pending.iter().enumerate() {
+            open_by_key
+                .entry(p.entry.key.clone())
+                .or_default()
+                .push(idx);
+        }
+        let mut remaining_open = pending.len();
+
+        let mut br_dirs: Vec<(String, PathBuf)> = std::fs::read_dir(&versions_dir)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if is_before_restore_name(&name) && e.path().is_dir() {
+                            Some((name, e.path()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        br_dirs.sort_by(|a, b| {
+            before_restore_sort_key(&b.0).cmp(&before_restore_sort_key(&a.0))
+        });
+
+        let mut stream_buf = vec![0u8; RETIRE_STREAM_BUF_BYTES];
+
+        'archives: for (_dir_name, br_dir) in br_dirs {
+            if remaining_open == 0 {
+                break;
+            }
+            let mut zst_files: Vec<PathBuf> = std::fs::read_dir(&br_dir)
+                .ok()
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|f| f.path())
+                        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("zst"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            zst_files.sort_by(|a, b| b.cmp(a));
+
+            for zst_path in zst_files {
+                if remaining_open == 0 {
+                    break 'archives;
+                }
+                let Ok(file) = std::fs::File::open(&zst_path) else {
+                    continue;
+                };
+                let Ok(dec) = zstd::Decoder::new(file) else {
+                    continue;
+                };
+                #[cfg(test)]
+                TEST_RETIRE_ARCHIVES_OPENED.fetch_add(1, Ordering::SeqCst);
+
+                let mut tar = tar::Archive::new(dec);
+                let Ok(entries) = tar.entries() else {
+                    continue;
+                };
+
+                for entry_res in entries.flatten() {
+                    if remaining_open == 0 {
+                        break 'archives;
+                    }
+                    let mut entry = entry_res;
+                    let Ok(rel) = entry.path().map(|p| p.into_owned()) else {
+                        continue;
+                    };
+                    let key = norm_rel_key(&rel);
+                    let Some(indices) = open_by_key.get(&key) else {
+                        continue;
+                    };
+                    if !indices.iter().any(|&i| !pending[i].proven) {
+                        continue;
+                    }
+
+                    let etype = entry.header().entry_type();
+                    if etype.is_symlink() {
+                        if let Ok(Some(tgt)) = entry.link_name() {
+                            for &idx in indices {
+                                if pending[idx].proven {
+                                    continue;
+                                }
+                                if let PendingBakKind::Link { ref target } = pending[idx].kind {
+                                    if target.as_path() == tgt.as_ref() {
+                                        pending[idx].proven = true;
+                                        remaining_open -= 1;
+                                    }
+                                }
+                            }
+                        }
+                    } else if etype.is_file() {
+                        let Ok(entry_size) = entry.header().size() else {
+                            continue;
+                        };
+                        let any_size_match = indices.iter().any(|&idx| {
+                            !pending[idx].proven
+                                && matches!(
+                                    pending[idx].kind,
+                                    PendingBakKind::File { size, .. } if size == entry_size
+                                )
+                        });
+                        if !any_size_match {
+                            continue;
+                        }
+
+                        #[cfg(test)]
+                        TEST_RETIRE_ENTRIES_HASHED.fetch_add(1, Ordering::SeqCst);
+
+                        let Ok((actual_size, archive_hash)) =
+                            stream_size_and_sha256(&mut entry, &mut stream_buf)
+                        else {
+                            continue;
+                        };
+                        if actual_size != entry_size {
+                            continue;
+                        }
+
+                        for &idx in indices {
+                            let item = &mut pending[idx];
+                            if item.proven {
+                                continue;
+                            }
+                            let bak_hash = match item.kind {
+                                PendingBakKind::File { size, ref mut sha256 }
+                                    if size == actual_size =>
+                                {
+                                    if let Some(h) = *sha256 {
+                                        h
+                                    } else {
+                                        let mut f = std::fs::File::open(&item.entry.abs)
+                                            .map_err(|e| {
+                                                format!(
+                                                    "open bak file '{}': {}",
+                                                    item.entry.rel.display(),
+                                                    e
+                                                )
+                                            })?;
+                                        let (bak_len, h) =
+                                            stream_size_and_sha256(&mut f, &mut stream_buf)
+                                                .map_err(|e| {
+                                                    format!(
+                                                        "read bak file '{}': {}",
+                                                        item.entry.rel.display(),
+                                                        e
+                                                    )
+                                                })?;
+                                        if bak_len != size {
+                                            continue;
+                                        }
+                                        *sha256 = Some(h);
+                                        h
+                                    }
+                                }
+                                _ => continue,
+                            };
+                            if bak_hash == archive_hash {
+                                item.proven = true;
+                                remaining_open -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Any entry still unproven in `dest` or `"Before restore"` MUST be saved first!
+    let unaccounted: Vec<TreeEntry> = pending
+        .into_iter()
+        .filter(|p| !p.proven)
+        .map(|p| p.entry)
+        .collect();
 
     let newly_kept = if !unaccounted.is_empty() {
         let pair_key = config::pair_key(source);

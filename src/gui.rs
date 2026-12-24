@@ -931,14 +931,7 @@ fn prompt_and_add_folder(
 use crate::{config, sync, health, synclog, ops};
 
 pub fn run() -> Option<std::path::PathBuf> {
-    // Startup sweep: clean up orphaned temp files from killed compressions
-    // (skipped when the folder list cannot be read — Step 4a).
     config::migrate_to_data_dir();
-    let startup_cfg = config::load_config();
-    if !startup_cfg.unread {
-        sync::sweep_orphaned_temps();
-        sync::sweep_orphaned_restore_dirs(&startup_cfg); // M-5: killed-restore staging dirs
-    }
 
     // First-run: relocate to home folder if needed
     if !config::is_home() {
@@ -1044,6 +1037,25 @@ pub fn run() -> Option<std::path::PathBuf> {
 
     // Initial state
     refresh_folders(&app);
+    // Startup sweep on a worker thread so a large leftover `bak` after a crash
+    // never blocks opening the window. Serialized by the pair lock so it cannot
+    // race with a user-triggered sync/restore or a scheduled `-sync`.
+    if !cfg0.unread {
+        let sweep_w = app.as_weak();
+        std::thread::spawn(move || {
+            sync::sweep_orphaned_temps();
+            if let Some(_lock) = sync::acquire_pair_lock(0) {
+                let cfg = config::load_config();
+                if !cfg.unread {
+                    sync::sweep_orphaned_restore_dirs(&cfg);
+                    let paths: Vec<String> =
+                        cfg.junctions.iter().map(|j| j.source_path.clone()).collect();
+                    drop(_lock);
+                    spawn_refresh_before_restore_dots(sweep_w, paths);
+                }
+            }
+        });
+    }
     // Check still-grey folders once against the games list on a worker thread.
     // Any newly detected IsGame flag is persisted to config and picked up by the
     // 500ms config-fingerprint timer automatically.
@@ -2866,42 +2878,102 @@ fn set_cached_before_restore_dot(path: &str, count: i32, files: i32) {
     }
 }
 
+struct PendingRefreshQueue<T> {
+    running: bool,
+    pending: Option<T>,
+}
+
+impl<T> PendingRefreshQueue<T> {
+    fn new() -> Self {
+        Self {
+            running: false,
+            pending: None,
+        }
+    }
+
+    fn request(&mut self, item: T) -> Option<T> {
+        if self.running {
+            self.pending = Some(item);
+            None
+        } else {
+            self.running = true;
+            Some(item)
+        }
+    }
+
+    fn take_next_or_finish(&mut self) -> Option<T> {
+        if let Some(next) = self.pending.take() {
+            Some(next)
+        } else {
+            self.running = false;
+            None
+        }
+    }
+}
+
+fn dot_refresh_queue() -> &'static std::sync::Mutex<PendingRefreshQueue<(slint::Weak<App>, Vec<String>)>> {
+    static QUEUE: std::sync::OnceLock<
+        std::sync::Mutex<PendingRefreshQueue<(slint::Weak<App>, Vec<String>)>>,
+    > = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| std::sync::Mutex::new(PendingRefreshQueue::new()))
+}
+
 /// Refresh the orange `"Before restore"` dots on a background worker thread so
 /// the GUI thread never blocks waiting on the cloud drive's `_versions` folder.
+/// If another refresh is requested while one is running, remember the latest
+/// request and run once more as soon as the active pass finishes.
 fn spawn_refresh_before_restore_dots(w: slint::Weak<App>, paths: Vec<String>) {
-    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if paths.is_empty()
-        || RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)
-    {
+    if paths.is_empty() {
         return;
     }
+    let first = {
+        let Ok(mut q) = dot_refresh_queue().lock() else {
+            return;
+        };
+        q.request((w, paths))
+    };
+    let Some((mut cur_w, mut cur_paths)) = first else {
+        return;
+    };
     std::thread::spawn(move || {
-        let summaries = ops::before_restore_summaries(&paths);
-        if let Ok(mut map) = before_restore_cache().lock() {
-            for (p, count, files) in &summaries {
-                map.insert(dot_cache_key(p), (*count as i32, *files as i32));
+        loop {
+            let summaries = ops::before_restore_summaries(&cur_paths);
+            if let Ok(mut map) = before_restore_cache().lock() {
+                for (p, count, files) in &summaries {
+                    map.insert(dot_cache_key(p), (*count as i32, *files as i32));
+                }
             }
-        }
-        let updates: std::collections::HashMap<String, (i32, i32)> = summaries
-            .into_iter()
-            .map(|(p, c, f)| (dot_cache_key(&p), (c as i32, f as i32)))
-            .collect();
-        let _ = w.upgrade_in_event_loop(move |a| {
-            let model = a.get_folders();
-            for i in 0..model.row_count() {
-                if let Some(mut entry) = model.row_data(i) {
-                    let k = dot_cache_key(&entry.path.to_string());
-                    if let Some(&(c, f)) = updates.get(&k) {
-                        if entry.before_restore_count != c || entry.before_restore_files != f {
-                            entry.before_restore_count = c;
-                            entry.before_restore_files = f;
-                            model.set_row_data(i, entry);
+            let updates: std::collections::HashMap<String, (i32, i32)> = summaries
+                .into_iter()
+                .map(|(p, c, f)| (dot_cache_key(&p), (c as i32, f as i32)))
+                .collect();
+            let _ = cur_w.upgrade_in_event_loop(move |a| {
+                let model = a.get_folders();
+                for i in 0..model.row_count() {
+                    if let Some(mut entry) = model.row_data(i) {
+                        let k = dot_cache_key(&entry.path.to_string());
+                        if let Some(&(c, f)) = updates.get(&k) {
+                            if entry.before_restore_count != c || entry.before_restore_files != f {
+                                entry.before_restore_count = c;
+                                entry.before_restore_files = f;
+                                model.set_row_data(i, entry);
+                            }
                         }
                     }
                 }
+            });
+
+            match dot_refresh_queue().lock() {
+                Ok(mut q) => match q.take_next_or_finish() {
+                    Some((next_w, next_paths)) => {
+                        cur_w = next_w;
+                        cur_paths = next_paths;
+                    }
+                    None => break,
+                },
+                Err(_) => break,
             }
-        });
-        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+        }
     });
 }
 
@@ -2942,4 +3014,24 @@ fn is_rightclick_enabled() -> bool {
 
 fn toggle_rightclick(enable: bool) {
     let _ = ops::set_rightclick_enabled(enable, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingRefreshQueue;
+
+    #[test]
+    fn test_pending_refresh_queue_never_drops_in_flight_request() {
+        let mut q: PendingRefreshQueue<Vec<&str>> = PendingRefreshQueue::new();
+        assert_eq!(q.request(vec!["a"]), Some(vec!["a"]));
+        // Requests arriving while running are remembered, never dropped;
+        // multiple overlapping requests coalesce to the newest list.
+        assert_eq!(q.request(vec!["a", "b"]), None);
+        assert_eq!(q.request(vec!["a", "b", "c"]), None);
+        assert_eq!(q.take_next_or_finish(), Some(vec!["a", "b", "c"]));
+        // Once the queued rerun finishes, the queue goes idle again.
+        assert_eq!(q.take_next_or_finish(), None);
+        assert_eq!(q.request(vec!["d"]), Some(vec!["d"]));
+        assert_eq!(q.take_next_or_finish(), None);
+    }
 }

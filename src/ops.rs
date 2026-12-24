@@ -7770,4 +7770,189 @@ mod tests {
             let _ = std::fs::remove_dir(&link_path);
         }
     }
+
+    #[test]
+    fn test_retire_dest_bak_streams_flat_memory_newest_first_and_early_stops() {
+        let th = TempHome::new("retire_stream_flat");
+        assert!(
+            sync::RETIRE_STREAM_BUF_BYTES <= 64 * 1024,
+            "streaming buffer must stay bounded at <= 64 KB, got {}",
+            sync::RETIRE_STREAM_BUF_BYTES
+        );
+
+        let src = th.sources.join("StreamBigApp");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+
+        // Deterministic payloads far larger than the 64 KB streaming buffer (4 MB = 64x, 2 MB = 32x).
+        let big_size = 4 * 1024 * 1024usize;
+        let big_payload: Vec<u8> = (0..big_size)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(i >> 8)) & 0xff) as u8)
+            .collect();
+        let dest_same_payload: Vec<u8> = (0..big_size)
+            .map(|i| ((i.wrapping_mul(17).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let mismatch_payload: Vec<u8> = (0..(2 * 1024 * 1024usize))
+            .map(|i| ((i.wrapping_mul(13).wrapping_add(3)) & 0xff) as u8)
+            .collect();
+
+        std::fs::write(src.join("dest_same.bin"), &dest_same_payload).unwrap();
+        assert!(add_folder(&src_str, true, false, true).unwrap().sync_ok);
+
+        let pair_key = config::pair_key(&src_str);
+        let versions_dir = config::trash_path_for(&src_str);
+
+        // Build two Before-restore archives manually with known timestamps:
+        //   OLDER: before_restore_20260101_000001 (older version of big.bin + unrelated 2 MB file)
+        //   NEWER: before_restore_20260102_000001 (exact 4 MB big.bin + 1 KB size_mismatch.bin)
+        let write_br_archive = |id: &str, files: &[(&str, &[u8])]| {
+            let stage = th.sources.join(format!("stage_{}", id));
+            let _ = std::fs::remove_dir_all(&stage);
+            std::fs::create_dir_all(&stage).unwrap();
+            for (name, data) in files {
+                std::fs::write(stage.join(name), data).unwrap();
+            }
+            let dir = versions_dir.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let zst = dir.join(format!("{}.tar.zst", pair_key));
+            let (ok, msg) = sync::compress_folder(&stage, &zst, &[], None);
+            assert!(ok, "compress {} failed: {:?}", id, msg);
+            std::fs::write(
+                dir.join("meta.json"),
+                format!(
+                    "{{\"kind\":\"before_restore\",\"created\":\"2026-01-01 00:00:00\",\"file_count\":{},\"replace_whole\":false}}",
+                    files.len()
+                ),
+            )
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&stage);
+        };
+
+        write_br_archive(
+            "before_restore_20260101_000001",
+            &[
+                ("big.bin", &vec![0xAAu8; 100 * 1024]),
+                ("unrelated.bin", &mismatch_payload),
+            ],
+        );
+        write_br_archive(
+            "before_restore_20260102_000001",
+            &[
+                ("big.bin", &big_payload),
+                ("size_mismatch.bin", &[0x55u8; 1024]),
+            ],
+        );
+
+        // Case 1: bak has 4 MB big.bin (matches NEWER archive) + 4 MB dest_same.bin (matches dest).
+        // Must prove via streaming 64 KB buffer, open ONLY the newest archive (1), hash ONLY 1 entry,
+        // and delete bak with 0 newly kept files.
+        let bak1 = th.sources.join("StreamBigApp.lrgex_bak.999901");
+        std::fs::create_dir_all(&bak1).unwrap();
+        std::fs::write(bak1.join("big.bin"), &big_payload).unwrap();
+        std::fs::write(bak1.join("dest_same.bin"), &dest_same_payload).unwrap();
+
+        sync::reset_test_retire_stats();
+        let kept1 = sync::test_retire_dest_bak(&src_str, &src, &bak1).expect("retire case 1");
+        let (max_buf1, opened1, hashed1) = sync::test_retire_stats();
+        assert_eq!(kept1, 0, "all files in bak1 were already proven safe");
+        assert!(!bak1.exists(), "bak1 must be deleted after proof");
+        assert!(
+            max_buf1 > 0 && max_buf1 <= sync::RETIRE_STREAM_BUF_BYTES,
+            "streaming buffer must stay <= {} bytes (file was {} bytes), got {}",
+            sync::RETIRE_STREAM_BUF_BYTES,
+            big_size,
+            max_buf1
+        );
+        assert_eq!(
+            opened1, 1,
+            "newest-first + early-stop must NOT open the older archive once all entries are proven"
+        );
+        assert_eq!(
+            hashed1, 1,
+            "only the open matching entry (big.bin) should be hashed"
+        );
+
+        // Case 2: bak has 2 MB size_mismatch.bin vs 1 KB in archive -> size check must reject
+        // WITHOUT hashing any entry, and the 2 MB file must be saved to a new Before restore!
+        let bak2 = th.sources.join("StreamBigApp.lrgex_bak.999902");
+        std::fs::create_dir_all(&bak2).unwrap();
+        std::fs::write(bak2.join("size_mismatch.bin"), &mismatch_payload).unwrap();
+
+        sync::reset_test_retire_stats();
+        let kept2 = sync::test_retire_dest_bak(&src_str, &src, &bak2).expect("retire case 2");
+        let (_max_buf2, _opened2, hashed2) = sync::test_retire_stats();
+        assert_eq!(kept2, 1, "size-mismatched file must be saved to Before restore");
+        assert!(!bak2.exists(), "bak2 deleted after saving unaccounted file");
+        assert_eq!(
+            hashed2, 0,
+            "size-first filter must skip hashing when archive size differs from bak size"
+        );
+
+        // Case 3: bak has 4 MB big.bin with ONE single byte flipped at offset 3.5 MB (same size!).
+        // Streaming SHA-256 must detect the 1-byte difference and save it to Before restore.
+        let mut flipped_big = big_payload.clone();
+        flipped_big[3_500_000] ^= 0xFF;
+        let bak3 = th.sources.join("StreamBigApp.lrgex_bak.999903");
+        std::fs::create_dir_all(&bak3).unwrap();
+        std::fs::write(bak3.join("big.bin"), &flipped_big).unwrap();
+
+        sync::reset_test_retire_stats();
+        let kept3 = sync::test_retire_dest_bak(&src_str, &src, &bak3).expect("retire case 3");
+        let (max_buf3, _opened3, hashed3) = sync::test_retire_stats();
+        assert_eq!(
+            kept3, 1,
+            "1-byte difference at offset 3.5 MB must NOT match and must be saved to Before restore"
+        );
+        assert!(!bak3.exists(), "bak3 deleted after saving modified 4 MB file");
+        assert!(
+            max_buf3 > 0 && max_buf3 <= sync::RETIRE_STREAM_BUF_BYTES,
+            "streaming buffer must stay <= {} bytes, got {}",
+            sync::RETIRE_STREAM_BUF_BYTES,
+            max_buf3
+        );
+        assert_eq!(hashed3, 1, "same-size candidate must be stream-hashed");
+
+        // Verify the newly saved Before restore archive actually contains the exact flipped 4 MB file.
+        let versions = list_versions_for_source(&src_str);
+        assert!(
+            versions.iter().filter(|v| v.is_before_restore).count() >= 4,
+            "expected 2 seeded + 2 newly saved Before restore archives"
+        );
+        let mut found_flipped = false;
+        let mut found_mismatch = false;
+        for v in versions.iter().filter(|v| v.is_before_restore) {
+            if let Ok(rd) = std::fs::read_dir(&v.path) {
+                for f in rd.flatten() {
+                    if f.path().extension().and_then(|x| x.to_str()) == Some("zst") {
+                        let file = std::fs::File::open(f.path()).unwrap();
+                        let dec = zstd::Decoder::new(file).unwrap();
+                        let mut tar = tar::Archive::new(dec);
+                        for entry in tar.entries().unwrap().flatten() {
+                            let mut entry = entry;
+                            if entry.header().entry_type().is_file() {
+                                let name = entry.path().unwrap().to_string_lossy().to_lowercase();
+                                if name == "big.bin" && entry.header().size().unwrap() == big_size as u64 {
+                                    let mut data = Vec::new();
+                                    std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+                                    if data == flipped_big {
+                                        found_flipped = true;
+                                    }
+                                } else if name == "size_mismatch.bin"
+                                    && entry.header().size().unwrap() == mismatch_payload.len() as u64
+                                {
+                                    let mut data = Vec::new();
+                                    std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+                                    if data == mismatch_payload {
+                                        found_mismatch = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found_flipped, "flipped 4 MB file must be preserved byte-for-byte in Before restore");
+        assert!(found_mismatch, "2 MB size-mismatched file must be preserved byte-for-byte in Before restore");
+    }
 }
