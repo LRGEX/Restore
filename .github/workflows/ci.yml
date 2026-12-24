@@ -65,7 +65,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       run_build: ${{ steps.gate.outputs.run_build }}
-      run_robot: ${{ steps.robot.outputs.run_robot }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,18 +91,6 @@ jobs:
             exit 1
           }
           "run_build=$res" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      # The robot test runs after every merge into dev (nobody waits for it), before a release (PR
-      # into master, where it must be green), with the button, and on PRs from a branch robot/...
-      # that change the robot itself. Other PRs into dev stay fast.
-      - name: Decide if the robot test runs
-        id: robot
-        if: >-
-          steps.gate.outputs.run_build == 'true' && (
-          (github.event_name == 'push' && github.ref == 'refs/heads/dev') ||
-          github.event_name == 'workflow_dispatch' ||
-          github.base_ref == 'master' || startsWith(github.head_ref, 'robot/'))
-        run: echo "run_robot=true" >> "$GITHUB_OUTPUT"
 
   tests:
     name: Tests (${{ matrix.part }})
@@ -204,17 +191,17 @@ jobs:
           Write-Host "Installer built: $($setup.FullName) ($($setup.Length) bytes, SHA256=$hash)"
 
       - name: Upload dev installer artifact (for the robot test and VM testing before merge to master)
-        if: needs.changes.outputs.run_robot == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: LRGEXRestore-Setup-dev
           path: target/installer/LRGEXRestore-Setup.exe
           retention-days: 7
 
-  # The required check. Green only when every part is green, or when only documents changed.
+  # The required check for dev and master. Green only when every part is green, the robot test
+  # too, or when only documents changed.
   build-test:
     name: Build, Test & Installer
-    needs: [changes, tests, installer]
+    needs: [changes, tests, installer, robot-test]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -224,19 +211,20 @@ jobs:
           RUN_BUILD: ${{ needs.changes.outputs.run_build }}
           TESTS: ${{ needs.tests.result }}
           INSTALLER: ${{ needs.installer.result }}
+          ROBOT: ${{ needs.robot-test.result }}
         run: |
-          echo "changes=$CHANGES run_build=$RUN_BUILD tests=$TESTS installer=$INSTALLER"
+          echo "changes=$CHANGES run_build=$RUN_BUILD tests=$TESTS installer=$INSTALLER robot=$ROBOT"
           [ "$CHANGES" = "success" ] || exit 1
           if [ "$RUN_BUILD" = "false" ]; then
             echo "Docs/non-build change only, nothing to build."
             exit 0
           fi
-          [ "$RUN_BUILD" = "true" ] && [ "$TESTS" = "success" ] && [ "$INSTALLER" = "success" ]
+          [ "$RUN_BUILD" = "true" ] && [ "$TESTS" = "success" ] && [ "$INSTALLER" = "success" ] && [ "$ROBOT" = "success" ]
 
   robot-test:
     name: Robot test
     needs: [changes, installer]
-    if: needs.changes.outputs.run_robot == 'true'
+    if: needs.changes.outputs.run_build == 'true'
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
