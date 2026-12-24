@@ -210,6 +210,16 @@ Test 'Connect the existing backup folder, twice' {
     Need-OneOfEverything
 }
 
+Test 'Update from the public version makes no From before this Windows entry' {
+    $oldLists = @(Get-ChildItem "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-*.json" -ErrorAction SilentlyContinue)
+    Need ($oldLists.Count -eq 0) "Update from $oldVersion should NOT create an old-backups list, found: $($oldLists.Name -join ', ')"
+    $folders = @((Json list).folders)
+    foreach ($f in $folders) {
+        Need (-not $f.from_before_windows) "Unexpected From before this Windows flag after update on $($f.name)"
+    }
+    "update from $oldVersion created no old-backups list and no From before this Windows entry"
+}
+
 Test 'Restore the backups of the public version' {
     foreach ($folder in $protected) { Clear-Folder $folder }
     Good restore --all --yes | Out-Null
@@ -1303,12 +1313,97 @@ Test 'A backup folder of a newer version is never changed' {
     } finally { Close-Window; [IO.File]::WriteAllText($list, $good) }
 }
 
+Test 'After a real format, new small files and 5 backups never overwrite the old backup' {
+    $fmtKeep = "$data\FormatKeepOld"
+    $fmtRestoreFirst = "$data\FormatRestoreFirst"
+    $stateDir = "$env:LOCALAPPDATA\LRGEX\Restore"
+    $before = Get-Protected
+    try {
+        # 1. Seed two folders with many files on the "old Windows" and back them up.
+        for ($i = 1; $i -le 20; $i++) { New-RandomFile "$fmtKeep\file_$i.dat" 4KB }
+        for ($i = 1; $i -le 5; $i++) { New-RandomFile "$fmtKeep\sub\deep_$i.txt" 2KB }
+        for ($i = 1; $i -le 10; $i++) { New-RandomFile "$fmtRestoreFirst\doc_$i.txt" 3KB }
+        $oldKeepFiles = Get-Files $fmtKeep
+        $oldRFFiles = Get-Files $fmtRestoreFirst
+        Good add $fmtKeep --no-sync | Out-Null
+        Good config set auto-restore $fmtKeep off | Out-Null
+        Good sync $fmtKeep | Out-Null
+        Good add $fmtRestoreFirst --no-sync | Out-Null
+        Good config set auto-restore $fmtRestoreFirst off | Out-Null
+        Good sync $fmtRestoreFirst | Out-Null
+
+        # 2. Simulate a real format: remove app hooks, per-PC state, and customer folders
+        #    while keeping ONLY the backup folder ($cloud).
+        Remove-Item $homeKey, $menuKey -Recurse -Force -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item $stateDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $fmtKeep, $fmtRestoreFirst -Recurse -Force
+
+        # 3. Connect the existing backup folder on the "new Windows".
+        Good init $cloud --direct --yes | Out-Null
+        Need (@(Get-ChildItem "$stateDir\old-backups-*.json" -ErrorAction SilentlyContinue).Count -eq 1) 'Connect after format did not write old-backups-*.json'
+
+        # 4. Second case: connect and restore first -> NO orange dot and NO From before this Windows entry.
+        Good restore $fmtRestoreFirst --yes | Out-Null
+        Need-Same $oldRFFiles (Get-Files $fmtRestoreFirst) $fmtRestoreFirst
+        for ($n = 1; $n -le 3; $n++) {
+            [IO.File]::WriteAllText("$fmtRestoreFirst\after_restore.txt", "change-$n")
+            Good sync $fmtRestoreFirst | Out-Null
+        }
+        $rfList = @((Json list).folders | Where-Object path -eq $fmtRestoreFirst)[0]
+        Need (-not $rfList.from_before_windows) 'Restore-first folder must not have from_before_windows'
+        Need ($rfList.before_restore_count -eq 0) 'Restore-first folder must have no orange dot (before_restore_count = 0)'
+        $rfBtw = @((Json versions $fmtRestoreFirst).versions | Where-Object { $_.kind -eq 'before_this_windows' })
+        Need ($rfBtw.Count -eq 0) "Restore-first folder must have 0 From before this Windows entries, got $($rfBtw.Count)"
+
+        # 5. First case: new small files appear in $fmtKeep before restoring, then 5 changed backups run.
+        New-Item -ItemType Directory $fmtKeep -Force | Out-Null
+        [IO.File]::WriteAllText("$fmtKeep\fresh_app.ini", 'fresh-init')
+        [IO.File]::WriteAllText("$fmtKeep\fresh_log.txt", 'log-0')
+        for ($n = 1; $n -le 5; $n++) {
+            [IO.File]::WriteAllText("$fmtKeep\fresh_log.txt", "log-$n")
+            Good sync $fmtKeep | Out-Null
+        }
+
+        $keepList = @((Json list).folders | Where-Object path -eq $fmtKeep)[0]
+        Need ($keepList.from_before_windows -eq $true) 'FormatKeepOld must report from_before_windows = true after 5 backups'
+        $keepBtw = @((Json versions $fmtKeep).versions | Where-Object { $_.kind -eq 'before_this_windows' })
+        Need ($keepBtw.Count -eq 1) "Expected exactly 1 From before this Windows entry after 5 backups, got $($keepBtw.Count)"
+        Need ($keepBtw[0].display -like 'From before this Windows*') "Unexpected display label: $($keepBtw[0].display)"
+
+        # 6. Restore 'From before this Windows': EVERY old file must come back!
+        Good versions restore $fmtKeep $keepBtw[0].id --yes | Out-Null
+        Need-Same $oldKeepFiles (Get-Files $fmtKeep) $fmtKeep
+
+        # 7. Customer can delete 'From before this Windows' (and Before restore) cleanly.
+        Good versions delete $fmtKeep $keepBtw[0].id --yes | Out-Null
+        $keepAfter = @((Json list).folders | Where-Object path -eq $fmtKeep)[0]
+        Need (-not $keepAfter.from_before_windows) 'From before this Windows was not deleted'
+
+        # Leave a clean sync so unchanged $protected folders clear their old-backups list entries.
+        Good sync | Out-Null
+        '25 old files survived 5 new-Windows backups and restored identically; restore-first left no dot or entry'
+    } finally {
+        if (-not (Get-ItemProperty $homeKey -ErrorAction SilentlyContinue).HomePath) {
+            Good init $cloud --direct --yes | Out-Null
+        }
+        foreach ($f in $fmtKeep, $fmtRestoreFirst) {
+            Lr-Run remove $f --delete-backup --yes | Out-Null
+            Remove-Item -LiteralPath $f -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    }
+}
+
 # ==================== REMOVE AND INSTALL AGAIN ====================
 
 Write-Host "`n== Remove and install again" -ForegroundColor Cyan
 
 Test 'Uninstall keeps every file and backup' {
     $files = Get-Files $data; $backups = Get-Backups
+    # Ensure uninstall also cleans any remaining old-backups-*.json list file.
+    New-Item -ItemType Directory "$env:LOCALAPPDATA\LRGEX\Restore" -Force | Out-Null
+    Set-Content "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-uninstallcheck.json" '{"keys":["Test_12345678"]}' -Encoding utf8NoBOM
     Uninstall $userApp
     Need-Same $files (Get-Files $data) 'the files'
     Need-Same $backups (Get-Backups) 'the backups'
@@ -1316,6 +1411,7 @@ Test 'Uninstall keeps every file and backup' {
     Need (-not (Test-Path 'HKCU:\Software\Classes\AppUserModelId\LRGEX.Restore')) 'Notification AUMID registry key was not removed on uninstall'
     Need (-not (Test-Path 'HKCU:\Software\Classes\lrgex-restore')) 'Notification protocol registry key was not removed on uninstall'
     Need (@(Get-ChildItem "$env:LOCALAPPDATA\LRGEX\Restore\last-sync-*" -ErrorAction SilentlyContinue).Count -eq 0) 'Per-PC last-sync marker was not removed on uninstall'
+    Need (@(Get-ChildItem "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-*.json" -ErrorAction SilentlyContinue).Count -eq 0) 'Per-PC old-backups list was not removed on uninstall'
     'the program is gone, everything of the customer is still there, notification keys and local markers removed'
 }
 

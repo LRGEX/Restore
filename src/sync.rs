@@ -106,12 +106,15 @@ pub fn sweep_orphaned_restore_dirs(cfg: &crate::config::Config) {
             }
         }
 
-        // Also sweep dead temp Before-restore staging dirs in _versions/<key>/.
+        // Also sweep dead temp Before-restore / From-before-this-Windows staging dirs in _versions/<key>/.
         let vdir = config::trash_path_for(&j.source_path);
         if let Ok(entries) = std::fs::read_dir(&vdir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(pid_part) = name.strip_prefix(".tmp_before_restore_") {
+                if let Some(pid_part) = name
+                    .strip_prefix(".tmp_before_restore_")
+                    .or_else(|| name.strip_prefix(".tmp_before_this_windows_"))
+                {
                     if let Some(pid_str) = pid_part.split('_').next() {
                         if let Ok(pid) = pid_str.parse::<u32>() {
                             if pid != std::process::id() && !crate::synclog::is_pid_alive(pid) {
@@ -2854,6 +2857,58 @@ fn next_snapshot_dir(versions_folder: &Path) -> PathBuf {
     versions_folder.join(compact_timestamp())
 }
 
+/// Shared hard-link (0 extra data bytes) with atomic copy-to-temp-then-rename
+/// fallback (for virtual cloud drives without hard links). NEVER writes into an
+/// existing file. Used by both `create_snapshot` and `create_before_this_windows_snapshot`.
+fn link_or_copy_archive(backup_7z: &Path, dest_7z: &Path, staging_dir: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    let force_copy = TEST_FORCE_SNAPSHOT_COPY.with(|c| c.get());
+    #[cfg(not(test))]
+    let force_copy = false;
+
+    if !force_copy && std::fs::hard_link(backup_7z, dest_7z).is_ok() {
+        return Ok(());
+    }
+
+    // Fallback (e.g. virtual cloud drive without hard links): real copy via a fresh
+    // temp file in `staging_dir`, verify length, then atomic rename into place.
+    let copy_tmp = staging_dir.join(format!("lrgex_{}_snap.tar.zst.tmp", std::process::id()));
+    let copy_res: Result<(), String> = (|| {
+        let src_len = std::fs::metadata(backup_7z)
+            .map_err(|e| format!("stat current backup: {}", e))?
+            .len();
+        let copied = std::fs::copy(backup_7z, &copy_tmp)
+            .map_err(|e| format!("copy previous version: {}", e))?;
+        if copied != src_len {
+            return Err(format!(
+                "short version copy ({} != {} bytes)",
+                copied, src_len
+            ));
+        }
+        std::fs::rename(&copy_tmp, dest_7z)
+            .map_err(|e| format!("finalize previous version: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&copy_tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Count regular files inside a `.tar.zst` archive (fallback when sidecar count is unavailable).
+fn count_archive_files(archive: &Path) -> usize {
+    let Ok(f) = std::fs::File::open(archive) else { return 0 };
+    let Ok(dec) = zstd::Decoder::new(f) else { return 0 };
+    let mut tar = tar::Archive::new(dec);
+    let Ok(entries) = tar.entries() else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.header().entry_type().is_file())
+        .count()
+}
+
 /// Create a versioning snapshot of `backup_7z` inside `versions_folder`.
 /// Uses a hard link when possible (instant, zero extra space), falling back to a
 /// real copy-to-temp-then-rename on filesystems/virtual drives that do not support
@@ -2877,41 +2932,95 @@ fn create_snapshot(backup_7z: &Path, versions_folder: &Path) -> Result<PathBuf, 
         .ok_or_else(|| "invalid backup filename".to_string())?;
     let snapshot_7z = snapshot_dir.join(file_name);
 
-    #[cfg(test)]
-    let force_copy = TEST_FORCE_SNAPSHOT_COPY.with(|c| c.get());
-    #[cfg(not(test))]
-    let force_copy = false;
-
-    if !force_copy && std::fs::hard_link(backup_7z, &snapshot_7z).is_ok() {
-        return Ok(snapshot_dir);
-    }
-
-    // Fallback (e.g. virtual cloud drive without hard links): real copy via a fresh
-    // temp file in `snapshot_dir`, verify length, then atomic rename into place.
-    let copy_tmp = snapshot_dir.join(format!("lrgex_{}_snap.tar.zst.tmp", std::process::id()));
-    let copy_res: Result<(), String> = (|| {
-        let src_len = std::fs::metadata(backup_7z)
-            .map_err(|e| format!("stat current backup: {}", e))?
-            .len();
-        let copied = std::fs::copy(backup_7z, &copy_tmp)
-            .map_err(|e| format!("copy previous version: {}", e))?;
-        if copied != src_len {
-            return Err(format!(
-                "short version copy ({} != {} bytes)",
-                copied, src_len
-            ));
-        }
-        std::fs::rename(&copy_tmp, &snapshot_7z)
-            .map_err(|e| format!("finalize previous version: {}", e))?;
-        Ok(())
-    })();
-
-    if let Err(e) = copy_res {
-        let _ = std::fs::remove_file(&copy_tmp);
+    if let Err(e) = link_or_copy_archive(backup_7z, &snapshot_7z, &snapshot_dir) {
         remove_tree_readonly_safe(&snapshot_dir);
         return Err(e);
     }
     Ok(snapshot_dir)
+}
+
+/// Preserve `backup_7z` as a permanent `"From before this Windows"` entry in
+/// `_versions/<key>/before_this_windows_<timestamp>/` using the same staging,
+/// `meta.json`, and hard-link-with-copy-fallback mechanism as `Before restore`
+/// and `create_snapshot`. Never pruned by `clean_versions`.
+fn create_before_this_windows_snapshot(
+    backup_7z: &Path,
+    versions_folder: &Path,
+    stored_file_count: usize,
+) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(test)]
+    if TEST_FAIL_SNAPSHOT.with(|c| c.get()) {
+        return Err("simulated snapshot failure".into());
+    }
+    if !backup_7z.exists() {
+        return Err("current backup missing".into());
+    }
+    std::fs::create_dir_all(versions_folder)
+        .map_err(|e| format!("could not create versions folder: {}", e))?;
+    let file_name = backup_7z
+        .file_name()
+        .ok_or_else(|| "invalid backup filename".to_string())?;
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = versions_folder.join(format!(
+        ".tmp_before_this_windows_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("could not create staging folder: {}", e))?;
+
+    let dest_7z = tmp_dir.join(file_name);
+    if let Err(e) = link_or_copy_archive(backup_7z, &dest_7z, &tmp_dir) {
+        remove_tree_readonly_safe(&tmp_dir);
+        return Err(e);
+    }
+
+    let file_count = if stored_file_count > 0 && stored_file_count < usize::MAX {
+        stored_file_count
+    } else {
+        count_archive_files(&dest_7z)
+    };
+    let now = chrono::Local::now();
+    let meta = BeforeRestoreMeta {
+        kind: "before_this_windows".into(),
+        created: now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        file_count,
+        replace_whole: true,
+    };
+    let meta_json = serde_json::to_string_pretty(&meta)
+        .map_err(|e| format!("could not serialize metadata: {}", e))?;
+    if let Err(e) = std::fs::write(tmp_dir.join("meta.json"), meta_json) {
+        remove_tree_readonly_safe(&tmp_dir);
+        return Err(format!("could not write metadata: {}", e));
+    }
+
+    let base_id = format!(
+        "{}{}",
+        BEFORE_THIS_WINDOWS_PREFIX,
+        now.format("%Y%m%d_%H%M%S")
+    );
+    let mut final_dir = versions_folder.join(&base_id);
+    let mut suffix = 1usize;
+    while final_dir.exists() {
+        final_dir = versions_folder.join(format!("{}_{}", base_id, suffix));
+        suffix += 1;
+    }
+    if let Err(e) = std::fs::rename(&tmp_dir, &final_dir) {
+        remove_tree_readonly_safe(&tmp_dir);
+        return Err(format!("could not publish From before this Windows: {}", e));
+    }
+    crate::synclog::write(&format!(
+        "  [KEEP-OLD] preserved existing backup in Versions -> \"From before this Windows\" ({})",
+        final_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    ));
+    Ok(final_dir)
 }
 
 fn is_retryable_lock_error(e: &std::io::Error) -> bool {
@@ -2956,6 +3065,7 @@ fn publish_verified_archive(
     backup_7z: &Path,
     versions_folder: Option<&Path>,
     written_entries: &[(bool, u64)],
+    preserve_before_this_windows: Option<usize>,
 ) -> Result<bool, String> {
     #[cfg(test)]
     if TEST_CORRUPT_TEMP_BEFORE_VERIFY.with(|c| c.get()) {
@@ -2983,20 +3093,58 @@ fn publish_verified_archive(
     };
 
     let created_snapshot = match versions_folder {
-        Some(vf) if backup_7z.exists() => match create_snapshot(backup_7z, vf) {
-            Ok(dir) => Some(dir),
-            Err(e) => {
-                let _ = std::fs::remove_file(temp_7z);
-                crate::synclog::write(&format!(
-                    "  [SNAP-FAIL] could not save previous version ({}) — backup NOT swapped",
-                    e
-                ));
-                return Err(format!(
-                    "could not save previous version ({}) — previous backup kept untouched",
-                    e
-                ));
+        Some(vf) if backup_7z.exists() => {
+            if let Some(old_count) = preserve_before_this_windows {
+                if !has_before_this_windows(vf) {
+                    match create_before_this_windows_snapshot(backup_7z, vf, old_count) {
+                        Ok(dir) => Some(dir),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(temp_7z);
+                            crate::synclog::write(&format!(
+                                "  [SNAP-FAIL] could not save From before this Windows ({}) — backup NOT swapped",
+                                e
+                            ));
+                            return Err(format!(
+                                "could not save From before this Windows ({}) — previous backup kept untouched",
+                                e
+                            ));
+                        }
+                    }
+                } else {
+                    // Never create more than one "From before this Windows" per folder
+                    // (e.g. crash recovery after swap, or pre-existing entry from earlier format).
+                    match create_snapshot(backup_7z, vf) {
+                        Ok(dir) => Some(dir),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(temp_7z);
+                            crate::synclog::write(&format!(
+                                "  [SNAP-FAIL] could not save previous version ({}) — backup NOT swapped",
+                                e
+                            ));
+                            return Err(format!(
+                                "could not save previous version ({}) — previous backup kept untouched",
+                                e
+                            ));
+                        }
+                    }
+                }
+            } else {
+                match create_snapshot(backup_7z, vf) {
+                    Ok(dir) => Some(dir),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(temp_7z);
+                        crate::synclog::write(&format!(
+                            "  [SNAP-FAIL] could not save previous version ({}) — backup NOT swapped",
+                            e
+                        ));
+                        return Err(format!(
+                            "could not save previous version ({}) — previous backup kept untouched",
+                            e
+                        ));
+                    }
+                }
             }
-        },
+        }
         _ => None,
     };
 
@@ -3148,7 +3296,7 @@ pub fn sync_pair_to_cloud_detailed(
         if !backup_7z.exists() {
             let tmp = backup_temp_path(&backup_dir, &format!("migrate_{}", config::safe_filename(&leaf)));
             let (ok, _, written) = compress_folder_with_summary(&old_backup_folder, &tmp, excluded, None);
-            if ok && publish_verified_archive(&tmp, &backup_7z, None, &written).is_ok() {
+            if ok && publish_verified_archive(&tmp, &backup_7z, None, &written, None).is_ok() {
                 let _ = std::fs::remove_dir_all(&old_backup_folder);
             } else {
                 let _ = std::fs::remove_file(&tmp);
@@ -3243,20 +3391,41 @@ pub fn sync_pair_to_cloud_detailed(
             }
         }
     }
+    let pair_key = config::pair_key(source);
+    let old_backup_protected = match config::is_old_backup_protected(&pair_key) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::synclog::write(&format!(
+                "  [OLD-BACKUP-LIST-FAIL] {} — {}: refusing to overwrite backup",
+                leaf, e
+            ));
+            return fail(format!(
+                "could not read the list of existing backups on this PC ({}) — refusing to overwrite the backup",
+                e
+            ));
+        }
+    };
+
     let current_size = walked.total_bytes;
     let current_count = walked.file_count;
     let (stored_size, stored_count) = read_stored_stats(&sidecar);
     let mut manifest: Option<Vec<FileMeta>> = None;
     let mut unchanged_unreadable: Vec<SkippedFile> = Vec::new();
 
-    let needs_backup = if force || !backup_7z.exists() {
-        true
+    // When `old_backup_protected && backup_7z.exists()`, also determine whether
+    // content actually changed even when `force` is true (so unchanged forced runs
+    // don't keep unnecessary copies, while changed forced runs / hand-adds DO keep
+    // the old backup as "From before this Windows").
+    let (needs_backup, content_changed) = if !backup_7z.exists() {
+        (true, false)
+    } else if force && !old_backup_protected {
+        (true, true)
     } else if current_size != stored_size || current_count != stored_count {
-        true // fast path: stats differ, no hashing needed yet
+        (true, true) // fast path: stats differ, no hashing needed yet
     } else {
-        // Stats match — content check (None => old-format migration => re-backup)
+        // Stats match — content check (None => old-format migration => treat as changed)
         match read_stored_manifest(&sidecar) {
-            None => true,
+            None => (true, true),
             Some(stored) => {
                 // HASH-PROGRESS: hashing a 2 GB folder takes ~90 s — show it live.
                 let hp = crate::synclog::Progress::new(&format!("Checking {}", leaf));
@@ -3266,8 +3435,11 @@ pub fn sync_pair_to_cloud_detailed(
                 let (changed, m, unreadable) = detect_change(&stored, &walked.files, Some(&hp));
                 hp.finish(4); // hashing done — compress_folder takes over the display
                 let _ = hw.join();
-                if changed {
+                if changed || force {
                     manifest = Some(m);
+                    if !changed && !unreadable.is_empty() {
+                        unchanged_unreadable = unreadable;
+                    }
                 } else {
                     // Only persist enriched mtime manifest when every file hashed cleanly,
                     // so a currently-locked file never wipes a previously-known hash.
@@ -3283,7 +3455,7 @@ pub fn sync_pair_to_cloud_detailed(
                         unchanged_unreadable = unreadable;
                     }
                 }
-                changed
+                (force || changed, changed)
             }
         }
     };
@@ -3304,7 +3476,7 @@ pub fn sync_pair_to_cloud_detailed(
 
         // Write the new archive as a separate .tmp file IN THE SAME FOLDER as backup_7z
         // (same volume -> atomic rename, never writes into an existing backup file!).
-        let temp_7z = backup_temp_path(&backup_dir, &config::pair_key(source));
+        let temp_7z = backup_temp_path(&backup_dir, &pair_key);
         let (compress_ok, skipped, written_entries) =
             compress_folder_with_summary(Path::new(source), &temp_7z, excluded, Some(walked));
         if !compress_ok {
@@ -3323,13 +3495,24 @@ pub fn sync_pair_to_cloud_detailed(
             }
         }
 
-        // Verify completely -> snapshot previous backup -> atomic swap (retry ~60s on lock).
-        // Never copies into `backup_7z`; on any failure, previous backup & versions stay intact.
+        let preserve_old = if old_backup_protected
+            && backup_7z.exists()
+            && (content_changed || !unchanged_unreadable.is_empty())
+        {
+            Some(stored_count)
+        } else {
+            None
+        };
+
+        // Verify completely -> snapshot previous backup (or From before this Windows)
+        // -> atomic swap (retry ~60s on lock). Never copies into `backup_7z`; on any
+        // failure, previous backup & versions stay intact.
         let snapshotted = match publish_verified_archive(
             &temp_7z,
             &backup_7z,
             Some(&versions_folder),
             &written_entries,
+            preserve_old,
         ) {
             Ok(s) => s,
             Err(reason) => return fail(reason),
@@ -3337,6 +3520,19 @@ pub fn sync_pair_to_cloud_detailed(
 
         clean_versions(&versions_folder, max_versions as usize); // L1: after verified swap
         write_stored_manifest(&sidecar, &m);
+
+        if old_backup_protected {
+            if let Err(e) = config::remove_old_backup_key(&pair_key) {
+                crate::synclog::write(&format!(
+                    "  [OLD-BACKUP-LIST-FAIL] {} — backup saved, could not update old-backups list: {}",
+                    leaf, e
+                ));
+                return fail(format!(
+                    "backup saved, but could not update this PC's old-backup list ({})",
+                    e
+                ));
+            }
+        }
 
         let size_mb = current_size as f64 / 1_048_576.0;
         let non_empty_skipped: Vec<String> = skipped
@@ -3383,6 +3579,19 @@ pub fn sync_pair_to_cloud_detailed(
             skipped_files: unchanged_unreadable,
             unreadable_entries,
         };
+    }
+
+    if old_backup_protected && unchanged_unreadable.is_empty() && unreadable_entries.is_empty() {
+        if let Err(e) = config::remove_old_backup_key(&pair_key) {
+            crate::synclog::write(&format!(
+                "  [OLD-BACKUP-LIST-FAIL] {} — up to date, could not update old-backups list: {}",
+                leaf, e
+            ));
+            return fail(format!(
+                "backup is up to date, but could not update this PC's old-backup list ({})",
+                e
+            ));
+        }
     }
 
     SyncPairOutcome {
@@ -3492,6 +3701,7 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
 // ==================== SAFE RESTORE & "BEFORE RESTORE" ====================
 
 pub const BEFORE_RESTORE_PREFIX: &str = "before_restore_";
+pub const BEFORE_THIS_WINDOWS_PREFIX: &str = "before_this_windows_";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BeforeRestoreMeta {
@@ -3499,6 +3709,20 @@ pub struct BeforeRestoreMeta {
     pub created: String,
     pub file_count: usize,
     pub replace_whole: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeptSummary {
+    pub before_restore_count: usize,
+    pub before_restore_files: usize,
+    pub from_before_windows_count: usize,
+    pub from_before_windows_files: usize,
+}
+
+impl KeptSummary {
+    pub fn has_any(&self) -> bool {
+        self.before_restore_count > 0 || self.from_before_windows_count > 0
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3513,29 +3737,59 @@ pub fn is_before_restore_name(name: &str) -> bool {
     name.starts_with(BEFORE_RESTORE_PREFIX)
 }
 
+pub fn is_before_this_windows_name(name: &str) -> bool {
+    name.starts_with(BEFORE_THIS_WINDOWS_PREFIX)
+}
+
+pub fn is_kept_snapshot_name(name: &str) -> bool {
+    is_before_restore_name(name) || is_before_this_windows_name(name)
+}
+
+pub fn has_before_this_windows(versions_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_dir() && is_before_this_windows_name(&e.file_name().to_string_lossy())
+    })
+}
+
 pub fn read_before_restore_meta(dir: &Path) -> Option<BeforeRestoreMeta> {
     let raw = std::fs::read_to_string(dir.join("meta.json")).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
-/// Returns `(before_restore_snapshot_count, total_kept_files)` for a folder's
-/// `_versions/<key>` directory. Read-only, never touches normal snapshots.
-pub fn before_restore_summary(versions_dir: &Path) -> (usize, usize) {
+/// Summary of all permanent kept entries (`Before restore` and `From before this Windows`)
+/// in a folder's `_versions/<key>` directory. Read-only, never touches normal snapshots.
+pub fn kept_summary(versions_dir: &Path) -> KeptSummary {
     let Ok(entries) = std::fs::read_dir(versions_dir) else {
-        return (0, 0);
+        return KeptSummary::default();
     };
-    let mut snapshots = 0usize;
-    let mut files = 0usize;
+    let mut sum = KeptSummary::default();
     for e in entries.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
         let name = e.file_name().to_string_lossy().to_string();
-        if is_before_restore_name(&name) && e.path().is_dir() {
-            snapshots += 1;
-            files += read_before_restore_meta(&e.path())
+        if is_before_restore_name(&name) {
+            sum.before_restore_count += 1;
+            sum.before_restore_files += read_before_restore_meta(&e.path())
+                .map(|m| m.file_count)
+                .unwrap_or(0);
+        } else if is_before_this_windows_name(&name) {
+            sum.from_before_windows_count += 1;
+            sum.from_before_windows_files += read_before_restore_meta(&e.path())
                 .map(|m| m.file_count)
                 .unwrap_or(0);
         }
     }
-    (snapshots, files)
+    sum
+}
+
+#[cfg(test)]
+pub fn before_restore_summary(versions_dir: &Path) -> (usize, usize) {
+    let ks = kept_summary(versions_dir);
+    (ks.before_restore_count, ks.before_restore_files)
 }
 
 #[cfg(test)]
@@ -4869,17 +5123,33 @@ pub fn restore_pair_from_cloud_detailed(source: &str) -> RestoreDetails {
     };
     let backup_7z = config::backup_file_for(source);
 
-    // Try .tar.zst first (new format)
-    if backup_7z.exists() {
-        return restore_payload_safe(source, RestorePayload::Archive(&backup_7z), policy);
-    }
+    // Try .tar.zst first (new format), else fallback to old raw folder format.
+    let det = if backup_7z.exists() {
+        restore_payload_safe(source, RestorePayload::Archive(&backup_7z), policy)
+    } else if let Some(old_backup) = config::legacy_raw_folder(source) {
+        restore_payload_safe(source, RestorePayload::RawDir(&old_backup), policy)
+    } else {
+        return fail("backup missing".into());
+    };
 
-    // Fallback: old raw folder format (uses the SAME safe restore engine!)
-    if let Some(old_backup) = config::legacy_raw_folder(source) {
-        return restore_payload_safe(source, RestorePayload::RawDir(&old_backup), policy);
+    if det.ok {
+        let pair_key = config::pair_key(source);
+        if let Err(e) = config::remove_old_backup_key(&pair_key) {
+            crate::synclog::write(&format!(
+                "  [OLD-BACKUP-LIST-FAIL] {} — restored, could not update old-backups list: {}",
+                leaf, e
+            ));
+            return RestoreDetails {
+                ok: false,
+                message: format!(
+                    "folder was restored, but could not update this PC's old-backup list ({})",
+                    e
+                ),
+                ..det
+            };
+        }
     }
-
-    fail("backup missing".into())
+    det
 }
 
 pub fn restore_pair_from_cloud(source: &str) -> (bool, String) {
@@ -4927,32 +5197,63 @@ pub fn restore_snapshot_detailed(snapshot_dir: &Path, source: &str) -> RestoreDe
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let policy = if is_before_restore_name(&snap_name) {
+    let (policy, is_complete_restore) = if is_before_restore_name(&snap_name) {
         let replace_whole = read_before_restore_meta(snapshot_dir)
             .map(|m| m.replace_whole)
             .unwrap_or_else(|| is_source_known_game(source));
         if replace_whole {
+            (RestorePolicy::ReplaceWholeGame, true)
+        } else {
+            // Partial restore of kept files only — does NOT clear old-backup protection.
+            (RestorePolicy::MergeKeepNew, false)
+        }
+    } else if is_before_this_windows_name(&snap_name) {
+        let p = if is_source_known_game(source) {
             RestorePolicy::ReplaceWholeGame
         } else {
-            RestorePolicy::MergeKeepNew
-        }
+            RestorePolicy::ReplaceVersionKeepReplaced
+        };
+        (p, true)
     } else if is_source_known_game(source) {
-        RestorePolicy::ReplaceWholeGame
+        (RestorePolicy::ReplaceWholeGame, true)
     } else {
-        RestorePolicy::ReplaceVersionKeepReplaced
+        (RestorePolicy::ReplaceVersionKeepReplaced, true)
     };
 
     // Look for .tar.zst file in the snapshot directory
+    let mut zst_archive: Option<PathBuf> = None;
     if let Ok(entries) = std::fs::read_dir(snapshot_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|e| e == "zst").unwrap_or(false) {
-                return restore_payload_safe(source, RestorePayload::Archive(&path), policy);
+                zst_archive = Some(path);
+                break;
             }
         }
     }
-    // Fallback: old-style raw files snapshot (uses the SAME safe restore engine!)
-    restore_payload_safe(source, RestorePayload::RawDir(snapshot_dir), policy)
+    let det = match zst_archive {
+        Some(ref path) => restore_payload_safe(source, RestorePayload::Archive(path), policy),
+        None => restore_payload_safe(source, RestorePayload::RawDir(snapshot_dir), policy),
+    };
+
+    if det.ok && is_complete_restore {
+        let pair_key = config::pair_key(source);
+        if let Err(e) = config::remove_old_backup_key(&pair_key) {
+            crate::synclog::write(&format!(
+                "  [OLD-BACKUP-LIST-FAIL] could not update old-backups list after version restore: {}",
+                e
+            ));
+            return RestoreDetails {
+                ok: false,
+                message: format!(
+                    "folder was restored, but could not update this PC's old-backup list ({})",
+                    e
+                ),
+                ..det
+            };
+        }
+    }
+    det
 }
 
 #[cfg(test)]

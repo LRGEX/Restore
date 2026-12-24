@@ -191,6 +191,230 @@ pub fn remove_last_sync_marker() {
     let _ = std::fs::remove_file(old_shared_last_sync_marker_path());
 }
 
+// ==================== OLD-BACKUP PROTECTION LIST (PER PC) ====================
+// When this Windows connects to a backup folder it was not connected to before
+// and existing backups are already inside, we remember their pair keys here
+// (`%LOCALAPPDATA%\LRGEX\Restore\old-backups-<home_hash>.json`). Until a folder
+// is completely restored, verified unchanged, or safely preserved as
+// "From before this Windows", a backup on this PC will never overwrite it.
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct OldBackupsList {
+    #[serde(default)]
+    keys: Vec<String>,
+}
+
+/// Path of this PC's protected old-backups list for `home`.
+pub fn old_backups_list_path_for_home(home: &Path) -> PathBuf {
+    crate::health::pc_state_dir().join(format!("old-backups-{}.json", home_hash(home)))
+}
+
+/// Path of this PC's protected old-backups list for the active home.
+pub fn old_backups_list_path() -> PathBuf {
+    old_backups_list_path_for_home(&script_dir())
+}
+
+/// Scan `home_dir/backup/` for real existing backup keys (`backup/<key>/<key>.tar.zst`).
+pub fn scan_existing_backup_keys(home_dir: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    let backup_root = home_dir.join("backup");
+    if let Ok(entries) = std::fs::read_dir(&backup_root) {
+        for e in entries.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.is_empty() && dir.join(format!("{}.tar.zst", name)).is_file() {
+                keys.push(name);
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn load_old_backups_list_at(path: &Path) -> Result<Option<Vec<String>>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let parsed: OldBackupsList = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid JSON in '{}': {}", path.display(), e))?;
+            Ok(Some(parsed.keys))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read '{}': {}", path.display(), e)),
+    }
+}
+
+fn save_old_backups_list_at(path: &Path, keys: &[String]) -> Result<(), String> {
+    if keys.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("cannot remove '{}': {}", path.display(), e)),
+        };
+    }
+    let mut sorted = keys.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let payload = OldBackupsList { keys: sorted };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("cannot serialize old-backups list: {}", e))?;
+    write_atomic(path, json, false)
+        .map_err(|e| format!("cannot write '{}': {}", path.display(), e))
+}
+
+/// Returns `Ok(true)` if `key` is currently protected as an existing backup from
+/// before this Windows connected. Returns `Err` if the list file exists on disk
+/// but cannot be read or parsed (callers must refuse to overwrite the backup).
+pub fn is_old_backup_protected(key: &str) -> Result<bool, String> {
+    let path = old_backups_list_path();
+    match load_old_backups_list_at(&path)? {
+        Some(keys) => Ok(keys.iter().any(|k| k.eq_ignore_ascii_case(key))),
+        None => Ok(false),
+    }
+}
+
+/// Remove `key` from this PC's protected old-backups list.
+/// No-op (`Ok(false)`) if the list does not exist or does not contain `key`.
+/// Returns `Err` if the list exists and cannot be read or updated.
+pub fn remove_old_backup_key(key: &str) -> Result<bool, String> {
+    let path = old_backups_list_path();
+    let Some(mut keys) = load_old_backups_list_at(&path)? else {
+        return Ok(false);
+    };
+    let before = keys.len();
+    keys.retain(|k| !k.eq_ignore_ascii_case(key));
+    if keys.len() == before {
+        return Ok(false);
+    }
+    save_old_backups_list_at(&path, &keys)?;
+    Ok(true)
+}
+
+/// Rename a protected key in this PC's old-backups list when a backup is migrated
+/// (short-path migration, drive-letter rekey, or legacy leaf-only migration).
+pub fn rename_old_backup_key(old_key: &str, new_key: &str) -> Result<(), String> {
+    if old_key.eq_ignore_ascii_case(new_key) {
+        return Ok(());
+    }
+    let path = old_backups_list_path();
+    let Some(mut keys) = load_old_backups_list_at(&path)? else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for k in &mut keys {
+        if k.eq_ignore_ascii_case(old_key) {
+            *k = new_key.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        save_old_backups_list_at(&path, &keys)?;
+    }
+    Ok(())
+}
+
+/// Remove this PC's protected old-backups list. Called on Unlink from Windows.
+pub fn remove_old_backups_list() {
+    let _ = std::fs::remove_file(old_backups_list_path());
+}
+
+/// ONE shared entry point for connecting this Windows to a backup folder
+/// (first setup in the window, starting the exe in the backup folder, `lr init`,
+/// or connecting to another existing backup folder).
+///
+/// - Already connected to `new_home` (e.g. update from 1.7.5 on same PC): does
+///   NOT create an old-backups list.
+/// - Moving this PC's own backup folder (`prev_home` existed in registry and its
+///   exe is now gone): does NOT seed a new list (carries over any existing list).
+/// - Fresh connection or switching to another existing backup folder that has
+///   backups: writes the per-PC list atomically BEFORE setting `HomePath`. If
+///   writing the list fails, refuses to connect and leaves `HomePath` untouched.
+pub fn connect_home(new_home: &Path, moved_from: Option<&Path>) -> Result<(), String> {
+    let prev_home = moved_from.map(PathBuf::from).or_else(canonical_home);
+    let new_str = new_home.to_string_lossy();
+
+    // 1. Already connected to this exact folder (e.g. 1.7.5 update or repeat init)
+    if let Some(ref prev) = prev_home {
+        if same_path(&prev.to_string_lossy(), &new_str) {
+            return try_set_canonical_home(new_home);
+        }
+    }
+
+    // 2. Moving this PC's own backup folder (previous home's exe is gone)
+    let is_move = prev_home
+        .as_ref()
+        .map(|prev| !prev.join("LRGEXRestore.exe").exists())
+        .unwrap_or(false);
+
+    if is_move {
+        let old_path = old_backups_list_path_for_home(prev_home.as_ref().unwrap());
+        let new_path = old_backups_list_path_for_home(new_home);
+        let carried = load_old_backups_list_at(&old_path).map_err(|e| {
+            format!(
+                "Could not read the existing backup list while moving home ({}). Nothing was changed.",
+                e
+            )
+        })?;
+        let mut wrote_new = false;
+        if let Some(ref keys) = carried {
+            if !keys.is_empty() && !same_path(&old_path.to_string_lossy(), &new_path.to_string_lossy()) {
+                save_old_backups_list_at(&new_path, keys).map_err(|e| {
+                    format!(
+                        "Could not save the list of existing backups on this PC ({}). Nothing was changed.",
+                        e
+                    )
+                })?;
+                wrote_new = true;
+            }
+        }
+        if let Err(e) = try_set_canonical_home(new_home) {
+            if wrote_new {
+                let _ = std::fs::remove_file(&new_path);
+            }
+            return Err(e);
+        }
+        if wrote_new {
+            let _ = std::fs::remove_file(&old_path);
+        }
+        return Ok(());
+    }
+
+    // 3. New connection (fresh Windows or connecting to another existing backup folder)
+    let existing_keys = scan_existing_backup_keys(new_home);
+    let list_path = old_backups_list_path_for_home(new_home);
+    let prior_bytes = std::fs::read(&list_path).ok();
+    let mut wrote_list = false;
+
+    if !existing_keys.is_empty() {
+        save_old_backups_list_at(&list_path, &existing_keys).map_err(|e| {
+            format!(
+                "Could not save the list of existing backups on this PC ({}). Nothing was changed.",
+                e
+            )
+        })?;
+        wrote_list = true;
+    }
+
+    if let Err(e) = try_set_canonical_home(new_home) {
+        if wrote_list {
+            match prior_bytes {
+                Some(b) => {
+                    let _ = write_atomic(&list_path, b, false);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&list_path);
+                }
+            }
+        }
+        return Err(e);
+    }
+
+    Ok(())
+}
+
 /// True ONLY when less than half of `interval_minutes` has passed since the START
 /// time of the last completed sync cycle on THIS PC.
 /// - A timestamp in the future (system clock moved back) NEVER skips.
@@ -370,12 +594,17 @@ pub fn local_date_string(ts: u64) -> String {
     local_datetime_for_unix(ts).format("%Y-%m-%d").to_string()
 }
 
-/// Stable short hash of the active home directory path (case-insensitive),
+/// Stable short hash of a home directory path (case-insensitive),
 /// used to isolate per-PC local state files across multiple homes on the same PC.
-pub fn active_home_hash() -> String {
-    let dir = script_dir().to_string_lossy().to_ascii_lowercase();
+pub fn home_hash(home: &Path) -> String {
+    let dir = home.to_string_lossy().to_ascii_lowercase();
     let trimmed = dir.trim_end_matches(['\\', '/']);
     fnv1a_hex(trimmed)
+}
+
+/// Stable short hash of the active home directory path (case-insensitive).
+pub fn active_home_hash() -> String {
+    home_hash(&script_dir())
 }
 
 /// Record or normalize `waiting_since` for a waiting junction.
@@ -1172,10 +1401,6 @@ pub fn try_set_canonical_home(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn set_canonical_home(path: &Path) {
-    let _ = try_set_canonical_home(path);
-}
-
 pub fn clear_canonical_home() {
     // Our PATH entry is remembered in the same registry key, so it goes first.
     crate::lr_path::remove();
@@ -1433,6 +1658,12 @@ pub fn migrate_pair_key(source: &str) {
                 let old_side = new_dir.join(format!("{}.tar.zst.size", leaf));
                 let new_side = new_dir.join(format!("{}.tar.zst.size", key));
                 if old_side.exists() { let _ = std::fs::rename(&old_side, &new_side); }
+                if let Err(e) = rename_old_backup_key(&leaf, &key) {
+                    crate::synclog::write(&format!(
+                        "  [OLD-BACKUP-LIST-WARN] could not update migrated key {} -> {}: {}",
+                        leaf, key, e
+                    ));
+                }
             }
             Err(e) => {
                 // v1.6.1: NEVER silent — a failed migration is retried on every
@@ -1747,6 +1978,7 @@ fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
 
     let old_v = trash_base().join(old_key);
     let new_v = trash_base().join(new_key);
+    let mut moved_versions = false;
     if old_v.is_dir() {
         if new_v.exists() {
             crate::synclog::write(&format!(
@@ -1768,7 +2000,28 @@ fn migrate_pair_dir(old_key: &str, new_key: &str) -> bool {
                 let _ = std::fs::rename(&new_dir, &old_dir);
             }
             return false;
+        } else {
+            moved_versions = true;
         }
+    }
+
+    if let Err(e) = rename_old_backup_key(old_key, new_key) {
+        crate::synclog::write(&format!(
+            "  [MIGRATE-RETRY] updating old-backups list {} -> {} failed ({}): rolling back",
+            old_key, new_key, e
+        ));
+        if moved_versions {
+            let _ = std::fs::rename(&new_v, &old_v);
+        }
+        if moved_backup {
+            for (from, to) in &inner_pairs {
+                if to.exists() && !from.exists() {
+                    let _ = std::fs::rename(to, from);
+                }
+            }
+            let _ = std::fs::rename(&new_dir, &old_dir);
+        }
+        return false;
     }
 
     true

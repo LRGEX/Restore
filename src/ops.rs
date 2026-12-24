@@ -130,6 +130,7 @@ pub struct FolderInfo {
     pub version_count: Option<usize>,
     pub before_restore_count: Option<usize>,
     pub before_restore_files: Option<usize>,
+    pub from_before_windows: Option<bool>,
     pub waiting_for_move: bool,
     pub waiting_since: Option<u64>,
     pub waiting_secs: Option<u64>,
@@ -246,7 +247,21 @@ pub struct VersionInfo {
     pub size_bytes: u64,
     pub is_before_restore: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_count: Option<usize>,
+}
+
+impl VersionInfo {
+    /// True for any permanent kept entry (`Before restore` or `From before this Windows`)
+    /// that is never pruned by Max Versions and can be deleted by the customer.
+    pub fn is_kept(&self) -> bool {
+        self.kind.is_some()
+    }
+
+    pub fn is_from_before_windows(&self) -> bool {
+        self.kind.as_deref() == Some("before_this_windows")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -613,6 +628,7 @@ fn list_folders_basic_from_cfg(cfg: &mut Config, persist_is_game: bool) -> Vec<F
                 version_count: None,
                 before_restore_count: None,
                 before_restore_files: None,
+                from_before_windows: None,
                 waiting_for_move: false,
                 waiting_since: j.waiting_since,
                 waiting_secs: None,
@@ -634,15 +650,13 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
     list_folders_basic_from_cfg(&mut cfg, true)
 }
 
-/// Read `"Before restore"` snapshot & kept-file counts for the given folder paths
-/// (intended for background worker threads so the GUI window never waits on the cloud).
-pub fn before_restore_summaries(paths: &[String]) -> Vec<(String, usize, usize)> {
+/// Read permanent kept-entry summaries (`Before restore` and `From before this Windows`)
+/// for the given folder paths (intended for background worker threads so the GUI window
+/// never waits on the cloud).
+pub fn kept_summaries(paths: &[String]) -> Vec<(String, sync::KeptSummary)> {
     paths
         .iter()
-        .map(|p| {
-            let (count, files) = sync::before_restore_summary(&config::trash_path_for(p));
-            (p.clone(), count, files)
-        })
+        .map(|p| (p.clone(), sync::kept_summary(&config::trash_path_for(p))))
         .collect()
 }
 
@@ -683,9 +697,10 @@ fn list_folders_from_cfg(cfg: &Config) -> Vec<FolderInfo> {
             f.backup_age_secs = None;
         }
         f.version_count = Some(count_versions_for_path(&f.path));
-        let (br_count, br_files) = sync::before_restore_summary(&config::trash_path_for(&f.path));
-        f.before_restore_count = Some(br_count);
-        f.before_restore_files = Some(br_files);
+        let ks = sync::kept_summary(&config::trash_path_for(&f.path));
+        f.before_restore_count = Some(ks.before_restore_count);
+        f.before_restore_files = Some(ks.before_restore_files);
+        f.from_before_windows = Some(ks.from_before_windows_count > 0);
     }
     out
 }
@@ -2014,13 +2029,24 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
             if !entry.path().is_dir() {
                 continue;
             }
-            if sync::is_before_restore_name(&name) {
+            if sync::is_kept_snapshot_name(&name) {
+                let is_btw = sync::is_before_this_windows_name(&name);
+                let prefix = if is_btw {
+                    sync::BEFORE_THIS_WINDOWS_PREFIX
+                } else {
+                    sync::BEFORE_RESTORE_PREFIX
+                };
+                let label = if is_btw {
+                    "From before this Windows"
+                } else {
+                    "Before restore"
+                };
                 let meta = sync::read_before_restore_meta(&entry.path());
                 let created = meta
                     .as_ref()
                     .map(|m| m.created.clone())
                     .unwrap_or_else(|| {
-                        let ts = &name[sync::BEFORE_RESTORE_PREFIX.len()..];
+                        let ts = &name[prefix.len()..];
                         if ts.len() >= 15 && sync::is_snapshot_name(&ts[..15]) {
                             format!(
                                 "{}-{}-{} {}:{}:{}",
@@ -2037,13 +2063,14 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
                     });
                 let file_count = meta.as_ref().map(|m| m.file_count);
                 let display = match file_count {
-                    Some(n) => format!(
-                        "Before restore — {} ({} {})",
+                    Some(n) if n > 0 || !is_btw => format!(
+                        "{} — {} ({} {})",
+                        label,
                         created,
                         n,
                         if n == 1 { "file" } else { "files" }
                     ),
-                    None => format!("Before restore — {}", created),
+                    _ => format!("{} — {}", label, created),
                 };
                 let size_bytes = dir_size_shallow(&entry.path());
                 before_restores.push(VersionInfo {
@@ -2051,7 +2078,12 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
                     display,
                     path: entry.path(),
                     size_bytes,
-                    is_before_restore: true,
+                    is_before_restore: !is_btw,
+                    kind: Some(if is_btw {
+                        "before_this_windows".into()
+                    } else {
+                        "before_restore".into()
+                    }),
                     file_count,
                 });
             } else if sync::is_snapshot_name(&name) {
@@ -2071,6 +2103,7 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
                     path: entry.path(),
                     size_bytes,
                     is_before_restore: false,
+                    kind: None,
                     file_count: None,
                 });
             }
@@ -2184,30 +2217,33 @@ pub fn delete_before_restore(target: &str, version_id: &str) -> Result<String, S
         .ok_or_else(|| {
             let available: Vec<&str> = versions
                 .iter()
-                .filter(|v| v.is_before_restore)
+                .filter(|v| v.is_kept())
                 .map(|v| v.id.as_str())
                 .collect();
             if available.is_empty() {
-                format!("No 'Before restore' entries found for '{}'.", leaf_name(&source))
+                format!(
+                    "No kept entries ('Before restore' or 'From before this Windows') found for '{}'.",
+                    leaf_name(&source)
+                )
             } else {
                 format!(
-                    "'Before restore' entry '{}' not found for '{}'. Available: {}",
+                    "Kept entry '{}' not found for '{}'. Available: {}",
                     version_id,
                     leaf_name(&source),
                     available.join(", ")
                 )
             }
         })?;
-    if !snap.is_before_restore || !sync::is_before_restore_name(&snap.id) {
+    if !snap.is_kept() || !sync::is_kept_snapshot_name(&snap.id) {
         return Err(
-            "Delete works only on 'Before restore' entries — normal saved versions cannot be deleted here."
+            "Delete works only on kept entries ('Before restore' or 'From before this Windows') — normal saved versions cannot be deleted here."
                 .into(),
         );
     }
 
     let _pair_lock = sync::acquire_pair_lock(sync::effective_lock_timeout_ms(10_000)).ok_or_else(
         || {
-            "A sync is running — cannot delete 'Before restore' right now. Try again in a moment."
+            "A sync is running — cannot delete kept entries right now. Try again in a moment."
                 .to_string()
         },
     )?;
@@ -3393,8 +3429,9 @@ pub fn init_home(picked: &Path, opts: &InitOptions) -> Result<InitResult, String
             }
         }
 
-        // 6c. Registry HomePath — ALWAYS written LAST and verified on readback.
-        if let Err(e) = config::try_set_canonical_home(&home) {
+        // 6c. Registry HomePath + per-PC old-backups list — ONE shared connect path,
+        //     ALWAYS written LAST and verified on readback.
+        if let Err(e) = config::connect_home(&home, None) {
             rollback_hooks(task_modified, rc_modified, true);
             fs_rb.rollback();
             return Err(e);
