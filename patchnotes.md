@@ -25,6 +25,7 @@
 
 ### Safer backups
 - Restoring a folder never deletes your new files: files that only exist on this PC stay, and any changed files are saved in **Versions → "Before restore"** (with an orange dot on the Versions button and a **Delete** button when you no longer need them; automatic version cleanup never touches them). Game saves are still replaced cleanly after keeping this PC's save in **"Before restore"**, and SQLite database `-wal`/`-shm`/`-journal` files stay grouped with their database
+- Restoring a folder also brings back empty folders, creation dates, and file/folder marks (hidden, read-only, system and archive) — including for files kept in **"Before restore"**
 - When the folder list file gets damaged, the newest folder is not lost any more. The spare copy was always one change behind, now it is up to date
 - The folder list is never saved over when it could not be read (for example while the cloud drive is offline)
 - If a future version of LRGEX Restore uses a newer backup list format, this version never changes that backup folder — it stops and asks you to update first
