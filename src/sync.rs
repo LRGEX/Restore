@@ -19,17 +19,12 @@ pub fn is_dir_empty(path: &str) -> bool {
     }
 }
 
-/// L7: orphaned temp-file sweep — PID-suffixed temps from killed compressions.
-/// Runs from BOTH the GUI and -sync startup (headless machines never open the GUI,
-/// and the task's 2h ExecutionTimeLimit can kill a mega-folder sync mid-compress).
-pub fn sweep_orphaned_temps() {
-    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-        let current_pid = std::process::id();
+fn sweep_tmp_archives_in_dir(dir: &Path, current_pid: u32) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with("lrgex_") && name.ends_with(".tar.zst.tmp") {
-                // Parse PID from filename: lrgex_<PID>_<leaf>.tar.zst.tmp or
-                // lrgex_<PID>_migrate_<leaf>.tar.zst.tmp (L-6d: unify the prefix).
+                // Parse PID from filename: lrgex_<PID>_<...>.tar.zst.tmp
                 if let Some(pid_str) = name.strip_prefix("lrgex_") {
                     if let Some(pid_end) = pid_str.find('_') {
                         if let Ok(pid) = pid_str[..pid_end].parse::<u32>() {
@@ -39,6 +34,23 @@ pub fn sweep_orphaned_temps() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// L7: orphaned temp-file sweep — PID-suffixed `.tar.zst.tmp` files from killed
+/// compressions, in both `backup/<key>/` (same-folder staging) and `%TEMP%` (legacy).
+/// Runs from BOTH the GUI and -sync startup (headless machines never open the GUI,
+/// and the task's 2h ExecutionTimeLimit can kill a mega-folder sync mid-compress).
+pub fn sweep_orphaned_temps() {
+    let current_pid = std::process::id();
+    sweep_tmp_archives_in_dir(&std::env::temp_dir(), current_pid);
+    let backup_root = config::script_dir().join("backup");
+    if let Ok(pairs) = std::fs::read_dir(&backup_root) {
+        for pair in pairs.flatten() {
+            if pair.path().is_dir() {
+                sweep_tmp_archives_in_dir(&pair.path(), current_pid);
             }
         }
     }
@@ -1224,28 +1236,94 @@ mod tests {
     }
 }
 
-/// Compress a source directory to a .tar.zst. Files are read in parallel batches
-/// (rayon) and written to the tar stream in order. `prewalked` lets the caller
-/// share the change-detection walk (one walk total).
-struct ByteReader<R: std::io::Read> {
-    inner: R,
-    progress: crate::synclog::Progress,
+#[cfg(test)]
+thread_local! {
+    static TEST_BIG_FILE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-impl<R: std::io::Read> std::io::Read for ByteReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 { self.progress.tick_bytes(n as u64); }
-        Ok(n)
+#[cfg(test)]
+pub fn set_test_big_file_read_hook(hook: Option<Box<dyn FnOnce()>>) {
+    TEST_BIG_FILE_READ_HOOK.with(|c| *c.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_test_big_file_read_hook() {
+    let hook = TEST_BIG_FILE_READ_HOOK.with(|c| c.borrow_mut().take());
+    if let Some(f) = hook {
+        f();
     }
 }
 
+/// Bounded reader for big files (`> BIG_FILE`):
+/// - If the file GROWS while streaming: caps reads at exact `expected` header size.
+/// - If the file SHRINKS (EOF before `expected`) or hits a mid-file read error
+///   (e.g. locked byte range): flags `source_failed` and returns Err so the
+///   compress pass aborts cleanly and retries without that single bad file.
+struct ExactBigFileReader<R: std::io::Read> {
+    inner: R,
+    expected: u64,
+    read_so_far: u64,
+    progress: crate::synclog::Progress,
+    source_failed: Arc<AtomicBool>,
+}
+
+impl<R: std::io::Read> std::io::Read for ExactBigFileReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        run_test_big_file_read_hook();
+        let remaining = self.expected.saturating_sub(self.read_so_far);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let cap = (remaining as usize).min(buf.len());
+        match self.inner.read(&mut buf[..cap]) {
+            Ok(0) => {
+                // File shrank below its tar header size!
+                self.source_failed.store(true, Ordering::SeqCst);
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "file shrank while reading ({} < {} bytes)",
+                        self.read_so_far, self.expected
+                    ),
+                ))
+            }
+            Ok(n) => {
+                self.read_so_far += n as u64;
+                self.progress.tick_bytes(n as u64);
+                Ok(n)
+            }
+            Err(e) => {
+                self.source_failed.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Compress a source directory to a `.tar.zst`. Files are read in parallel batches
+/// (rayon) and written to the tar stream in order. `prewalked` lets the caller
+/// share the change-detection walk (one walk total).
+#[cfg(test)]
 pub fn compress_folder(
     source: &Path,
     dest: &Path,
     excluded: &[String],
     prewalked: Option<(Vec<FileEnt>, Vec<DirEnt>, u64, usize)>,
 ) -> (bool, Vec<String>) {
+    let (ok, skipped, _written) = compress_folder_with_summary(source, dest, excluded, prewalked);
+    (ok, skipped)
+}
+
+/// Same as `compress_folder`, also returning the exact ordered list of `(is_dir, byte_size)`
+/// entries written so the caller can run `verify_archive_complete` before swapping.
+fn compress_folder_with_summary(
+    source: &Path,
+    dest: &Path,
+    excluded: &[String],
+    prewalked: Option<(Vec<FileEnt>, Vec<DirEnt>, u64, usize)>,
+) -> (bool, Vec<String>, Vec<(bool, u64)>) {
     crate::synclog::clear_status(); // start clean — clear any stale status from a previous run
     let t_all = std::time::Instant::now();
     let label = source.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -1257,171 +1335,241 @@ pub fn compress_folder(
         Some(w) => w,
         None => match walk_tree_with_dirs(source, excluded) {
             Some(w) => w,
-            None => { progress.finish(4); return (false, vec![]); } // M-1: stop set, no writer leaked
+            None => { progress.finish(4); return (false, vec![], vec![]); } // M-1: stop set, no writer leaked
         },
     };
     let walk = t_walk.elapsed();
     progress.set_totals(count, total_bytes);
     progress.set_phase(1); // compress
 
-    let file = match std::fs::File::create(dest) {
-        Ok(f) => f,
-        Err(_) => { progress.finish(4); return (false, vec![]); } // M-1
-    };
-    let writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-
-    let mut encoder = match zstd::Encoder::new(writer, 1) {
-        Ok(e) => e,
-        Err(_) => { progress.finish(4); return (false, vec![]); } // M-1
-    };
     let threads = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(4);
-    let _ = encoder.multithread(threads); // multi-threaded compression (zstd workers)
-    let _ = encoder.include_checksum(true); // H3: frame checksum — bit rot fails LOUD, not silently
-    let mut builder = tar::Builder::new(encoder.auto_finish());
-
-    // M-1: heartbeat spawns ONLY after every early-fail check passed — it can
-    // never outlive the function on those paths. Earlier exits called finish(4)
-    // which sets stop, so even a pre-existing zombie is retired.
     let heartbeat = progress.spawn_writer();
 
     let t_append = std::time::Instant::now();
+    let mut skip_big_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut skipped_big: Vec<String> = Vec::new();
+    let final_ok;
+    let mut final_skipped: Vec<String> = Vec::new();
+    let mut final_written: Vec<(bool, u64)> = Vec::new();
     let mut processed = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
+    let mut flush = std::time::Duration::ZERO;
 
-    let mut stream_corrupted = false;
-
-    // Archive directory entries (preserves empty folders, folder marks, and folder dates).
-    for d in &dirs {
-        if d.rel.is_absolute()
-            || d.rel
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
-        {
-            crate::synclog::write(&format!(
-                "  [SKIP-DIR] {} (non-relative path)",
-                d.rel.display()
-            ));
-            continue;
-        }
-        let meta = EntryMeta {
-            mtime: d.mtime,
-            ctime: d.ctime,
-            attrs: d.attrs,
+    // Optimistic streaming loop: in the normal case (including growing big files),
+    // runs in a single pass with zero extra disk copy or RAM. Only if a big file
+    // (> BIG_FILE) shrinks or hits a mid-file read error does it abort this pass,
+    // add that one file to `skip_big_keys`, and rewrite the archive cleanly without it.
+    loop {
+        let file = match std::fs::File::create(dest) {
+            Ok(f) => f,
+            Err(_) => {
+                final_ok = false;
+                break;
+            }
         };
-        let res = emit_pax_extensions(&mut builder, meta).and_then(|()| {
-            let mut h = make_dir_header(d.mtime);
-            builder.append_data(&mut h, &d.rel, std::io::empty())
-        });
-        if let Err(err) = res {
-            crate::synclog::write(&format!(
-                "  [COMPRESS-ERR] failed writing dir '{}': {}",
-                d.rel.display(),
-                err
-            ));
-            stream_corrupted = true;
-            break;
-        }
-    }
+        let writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let mut encoder = match zstd::Encoder::new(writer, 1) {
+            Ok(e) => e,
+            Err(_) => {
+                let _ = std::fs::remove_file(dest);
+                final_ok = false;
+                break;
+            }
+        };
+        let _ = encoder.multithread(threads); // multi-threaded compression (zstd workers)
+        let _ = encoder.include_checksum(true); // H3: frame checksum — bit rot fails LOUD, not silently
+        let mut builder = tar::Builder::new(encoder.auto_finish());
 
-    'batches: for batch in chunk_by_bytes(&files, BATCH_BYTES, BATCH) {
-        if stream_corrupted {
-            break;
-        }
-        let loaded: Vec<Option<std::io::Result<Vec<u8>>>> = batch
-            .par_iter()
-            .map(|e| {
-                if e.size > BIG_FILE {
-                    None
-                } else {
-                    let r = read_whole(&win32_fs_path(&e.path), e.size);
-                    progress.tick_bytes(e.size);
-                    Some(r)
-                }
-            })
-            .collect();
+        let mut pass_processed = 0usize;
+        let mut pass_skipped: Vec<String> = skipped_big.clone();
+        let mut written_entries: Vec<(bool, u64)> = Vec::with_capacity(dirs.len() + files.len());
+        let mut retry_bad_big: Option<(String, String)> = None;
+        let mut stream_corrupted = false;
 
-        for (e, data) in batch.iter().zip(loaded.into_iter()) {
-            if e.rel.is_absolute()
-                || e.rel
+        // Archive directory entries (preserves empty folders, folder marks, and folder dates).
+        for d in &dirs {
+            if d.rel.is_absolute()
+                || d.rel
                     .components()
                     .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
             {
-                let rel_s = e.rel.to_string_lossy().to_string();
-                crate::synclog::write(&format!("  [SKIP] {} (non-relative path)", rel_s));
-                skipped.push(rel_s);
+                crate::synclog::write(&format!(
+                    "  [SKIP-DIR] {} (non-relative path)",
+                    d.rel.display()
+                ));
                 continue;
             }
             let meta = EntryMeta {
-                mtime: e.mtime,
-                ctime: e.ctime,
-                attrs: e.attrs,
+                mtime: d.mtime,
+                ctime: d.ctime,
+                attrs: d.attrs,
             };
-            // Separate open/read errors (safe to skip BEFORE touching the tar stream)
-            // from tar stream write errors (never leave an orphaned PAX header behind).
-            enum PreparedFile {
-                Buf(Vec<u8>),
-                Handle(std::fs::File, u64),
+            let res = emit_pax_extensions(&mut builder, meta).and_then(|()| {
+                let mut h = make_dir_header(d.mtime);
+                builder.append_data(&mut h, &d.rel, std::io::empty())
+            });
+            if let Err(err) = res {
+                crate::synclog::write(&format!(
+                    "  [COMPRESS-ERR] failed writing dir '{}': {}",
+                    d.rel.display(),
+                    err
+                ));
+                stream_corrupted = true;
+                break;
             }
-            let prepared: std::io::Result<PreparedFile> = match data {
-                Some(Ok(buf)) => Ok(PreparedFile::Buf(buf)),
-                Some(Err(err)) => Err(err),
-                None => std::fs::File::open(&win32_fs_path(&e.path)).and_then(|f| {
-                    let len = f.metadata()?.len();
-                    Ok(PreparedFile::Handle(f, len))
-                }),
-            };
+            written_entries.push((true, 0));
+        }
 
-            let prep = match prepared {
-                Ok(p) => p,
-                Err(_) => {
-                    let rel_s = e.rel.to_string_lossy().to_string();
-                    crate::synclog::write(&format!("  [SKIP] {} (locked/unreadable)", rel_s));
-                    skipped.push(rel_s);
+        'batches: for batch in chunk_by_bytes(&files, BATCH_BYTES, BATCH) {
+            if stream_corrupted || retry_bad_big.is_some() {
+                break;
+            }
+            let loaded: Vec<Option<std::io::Result<Vec<u8>>>> = batch
+                .par_iter()
+                .map(|e| {
+                    if e.size > BIG_FILE {
+                        None
+                    } else {
+                        let r = read_whole(&win32_fs_path(&e.path), e.size);
+                        progress.tick_bytes(e.size);
+                        Some(r)
+                    }
+                })
+                .collect();
+
+            for (e, data) in batch.iter().zip(loaded.into_iter()) {
+                let rel_key = norm_rel_key(&e.rel);
+                if skip_big_keys.contains(&rel_key) {
                     continue;
                 }
-            };
+                if e.rel.is_absolute()
+                    || e.rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+                {
+                    let rel_s = e.rel.to_string_lossy().to_string();
+                    crate::synclog::write(&format!("  [SKIP] {} (non-relative path)", rel_s));
+                    pass_skipped.push(rel_s);
+                    continue;
+                }
+                let meta = EntryMeta {
+                    mtime: e.mtime,
+                    ctime: e.ctime,
+                    attrs: e.attrs,
+                };
+                enum PreparedFile {
+                    Buf(Vec<u8>),
+                    Handle(std::fs::File, u64),
+                }
+                let prepared: std::io::Result<PreparedFile> = match data {
+                    Some(Ok(buf)) => Ok(PreparedFile::Buf(buf)),
+                    Some(Err(err)) => Err(err),
+                    None => std::fs::File::open(&win32_fs_path(&e.path)).and_then(|f| {
+                        let len = f.metadata()?.len();
+                        Ok(PreparedFile::Handle(f, len))
+                    }),
+                };
 
-            let write_res: std::io::Result<()> = emit_pax_extensions(&mut builder, meta)
-                .and_then(|()| match prep {
+                let prep = match prepared {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let rel_s = e.rel.to_string_lossy().to_string();
+                        crate::synclog::write(&format!("  [SKIP] {} (locked/unreadable)", rel_s));
+                        pass_skipped.push(rel_s);
+                        continue;
+                    }
+                };
+
+                let source_failed = Arc::new(AtomicBool::new(false));
+                let (entry_size, write_res): (u64, std::io::Result<()>) = match prep {
                     PreparedFile::Buf(buf) => {
-                        let mut h = make_header(buf.len() as u64, e.mtime);
-                        let mut slice: &[u8] = buf.as_slice();
-                        builder.append_data(&mut h, &e.rel, &mut slice)
+                        let sz = buf.len() as u64;
+                        let r = emit_pax_extensions(&mut builder, meta).and_then(|()| {
+                            let mut h = make_header(sz, e.mtime);
+                            let mut slice: &[u8] = buf.as_slice();
+                            builder.append_data(&mut h, &e.rel, &mut slice)
+                        });
+                        (sz, r)
                     }
                     PreparedFile::Handle(f, len) => {
-                        let mut h = make_header(len, e.mtime);
-                        let mut cr = ByteReader { inner: f, progress: progress.clone() };
-                        builder.append_data(&mut h, &e.rel, &mut cr)
+                        let r = emit_pax_extensions(&mut builder, meta).and_then(|()| {
+                            let mut h = make_header(len, e.mtime);
+                            let mut cr = ExactBigFileReader {
+                                inner: f,
+                                expected: len,
+                                read_so_far: 0,
+                                progress: progress.clone(),
+                                source_failed: source_failed.clone(),
+                            };
+                            builder.append_data(&mut h, &e.rel, &mut cr)
+                        });
+                        (len, r)
                     }
-                });
+                };
 
-            match write_res {
-                Ok(()) => {
-                    processed += 1;
-                }
-                Err(err) => {
-                    crate::synclog::write(&format!(
-                        "  [COMPRESS-ERR] failed writing '{}': {}",
-                        e.rel.display(),
-                        err
-                    ));
-                    stream_corrupted = true;
-                    break 'batches;
+                match write_res {
+                    Ok(()) => {
+                        pass_processed += 1;
+                        written_entries.push((false, entry_size));
+                    }
+                    Err(err) => {
+                        if source_failed.load(Ordering::SeqCst) {
+                            let rel_s = e.rel.to_string_lossy().to_string();
+                            crate::synclog::write(&format!(
+                                "  [SKIP] {} (changed/locked while reading: {}) — retrying archive without it",
+                                rel_s, err
+                            ));
+                            retry_bad_big = Some((rel_key, rel_s));
+                            break 'batches;
+                        }
+                        crate::synclog::write(&format!(
+                            "  [COMPRESS-ERR] failed writing '{}': {}",
+                            e.rel.display(),
+                            err
+                        ));
+                        stream_corrupted = true;
+                        break 'batches;
+                    }
                 }
             }
         }
-    }
-    let append = t_append.elapsed();
 
-    progress.set_phase(2); // flush
-    let t_flush = std::time::Instant::now();
-    let mut ok = !stream_corrupted && builder.finish().is_ok();
-    match builder.into_inner() {
-        Ok(mut enc) => { if enc.flush().is_err() { ok = false; } }
-        Err(_) => ok = false,
+        if let Some((bad_key, bad_rel)) = retry_bad_big {
+            drop(builder);
+            let _ = std::fs::remove_file(dest);
+            if skip_big_keys.insert(bad_key) {
+                skipped_big.push(bad_rel);
+                continue;
+            }
+            // Should never happen (bad_key already skipped), guard against infinite loop.
+            final_ok = false;
+            final_skipped = pass_skipped;
+            break;
+        }
+
+        progress.set_phase(2); // flush
+        let t_flush = std::time::Instant::now();
+        let mut ok = !stream_corrupted && builder.finish().is_ok();
+        match builder.into_inner() {
+            Ok(mut enc) => {
+                if enc.flush().is_err() {
+                    ok = false;
+                }
+            }
+            Err(_) => ok = false,
+        }
+        flush = t_flush.elapsed();
+        processed = pass_processed;
+        final_ok = ok;
+        final_skipped = pass_skipped;
+        final_written = if ok { written_entries } else { Vec::new() };
+        if !ok {
+            let _ = std::fs::remove_file(dest);
+        }
+        break;
     }
-    let flush = t_flush.elapsed();
-    progress.finish(if ok { 3 } else { 4 });
+
+    let append = t_append.elapsed();
+    progress.finish(if final_ok { 3 } else { 4 });
     let _ = heartbeat.join();
 
     let mb = total_bytes as f64 / 1_048_576.0;
@@ -1432,7 +1580,80 @@ pub fn compress_folder(
         processed as f64 / secs, mb / secs,
         flush.as_secs_f64(), t_all.elapsed().as_secs_f64(), threads
     ));
-    (ok, skipped)
+    (final_ok, final_skipped, final_written)
+}
+
+/// Read the entire archive back (zstd frame checksum + every tar entry to EOF)
+/// and prove entry count, entry types, and every file's byte size match what
+/// `compress_folder_with_summary` wrote. Must pass BEFORE any swap.
+fn verify_archive_complete(archive_path: &Path, expected: &[(bool, u64)]) -> Result<(), String> {
+    let f = std::fs::File::open(archive_path)
+        .map_err(|e| format!("open archive for verification: {}", e))?;
+    let buf_file = std::io::BufReader::with_capacity(1024 * 1024, f);
+    let dec = zstd::Decoder::new(buf_file)
+        .map_err(|e| format!("zstd decoder init during verification: {}", e))?;
+    let mut tar = tar::Archive::new(dec);
+    let mut buf = vec![0u8; RETIRE_STREAM_BUF_BYTES];
+    let mut idx = 0usize;
+
+    {
+        let entries = tar
+            .entries()
+            .map_err(|e| format!("read tar entries during verification: {}", e))?;
+        for entry_res in entries {
+            let mut entry =
+                entry_res.map_err(|e| format!("corrupt tar entry #{} during verification: {}", idx, e))?;
+            if idx >= expected.len() {
+                return Err(format!(
+                    "archive has more entries than written (expected {}, saw extra entry #{})",
+                    expected.len(),
+                    idx + 1
+                ));
+            }
+            let (exp_is_dir, exp_size) = expected[idx];
+            let etype = entry.header().entry_type();
+            if etype.is_dir() != exp_is_dir {
+                return Err(format!(
+                    "entry #{} type mismatch (expected dir={}, got dir={})",
+                    idx,
+                    exp_is_dir,
+                    etype.is_dir()
+                ));
+            }
+            let header_size = entry.size();
+            let mut actual_bytes = 0u64;
+            loop {
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| format!("read error in archive entry #{}: {}", idx, e))?;
+                if n == 0 {
+                    break;
+                }
+                actual_bytes += n as u64;
+            }
+            if actual_bytes != header_size || actual_bytes != exp_size {
+                return Err(format!(
+                    "entry #{} size mismatch: expected {} bytes, header {}, actual {}",
+                    idx, exp_size, header_size, actual_bytes
+                ));
+            }
+            idx += 1;
+        }
+    }
+
+    if idx != expected.len() {
+        return Err(format!(
+            "archive entry count mismatch: expected {}, got {}",
+            expected.len(),
+            idx
+        ));
+    }
+
+    // Drain any trailing zero-blocks so zstd verifies the final frame checksum to EOF.
+    let mut dec = tar.into_inner();
+    std::io::copy(&mut dec, &mut std::io::sink())
+        .map_err(|e| format!("archive zstd checksum/EOF verification failed: {}", e))?;
+    Ok(())
 }
 
 /// Decompress a .tar.zst file to a destination directory
@@ -1956,18 +2177,21 @@ fn recreate_link(link_path: &Path, target: &Path, _is_junction: bool, _is_dir_li
     std::os::unix::fs::symlink(target, link_path).map_err(|e| e.to_string())
 }
 
-/// Copy all bytes from `reader` into `writer` using a caller-owned reusable buffer.
+/// Copy all bytes from `reader` into `writer` using a caller-owned reusable buffer,
+/// returning the exact number of bytes written.
 fn copy_with_buf<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
     buf: &mut [u8],
-) -> std::io::Result<()> {
+) -> std::io::Result<u64> {
+    let mut total = 0u64;
     loop {
         let n = reader.read(buf)?;
         if n == 0 {
-            return Ok(());
+            return Ok(total);
         }
         writer.write_all(&buf[..n])?;
+        total += n as u64;
     }
 }
 
@@ -2057,8 +2281,17 @@ fn unpack_fresh(
                         .map_err(|e| format!("create '{}': {}", rel.display(), e))?
                 }
             };
-            copy_with_buf(&mut entry, &mut out_file, &mut copy_buf)
+            let expected_size = entry.size();
+            let written = copy_with_buf(&mut entry, &mut out_file, &mut copy_buf)
                 .map_err(|e| format!("write '{}': {}", rel.display(), e))?;
+            if written != expected_size {
+                return Err(format!(
+                    "truncated entry '{}': expected {} bytes, got {}",
+                    rel.display(),
+                    expected_size,
+                    written
+                ));
+            }
 
             #[cfg(windows)]
             {
@@ -2356,19 +2589,328 @@ fn compact_timestamp() -> String {
 }
 
 
-// ==================== VERSIONING ====================
+// ==================== VERSIONING & ATOMIC BACKUP PUBLISH ====================
 
-/// Create a versioning snapshot by hardlinking the current .tar.zst backup
-fn create_snapshot(backup_7z: &Path, versions_folder: &Path) {
-    if !backup_7z.exists() { return; }
-    let _ = std::fs::create_dir_all(versions_folder);
-    let snapshot_dir = versions_folder.join(compact_timestamp());
-    let _ = std::fs::create_dir_all(&snapshot_dir);
-    let snapshot_7z = snapshot_dir.join(backup_7z.file_name().unwrap_or_default());
-    // Hardlink the .tar.zst (near-zero space if unchanged)
-    if std::fs::hard_link(backup_7z, &snapshot_7z).is_err() {
-        let _ = std::fs::copy(backup_7z, &snapshot_7z);
+#[cfg(test)]
+thread_local! {
+    static TEST_RENAME_TIMEOUT_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_FAIL_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FORCE_SNAPSHOT_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_CORRUPT_TEMP_BEFORE_VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub fn set_test_rename_timeout_ms(ms: Option<u64>) {
+    TEST_RENAME_TIMEOUT_MS.with(|c| c.set(ms));
+}
+
+#[cfg(test)]
+pub fn set_test_fail_snapshot(fail: bool) {
+    TEST_FAIL_SNAPSHOT.with(|c| c.set(fail));
+}
+
+#[cfg(test)]
+pub fn set_test_force_snapshot_copy(force_copy: bool) {
+    TEST_FORCE_SNAPSHOT_COPY.with(|c| c.set(force_copy));
+}
+
+#[cfg(test)]
+pub fn set_test_corrupt_temp_before_verify(corrupt: bool) {
+    TEST_CORRUPT_TEMP_BEFORE_VERIFY.with(|c| c.set(corrupt));
+}
+
+fn rename_retry_timeout_ms() -> u64 {
+    #[cfg(test)]
+    {
+        if let Some(ms) = TEST_RENAME_TIMEOUT_MS.with(|c| c.get()) {
+            return ms;
+        }
+        return 350; // keep unit lock tests fast while still exercising retries
     }
+    #[cfg(not(test))]
+    {
+        #[cfg(debug_assertions)]
+        if let Ok(v) = std::env::var("LRGEX_TEST_RENAME_TIMEOUT_MS") {
+            if let Ok(ms) = v.parse::<u64>() {
+                return ms;
+            }
+        }
+        60_000
+    }
+}
+
+/// Unique temp archive path IN THE SAME FOLDER as `backup_7z` (same volume = atomic rename).
+fn backup_temp_path(backup_dir: &Path, tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+    backup_dir.join(format!(
+        "lrgex_{}_{}_{}.tar.zst.tmp",
+        std::process::id(),
+        seq,
+        tag
+    ))
+}
+
+/// Check if two paths refer to the exact same hard-linked file on the same volume
+/// with a reliable non-zero volume serial, non-zero file ID, identical size, and
+/// `nNumberOfLinks > 1`. Returns `false` if the drive gives no reliable ID.
+#[cfg(windows)]
+fn is_same_hardlinked_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let (Ok(fa), Ok(fb)) = (
+        std::fs::File::open(&win32_fs_path(a)),
+        std::fs::File::open(&win32_fs_path(b)),
+    ) else {
+        return false;
+    };
+    let mut ia: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut ib: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok_a = unsafe { GetFileInformationByHandle(fa.as_raw_handle() as _, &mut ia) };
+    let ok_b = unsafe { GetFileInformationByHandle(fb.as_raw_handle() as _, &mut ib) };
+    if ok_a == 0 || ok_b == 0 {
+        return false;
+    }
+    // Require a reliable volume serial and file ID, plus link count > 1.
+    if ia.dwVolumeSerialNumber == 0 || (ia.nFileIndexHigh == 0 && ia.nFileIndexLow == 0) {
+        return false;
+    }
+    ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber
+        && ia.nFileIndexHigh == ib.nFileIndexHigh
+        && ia.nFileIndexLow == ib.nFileIndexLow
+        && ia.nFileSizeHigh == ib.nFileSizeHigh
+        && ia.nFileSizeLow == ib.nFileSizeLow
+        && ia.nNumberOfLinks > 1
+        && ib.nNumberOfLinks > 1
+}
+
+#[cfg(not(windows))]
+fn is_same_hardlinked_file(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
+/// Find pre-existing normal version directories (never `"Before restore"`) whose
+/// `.tar.zst` archive is proven to be a hard link to the exact same file as the
+/// current `backup_7z` (false versions created by the pre-fix `fs::copy` bug).
+fn find_false_hardlinked_versions(backup_7z: &Path, versions_folder: &Path) -> Vec<PathBuf> {
+    let mut false_dirs = Vec::new();
+    let Ok(entries) = std::fs::read_dir(versions_folder) else {
+        return false_dirs;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_snapshot_name(&name) || !entry.path().is_dir() {
+            continue;
+        }
+        let Ok(inner) = std::fs::read_dir(entry.path()) else {
+            continue;
+        };
+        let zst_files: Vec<PathBuf> = inner
+            .flatten()
+            .map(|f| f.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("zst"))
+            .collect();
+        if zst_files.len() == 1 && is_same_hardlinked_file(&zst_files[0], backup_7z) {
+            false_dirs.push(entry.path());
+        }
+    }
+    false_dirs
+}
+
+/// Pick a non-colliding 15-char `YYYYMMDD_HHMMSS` snapshot directory path.
+/// Advances by +1s only if a snapshot with the exact current second already exists.
+fn next_snapshot_dir(versions_folder: &Path) -> PathBuf {
+    use chrono::{Duration, Local};
+    let mut ts = Local::now();
+    for _ in 0..3600 {
+        let candidate = versions_folder.join(ts.format("%Y%m%d_%H%M%S").to_string());
+        if !candidate.exists() {
+            return candidate;
+        }
+        ts += Duration::seconds(1);
+    }
+    versions_folder.join(compact_timestamp())
+}
+
+/// Create a versioning snapshot of `backup_7z` inside `versions_folder`.
+/// Uses a hard link when possible (instant, zero extra space), falling back to a
+/// real copy-to-temp-then-rename on filesystems/virtual drives that do not support
+/// hard links. NEVER writes into an existing file. Returns the created snapshot dir
+/// so the caller can take it back if the subsequent archive swap fails.
+fn create_snapshot(backup_7z: &Path, versions_folder: &Path) -> Result<PathBuf, String> {
+    #[cfg(test)]
+    if TEST_FAIL_SNAPSHOT.with(|c| c.get()) {
+        return Err("simulated snapshot failure".into());
+    }
+    if !backup_7z.exists() {
+        return Err("current backup missing".into());
+    }
+    std::fs::create_dir_all(versions_folder)
+        .map_err(|e| format!("could not create versions folder: {}", e))?;
+    let snapshot_dir = next_snapshot_dir(versions_folder);
+    std::fs::create_dir_all(&snapshot_dir)
+        .map_err(|e| format!("could not create version folder: {}", e))?;
+    let file_name = backup_7z
+        .file_name()
+        .ok_or_else(|| "invalid backup filename".to_string())?;
+    let snapshot_7z = snapshot_dir.join(file_name);
+
+    #[cfg(test)]
+    let force_copy = TEST_FORCE_SNAPSHOT_COPY.with(|c| c.get());
+    #[cfg(not(test))]
+    let force_copy = false;
+
+    if !force_copy && std::fs::hard_link(backup_7z, &snapshot_7z).is_ok() {
+        return Ok(snapshot_dir);
+    }
+
+    // Fallback (e.g. virtual cloud drive without hard links): real copy via a fresh
+    // temp file in `snapshot_dir`, verify length, then atomic rename into place.
+    let copy_tmp = snapshot_dir.join(format!("lrgex_{}_snap.tar.zst.tmp", std::process::id()));
+    let copy_res: Result<(), String> = (|| {
+        let src_len = std::fs::metadata(backup_7z)
+            .map_err(|e| format!("stat current backup: {}", e))?
+            .len();
+        let copied = std::fs::copy(backup_7z, &copy_tmp)
+            .map_err(|e| format!("copy previous version: {}", e))?;
+        if copied != src_len {
+            return Err(format!(
+                "short version copy ({} != {} bytes)",
+                copied, src_len
+            ));
+        }
+        std::fs::rename(&copy_tmp, &snapshot_7z)
+            .map_err(|e| format!("finalize previous version: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&copy_tmp);
+        remove_tree_readonly_safe(&snapshot_dir);
+        return Err(e);
+    }
+    Ok(snapshot_dir)
+}
+
+fn is_retryable_lock_error(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33))
+        || e.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Swap `temp_7z` into `backup_7z` using ONE atomic rename (never `fs::copy` into
+/// an existing backup file!). Retries for ~60 seconds when a cloud drive or other
+/// process temporarily holds `backup_7z` open without delete sharing.
+fn rename_archive_with_retry(temp_7z: &Path, backup_7z: &Path) -> Result<(), String> {
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_millis(rename_retry_timeout_ms());
+    let mut delay_ms = 250u64;
+    loop {
+        match std::fs::rename(temp_7z, backup_7z) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let now = std::time::Instant::now();
+                if !is_retryable_lock_error(&e) || now >= deadline {
+                    return Err(format!("{}", e));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let sleep_dur = std::time::Duration::from_millis(delay_ms).min(remaining);
+                std::thread::sleep(sleep_dur);
+                delay_ms = (delay_ms * 2).min(1000);
+            }
+        }
+    }
+}
+
+/// THE ONE shared publish path for any newly built `.tar.zst.tmp` archive:
+/// 1. Verify the new archive completely (entry count, types, sizes, zstd checksum).
+/// 2. Identify any pre-existing false hard-linked versions (from pre-fix `fs::copy`).
+/// 3. Create the version snapshot of the current backup (if any and `versions_folder` given).
+/// 4. Swap `temp_7z -> backup_7z` with one atomic rename (retrying ~60s on lock).
+/// 5. On swap failure: take back the version just made, delete `temp_7z`, leave old
+///    backup and existing versions completely untouched, and return `Err`.
+/// 6. On swap success: remove proven false versions and return `Ok(snapshotted)`.
+fn publish_verified_archive(
+    temp_7z: &Path,
+    backup_7z: &Path,
+    versions_folder: Option<&Path>,
+    written_entries: &[(bool, u64)],
+) -> Result<bool, String> {
+    #[cfg(test)]
+    if TEST_CORRUPT_TEMP_BEFORE_VERIFY.with(|c| c.get()) {
+        // Flip bytes near the end of temp_7z to prove verification blocks bad archives.
+        if let Ok(mut data) = std::fs::read(temp_7z) {
+            if let Some(b) = data.last_mut() {
+                *b ^= 0xFF;
+            }
+            let _ = std::fs::write(temp_7z, &data);
+        }
+    }
+
+    if let Err(e) = verify_archive_complete(temp_7z, written_entries) {
+        let _ = std::fs::remove_file(temp_7z);
+        crate::synclog::write(&format!("  [VERIFY-FAIL] new archive failed check: {}", e));
+        return Err(format!(
+            "new backup failed verification ({}) — previous backup kept untouched",
+            e
+        ));
+    }
+
+    let false_versions = match versions_folder {
+        Some(vf) if backup_7z.exists() => find_false_hardlinked_versions(backup_7z, vf),
+        _ => Vec::new(),
+    };
+
+    let created_snapshot = match versions_folder {
+        Some(vf) if backup_7z.exists() => match create_snapshot(backup_7z, vf) {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                let _ = std::fs::remove_file(temp_7z);
+                crate::synclog::write(&format!(
+                    "  [SNAP-FAIL] could not save previous version ({}) — backup NOT swapped",
+                    e
+                ));
+                return Err(format!(
+                    "could not save previous version ({}) — previous backup kept untouched",
+                    e
+                ));
+            }
+        },
+        _ => None,
+    };
+
+    if let Err(e) = rename_archive_with_retry(temp_7z, backup_7z) {
+        if let Some(ref snap_dir) = created_snapshot {
+            remove_tree_readonly_safe(snap_dir);
+        }
+        let _ = std::fs::remove_file(temp_7z);
+        crate::synclog::write(&format!(
+            "  [SWAP-LOCKED] could not replace '{}' ({}) — previous backup and versions kept untouched",
+            backup_7z.display(),
+            e
+        ));
+        return Err(format!(
+            "backup file is locked by another program or cloud drive ({}) — previous backup and versions kept untouched",
+            e
+        ));
+    }
+
+    // Swap succeeded! Now safely remove any proven false versions whose hard-linked
+    // archive pointed to the same inode as the superseded backup (lying timestamp).
+    for false_dir in false_versions {
+        let name = false_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        remove_tree_readonly_safe(&false_dir);
+        crate::synclog::write(&format!(
+            "  [FALSE-VERSION-CLEANUP] removed duplicate hard-linked version '{}' (same file ID as superseded backup)",
+            name
+        ));
+    }
+
+    Ok(created_snapshot.is_some())
 }
 
 /// Delete old versioning snapshots
@@ -2449,19 +2991,17 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
     // C4/C-1: legacy raw-folder migration — SAFE resolver refuses reserved names
     // (backup/_versions/.lrgex) and the home itself, so protecting a folder named
     // "backup" can never compress-and-delete the app's own backup store.
-    // Compress to TEMP, rename into place, delete raw folder ONLY on success.
+    // Uses the ONE shared same-folder temp + verify + atomic publish path.
     if let Some(old_backup_folder) = config::legacy_raw_folder(source) {
         if !backup_7z.exists() {
-            // L-6d: lrgex_<pid>_migrate_* prefix so the orphan sweep can parse it
-            let tmp = std::env::temp_dir()
-                .join(format!("lrgex_{}_migrate_{}.tar.zst.tmp", std::process::id(), leaf));
-            let (ok, _) = compress_folder(&old_backup_folder, &tmp, excluded, None);
-            if ok && std::fs::rename(&tmp, &backup_7z).is_ok() {
+            let tmp = backup_temp_path(&backup_dir, &format!("migrate_{}", config::safe_filename(&leaf)));
+            let (ok, _, written) = compress_folder_with_summary(&old_backup_folder, &tmp, excluded, None);
+            if ok && publish_verified_archive(&tmp, &backup_7z, None, &written).is_ok() {
                 let _ = std::fs::remove_dir_all(&old_backup_folder);
             } else {
                 let _ = std::fs::remove_file(&tmp);
                 crate::synclog::write(&format!(
-                    "  [MIGRATE-FAIL] kept raw folder for {} (compress failed)", leaf));
+                    "  [MIGRATE-FAIL] kept raw folder for {} (compress/verify/publish failed)", leaf));
             }
         }
     }
@@ -2576,15 +3116,6 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
     };
 
     if needs_backup {
-        let mut snapshotted = false;
-        // Something changed — create snapshot of old backup, then re-compress
-        if backup_7z.exists() {
-            create_snapshot(&backup_7z, &versions_folder);
-            snapshotted = true;
-        }
-        // L1: clean_versions runs AFTER the successful swap below — a failed
-        // compress must not burn the oldest snapshot slot.
-
         // Rule 3 (consistency): manifest reflects files that WERE archived.
         // Computed ONCE (possibly reused from detection), before compress consumes `walked`.
         let mut m = manifest.unwrap_or_else(|| {
@@ -2598,81 +3129,41 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             m
         });
 
-        // Compress source to temp, then move (atomic-ish)
-        // PID-unique temp name prevents corruption if two processes ever collide
-        let temp_7z = std::env::temp_dir().join(format!("lrgex_{}_{}.tar.zst.tmp", std::process::id(), leaf));
-        let (compress_ok, skipped) = compress_folder(Path::new(source), &temp_7z, excluded, Some(walked));
-        if compress_ok {
-            // Files the archive actually skipped get hash=0 (locked at archive time).
-            // Locked files keep their size so a future size change retries the backup,
-            // but their content never reads as "changed" (rule 3).
-            let skipped_keys: std::collections::HashSet<String> =
-                skipped.iter().map(|s| s.replace('\\', "/")).collect();
-            for meta in &mut m {
-                if skipped_keys.contains(&meta.p) {
-                    meta.h = 0;
-                }
-            }
-            // M3: NO remove_file first — std::fs::rename on Windows replaces an
-            // existing file atomically (MOVEFILE_REPLACE_EXISTING). The old
-            // remove+rename pair left a crash window with NO live archive.
-            if std::fs::rename(&temp_7z, &backup_7z).is_ok() {
-                clean_versions(&versions_folder, max_versions as usize); // L1: after success
-                write_stored_manifest(&sidecar, &m);
-            } else {
-                // Rename failed (cloud drive lock?) — try copy + delete
-                if std::fs::copy(&temp_7z, &backup_7z).is_ok() {
-                    // M-2: copy is NOT atomic — verify size match + zstd decodability
-                    // before trusting it. A torn copy with the OLD sidecar intact
-                    // would read "No changes" forever on a dead archive.
-                    let temp_len = std::fs::metadata(&temp_7z).map(|m| m.len()).unwrap_or(u64::MAX);
-                    let dest_len = std::fs::metadata(&backup_7z).map(|m| m.len()).unwrap_or(0);
-                    // INFO hardening: FULL decode probe (not header-only) — same-length
-                    // mid-stream corruption is caught before we trust the copy.
-                    let decode_ok = std::fs::File::open(&backup_7z)
-                        .ok()
-                        .and_then(|f| zstd::stream::read::Decoder::new(f).ok())
-                        .map(|mut dec| std::io::copy(&mut dec, &mut std::io::sink()).is_ok())
-                        .unwrap_or(false);
-                    if temp_len == dest_len && decode_ok {
-                        let _ = std::fs::remove_file(&temp_7z);
-                        clean_versions(&versions_folder, max_versions as usize); // L1: after success
-                        write_stored_manifest(&sidecar, &m);
-                    } else {
-                        let _ = std::fs::remove_file(&temp_7z);
-                        // The torn copy ALREADY replaced backup_7z — verify whether the
-                        // pre-change snapshot actually survived before claiming it.
-                        let snapshot_ok = {
-                            let mut found = false;
-                            if let Ok(entries) = std::fs::read_dir(&versions_folder) {
-                                for e in entries.flatten() {
-                                    if is_snapshot_name(&e.file_name().to_string_lossy()) {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            found
-                        };
-                        if snapshot_ok {
-                            crate::synclog::write(&format!(
-                                "  [VERIFY-FAIL] copy of {} was torn — live archive DAMAGED; good copy confirmed in _versions", leaf));
-                            return (false, "archive damaged during copy — restore from Versions".into());
-                        } else {
-                            crate::synclog::write(&format!(
-                                "  [VERIFY-FAIL] copy of {} was torn AND no snapshot exists — data at risk, source files are intact", leaf));
-                            return (false, "archive damaged during copy and no version snapshot exists — the SOURCE files are still intact; re-add the folder to rebuild".into());
-                        }
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&temp_7z);
-                    return (false, "rename failed".into());
-                }
-            }
-        } else {
+        // Write the new archive as a separate .tmp file IN THE SAME FOLDER as backup_7z
+        // (same volume -> atomic rename, never writes into an existing backup file!).
+        let temp_7z = backup_temp_path(&backup_dir, &config::pair_key(source));
+        let (compress_ok, skipped, written_entries) =
+            compress_folder_with_summary(Path::new(source), &temp_7z, excluded, Some(walked));
+        if !compress_ok {
             let _ = std::fs::remove_file(&temp_7z);
-            return (false, "compression failed".into());
+            return (false, "compression failed — previous backup kept untouched".into());
         }
+
+        // Files the archive actually skipped get hash=0 (locked/changing at archive time).
+        // Locked files keep their size so a future size change retries the backup,
+        // and heal on the next run when readable.
+        let skipped_keys: std::collections::HashSet<String> =
+            skipped.iter().map(|s| s.replace('\\', "/")).collect();
+        for meta in &mut m {
+            if skipped_keys.contains(&meta.p) {
+                meta.h = 0;
+            }
+        }
+
+        // Verify completely -> snapshot previous backup -> atomic swap (retry ~60s on lock).
+        // Never copies into `backup_7z`; on any failure, previous backup & versions stay intact.
+        let snapshotted = match publish_verified_archive(
+            &temp_7z,
+            &backup_7z,
+            Some(&versions_folder),
+            &written_entries,
+        ) {
+            Ok(s) => s,
+            Err(reason) => return (false, reason),
+        };
+
+        clean_versions(&versions_folder, max_versions as usize); // L1: after verified swap
+        write_stored_manifest(&sidecar, &m);
 
         let size_mb = current_size as f64 / 1_048_576.0;
         let skip_msg = if skipped.is_empty() {

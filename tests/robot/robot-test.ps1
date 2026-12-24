@@ -573,6 +573,84 @@ Test 'A Windows-drive folder stays on C: even when the old Windows disk is plugg
     "stayed on $sysDrive, ignored old disk ${letter}: ($vhdGuid), backup and restore used $sysDrive"
 }
 
+Test 'Backup folder on a second disk keeps every version separate and intact' {
+    $used = @((Get-PSDrive -PSProvider FileSystem).Name)
+    $letter = @('G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z') |
+        Where-Object { $_ -notin $used } | Select-Object -First 1
+    Need ($null -ne $letter) 'No free drive letter for the second backup disk'
+    $disk = "$work\second-backup-disk.vhd"
+    $script = "$work\second-disk.txt"
+    $secondHome = "${letter}:\LRGEX-SecondDisk"
+    $src = "$work\SecondDiskSaves"
+    $before = Get-Protected
+
+    $create = "create vdisk file=`"$disk`" maximum=40`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
+    Set-Content $script $create
+    diskpart /s $script | Out-Null
+    Need ($LASTEXITCODE -eq 0) 'The second backup disk VHD could not be created'
+
+    try {
+        Good init $secondHome --direct --yes | Out-Null
+        Good config set max-versions 5 | Out-Null
+        New-Item -ItemType Directory $src -Force | Out-Null
+
+        # Backup 1 (day 1)
+        [IO.File]::WriteAllText("$src\shared.txt", 'day-1-content')
+        [IO.File]::WriteAllText("$src\only_day1.txt", 'from-day-1')
+        $day1 = Get-Files $src
+        Good add $src | Out-Null
+
+        Start-Sleep -Milliseconds 1100
+
+        # Backup 2 (day 2)
+        [IO.File]::WriteAllText("$src\shared.txt", 'day-2-content-longer')
+        Remove-Item -LiteralPath "$src\only_day1.txt" -Force
+        [IO.File]::WriteAllText("$src\only_day2.txt", 'from-day-2')
+        $day2 = Get-Files $src
+        Good sync $src | Out-Null
+
+        Start-Sleep -Milliseconds 1100
+
+        # Backup 3 (day 3)
+        [IO.File]::WriteAllText("$src\shared.txt", 'day-3-newest-content-here')
+        Remove-Item -LiteralPath "$src\only_day2.txt" -Force
+        [IO.File]::WriteAllText("$src\only_day3.txt", 'from-day-3')
+        $day3 = Get-Files $src
+        Good sync $src | Out-Null
+
+        # Zero leftover .tmp files in the second-disk backup folder
+        $leftoverTmp = @(Get-ChildItem -LiteralPath "$secondHome\backup" -Recurse -Filter '*.tmp' -ErrorAction SilentlyContinue)
+        Need ($leftoverTmp.Count -eq 0) "Leftover .tmp file(s) on second disk: $($leftoverTmp.Name -join ', ')"
+
+        $vers = @((Json versions $src).versions | Where-Object { -not $_.is_before_restore })
+        Need ($vers.Count -eq 2) "Expected 2 saved versions on second disk, got $($vers.Count)"
+
+        # Restore live backup -> must match day 3
+        Remove-Item -LiteralPath $src -Recurse -Force
+        Good restore $src --yes | Out-Null
+        Need-Same $day3 (Get-Files $src) 'live backup (day 3) on second disk'
+
+        # Restore newer saved version -> must match day 2
+        Remove-Item -LiteralPath $src -Recurse -Force
+        Good versions restore $src $vers[0].id --yes | Out-Null
+        Need-Same $day2 (Get-Files $src) "saved version $($vers[0].id) (day 2) on second disk"
+
+        # Restore older saved version -> must match day 1
+        Remove-Item -LiteralPath $src -Recurse -Force
+        Good versions restore $src $vers[1].id --yes | Out-Null
+        Need-Same $day1 (Get-Files $src) "saved version $($vers[1].id) (day 1) on second disk"
+    } finally {
+        Good init $cloud --direct --yes | Out-Null
+        if (Test-Path $src) { Remove-Item -LiteralPath $src -Recurse -Force }
+        Set-Content $script "select vdisk file=`"$disk`"`ndetach vdisk"
+        diskpart /s $script | Out-Null
+        Remove-Item -LiteralPath $disk, $script -Force -ErrorAction SilentlyContinue
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    Need-OneOfEverything | Out-Null
+    "3 backups on second disk ${letter}: kept day 1, day 2 and day 3 separate and restorable"
+}
+
 # ==================== THE WINDOW ====================
 
 Write-Host "`n== The window" -ForegroundColor Cyan
