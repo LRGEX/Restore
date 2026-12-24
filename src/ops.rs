@@ -7949,4 +7949,288 @@ mod tests {
         assert!(found_flipped, "flipped 4 MB file must be preserved byte-for-byte in Before restore");
         assert!(found_mismatch, "2 MB size-mismatched file must be preserved byte-for-byte in Before restore");
     }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_restore_preserves_empty_dirs_marks_and_creation_dates() {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileAttributesW, SetFileAttributesW, SetFileTime,
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        const MASK: u32 = FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_SYSTEM
+            | FILE_ATTRIBUTE_ARCHIVE;
+
+        let wide_path = |p: &Path| -> Vec<u16> {
+            let s = p.as_os_str().to_string_lossy();
+            let eff = if s.len() >= 248 && !s.starts_with(r"\\?\") {
+                format!(r"\\?\{}", s.replace('/', "\\"))
+            } else {
+                s.to_string()
+            };
+            std::ffi::OsStr::new(&eff).encode_wide().chain(std::iter::once(0)).collect()
+        };
+
+        let get_marks = |p: &Path| -> u32 {
+            let w = wide_path(p);
+            let raw = unsafe { GetFileAttributesW(w.as_ptr()) };
+            assert_ne!(raw, 0xFFFF_FFFF, "GetFileAttributesW failed for {}", p.display());
+            raw & MASK
+        };
+
+        let set_marks = |p: &Path, marks: u32| {
+            let w = wide_path(p);
+            let cur = unsafe { GetFileAttributesW(w.as_ptr()) };
+            assert_ne!(cur, 0xFFFF_FFFF);
+            let desired = (cur & !MASK) | (marks & MASK);
+            let eff = if desired == 0 { FILE_ATTRIBUTE_NORMAL } else { desired };
+            let ok = unsafe { SetFileAttributesW(w.as_ptr(), eff) };
+            assert_ne!(ok, 0, "SetFileAttributesW failed for {}", p.display());
+        };
+
+        let set_times = |p: &Path, ctime_secs: u64, mtime_secs: u64| {
+            let to_ft = |secs: u64| -> FILETIME {
+                let intervals = secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+                FILETIME {
+                    dwLowDateTime: intervals as u32,
+                    dwHighDateTime: (intervals >> 32) as u32,
+                }
+            };
+            let w = wide_path(p);
+            let h = unsafe {
+                CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(h, INVALID_HANDLE_VALUE, "CreateFileW failed for {}", p.display());
+            let cft = to_ft(ctime_secs);
+            let mft = to_ft(mtime_secs);
+            let ok = unsafe { SetFileTime(h, &cft, std::ptr::null(), &mft) };
+            unsafe { CloseHandle(h) };
+            assert_ne!(ok, 0, "SetFileTime failed for {}", p.display());
+        };
+
+        let get_ctime = |p: &Path| -> u64 {
+            std::fs::symlink_metadata(p)
+                .unwrap()
+                .created()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+
+        let get_mtime = |p: &Path| -> u64 {
+            std::fs::symlink_metadata(p)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+
+        let th = TempHome::new("restore_exact_meta");
+        let src = th.sources.join("ExactFolder");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // 1. Files with distinct marks (Hidden, ReadOnly, System, Archive, and cleared Archive) + creation dates
+        let f_all = src.join("all_marks.txt");
+        let f_no_arch = src.join("no_archive.txt");
+        let f_arabic = src.join("مجلد عربي").join("ملف مخفي.txt");
+        std::fs::create_dir_all(f_arabic.parent().unwrap()).unwrap();
+        std::fs::write(&f_all, b"all-marks-v1").unwrap();
+        std::fs::write(&f_no_arch, b"clean-attrs").unwrap();
+        std::fs::write(&f_arabic, b"arabic-secret").unwrap();
+
+        // 2. Empty folders (top-level + nested) with marks and creation dates
+        let empty_hidden = src.join("empty_hidden");
+        let empty_nested = src.join("parent_folder").join("empty_readonly");
+        std::fs::create_dir_all(&empty_hidden).unwrap();
+        std::fs::create_dir_all(&empty_nested).unwrap();
+
+        // 3. Excluded folder (must NEVER come back as an empty folder!)
+        let excluded_dir = src.join("node_modules");
+        std::fs::create_dir_all(excluded_dir.join("pkg")).unwrap();
+        std::fs::write(excluded_dir.join("pkg").join("index.js"), b"excluded").unwrap();
+
+        // Set historical creation/modification dates and marks (dirs after children!)
+        let ctime_1 = 1_623_752_430u64; // 2021-06-15 10:20:30 UTC
+        let mtime_1 = 1_650_000_000u64;
+        let ctime_2 = 1_583_827_200u64; // 2020-03-10 08:00:00 UTC
+        let mtime_2 = 1_660_000_000u64;
+        let ctime_dir = 1_600_000_000u64;
+        let mtime_dir = 1_640_000_000u64;
+
+        set_times(&f_all, ctime_1, mtime_1);
+        set_marks(
+            &f_all,
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE,
+        );
+
+        set_times(&f_no_arch, ctime_2, mtime_2);
+        set_marks(&f_no_arch, 0); // Archive explicitly cleared!
+
+        set_times(&f_arabic, ctime_1, mtime_2);
+        set_marks(&f_arabic, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
+
+        set_times(f_arabic.parent().unwrap(), ctime_dir, mtime_dir);
+        set_marks(f_arabic.parent().unwrap(), FILE_ATTRIBUTE_HIDDEN);
+
+        set_times(&empty_hidden, ctime_dir, mtime_dir);
+        set_marks(&empty_hidden, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+
+        set_times(&empty_nested, ctime_2, mtime_1);
+        set_marks(&empty_nested, FILE_ATTRIBUTE_READONLY);
+
+        // Configure exclusion for node_modules and back up
+        let mut cfg = config::load_config();
+        cfg.excluded_names = vec!["node_modules".into()];
+        assert!(config::save_config(&cfg));
+
+        let src_str = src.to_string_lossy().to_string();
+        let added = add_folder(&src_str, true, false, true).expect("add + backup");
+        assert!(added.sync_ok, "backup failed: {}", added.message);
+
+        // Wipe source completely and restore
+        sync::remove_tree_readonly_safe(&src);
+        assert!(!src.exists());
+
+        let rep = restore(Some(&src_str), false).expect("restore");
+        assert!(!rep.aborted && rep.ok_count == 1, "restore failed: {:?}", rep);
+
+        // Verify empty folders restored AND excluded folder stayed excluded
+        assert!(empty_hidden.is_dir(), "empty_hidden folder was lost on restore");
+        assert!(empty_nested.is_dir(), "parent_folder/empty_readonly was lost on restore");
+        assert!(
+            !excluded_dir.exists(),
+            "excluded folder node_modules must never come back as an empty folder"
+        );
+
+        // Verify file & folder marks
+        assert_eq!(
+            get_marks(&f_all),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE,
+            "all_marks.txt lost its Hidden/ReadOnly/System/Archive marks"
+        );
+        assert_eq!(
+            get_marks(&f_no_arch),
+            0,
+            "no_archive.txt should keep cleared Archive mark (0), got 0x{:x}",
+            std::fs::metadata(&f_no_arch).unwrap().file_attributes()
+        );
+        assert_eq!(
+            get_marks(&f_arabic),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE,
+            "Arabic file lost its marks"
+        );
+        assert_eq!(
+            get_marks(f_arabic.parent().unwrap()),
+            FILE_ATTRIBUTE_HIDDEN,
+            "Arabic parent folder lost its Hidden mark"
+        );
+        assert_eq!(
+            get_marks(&empty_hidden),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            "empty_hidden lost its Hidden+System marks"
+        );
+        assert_eq!(
+            get_marks(&empty_nested),
+            FILE_ATTRIBUTE_READONLY,
+            "empty_readonly lost its ReadOnly mark"
+        );
+
+        // Verify creation dates & modification dates
+        assert!(
+            get_ctime(&f_all).abs_diff(ctime_1) <= 2,
+            "all_marks.txt creation date lost: got {} want {}",
+            get_ctime(&f_all),
+            ctime_1
+        );
+        assert!(get_mtime(&f_all).abs_diff(mtime_1) <= 2);
+        assert!(
+            get_ctime(&f_no_arch).abs_diff(ctime_2) <= 2,
+            "no_archive.txt creation date lost: got {} want {}",
+            get_ctime(&f_no_arch),
+            ctime_2
+        );
+        assert!(
+            get_ctime(&empty_hidden).abs_diff(ctime_dir) <= 2,
+            "empty_hidden creation date lost: got {} want {}",
+            get_ctime(&empty_hidden),
+            ctime_dir
+        );
+        assert!(
+            get_ctime(&empty_nested).abs_diff(ctime_2) <= 2,
+            "empty_readonly creation date lost: got {} want {}",
+            get_ctime(&empty_nested),
+            ctime_2
+        );
+
+        // Verify Rule 6: "Before restore" preserves marks & creation date of kept files
+        set_marks(&f_all, FILE_ATTRIBUTE_ARCHIVE);
+        std::fs::write(&f_all, b"customer-edited-v2").unwrap();
+        let ctime_pc = 1_611_111_111u64;
+        let mtime_pc = 1_670_000_000u64;
+        set_times(&f_all, ctime_pc, mtime_pc);
+        set_marks(&f_all, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY);
+
+        let rep2 = restore(Some(&src_str), false).expect("second restore with kept file");
+        assert!(!rep2.aborted && rep2.ok_count == 1);
+        assert_eq!(std::fs::read(&f_all).unwrap(), b"all-marks-v1");
+
+        let br = list_versions_for_source(&src_str)
+            .into_iter()
+            .find(|v| v.is_before_restore)
+            .expect("Before restore snapshot must exist");
+        let _rep_br = restore_version(&src_str, &br.id).expect("restore Before restore");
+        assert_eq!(std::fs::read(&f_all).unwrap(), b"customer-edited-v2");
+        assert_eq!(
+            get_marks(&f_all),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY,
+            "Before restore lost marks of kept file"
+        );
+        assert!(
+            get_ctime(&f_all).abs_diff(ctime_pc) <= 2,
+            "Before restore lost creation date of kept file: got {} want {}",
+            get_ctime(&f_all),
+            ctime_pc
+        );
+
+        // Verify Rule 5: folder containing ONLY empty folders inside backs up and restores cleanly
+        let only_empty = th.sources.join("OnlyEmptyDirs");
+        let only_sub = only_empty.join("sub_a").join("sub_b");
+        std::fs::create_dir_all(&only_sub).unwrap();
+        set_times(&only_sub, ctime_dir, mtime_dir);
+        set_marks(&only_sub, FILE_ATTRIBUTE_HIDDEN);
+        let only_str = only_empty.to_string_lossy().to_string();
+        let added_empty = add_folder(&only_str, true, false, true).expect("add only-empty");
+        assert!(added_empty.sync_ok);
+        sync::remove_tree_readonly_safe(&only_empty);
+        let rep_empty = restore(Some(&only_str), false).expect("restore only-empty");
+        assert!(!rep_empty.aborted && rep_empty.ok_count == 1);
+        assert!(only_sub.is_dir(), "folder with only empty folders must restore them");
+        assert_eq!(get_marks(&only_sub), FILE_ATTRIBUTE_HIDDEN);
+        assert!(get_ctime(&only_sub).abs_diff(ctime_dir) <= 2);
+
+        // Verify Rule 7: read-only files never break subsequent backup, restore, or cleanup
+        let (ok_s, msg_s) = sync::sync_pair_to_cloud(&src_str, &["node_modules".into()], 2, true);
+        assert!(ok_s, "sync with read-only files failed: {}", msg_s);
+        let rem = remove_folder(&src_str, true).expect("remove_folder with delete_backup");
+        assert!(rem.backup_deleted);
+        sync::remove_tree_readonly_safe(&src);
+    }
 }
