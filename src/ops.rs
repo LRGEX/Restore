@@ -6572,4 +6572,372 @@ mod tests {
             let _ = std::fs::remove_dir(&junction);
         }
     }
+
+    #[test]
+    fn test_random_restore_keeps_new_files_and_conflicts() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::io::Read;
+
+        const SEED: u64 = 0x5EED_2026_1224_1800;
+        const ROUNDS: usize = 2_000;
+        eprintln!(
+            "test_random_restore_keeps_new_files_and_conflicts: seed=0x{:016x}, rounds={}",
+            SEED, ROUNDS
+        );
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+            fn coin(&mut self, num: usize, den: usize) -> bool {
+                self.range(den) < num
+            }
+            fn bytes(&mut self, min_len: usize, max_len: usize) -> Vec<u8> {
+                let len = min_len + self.range(max_len - min_len + 1);
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push((self.next_u64() & 0xFF) as u8);
+                }
+                v
+            }
+        }
+
+        fn norm_key(rel: &str) -> String {
+            rel.replace('\\', "/").to_ascii_lowercase()
+        }
+
+        fn path_conflicts_with(a_key: &str, b_key: &str) -> bool {
+            let a_pref = format!("{}/", a_key);
+            let b_pref = format!("{}/", b_key);
+            b_key.starts_with(&a_pref) || a_key.starts_with(&b_pref)
+        }
+
+        fn clear_readonly_and_remove(path: &Path) {
+            if !path.exists() {
+                return;
+            }
+            fn walk_clear(p: &Path) {
+                if let Ok(meta) = std::fs::symlink_metadata(p) {
+                    if meta.permissions().readonly() {
+                        let mut perm = meta.permissions();
+                        perm.set_readonly(false);
+                        let _ = std::fs::set_permissions(p, perm);
+                    }
+                    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                        if let Ok(rd) = std::fs::read_dir(p) {
+                            for e in rd.flatten() {
+                                walk_clear(&e.path());
+                            }
+                        }
+                    }
+                }
+            }
+            walk_clear(path);
+            let _ = std::fs::remove_dir_all(path);
+        }
+
+        fn read_dir_files(root: &Path) -> HashMap<String, Vec<u8>> {
+            fn walk(base: &Path, cur: &Path, out: &mut HashMap<String, Vec<u8>>) {
+                let Ok(rd) = std::fs::read_dir(cur) else {
+                    return;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let Ok(ft) = e.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        walk(base, &p, out);
+                    } else if ft.is_file() {
+                        let rel = p.strip_prefix(base).unwrap().to_string_lossy().to_string();
+                        let data = std::fs::read(&p).unwrap();
+                        out.insert(norm_key(&rel), data);
+                    }
+                }
+            }
+            let mut out = HashMap::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        fn write_tar_zst_from_map(archive_path: &Path, files: &BTreeMap<String, (String, Vec<u8>, bool)>) {
+            std::fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
+            let f = std::fs::File::create(archive_path).unwrap();
+            let enc = zstd::Encoder::new(f, 1).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            for (_k, (orig_rel, data, _ro)) in files {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_mtime(1_700_000_000);
+                h.set_cksum();
+                builder
+                    .append_data(&mut h, orig_rel, &mut data.as_slice())
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+            let mut enc = builder.into_inner().unwrap();
+            std::io::Write::flush(&mut enc).unwrap();
+            enc.finish().unwrap();
+        }
+
+        fn read_before_restore_files(versions_dir: &Path) -> (usize, HashMap<String, Vec<u8>>) {
+            let mut count_dirs = 0usize;
+            let mut out = HashMap::new();
+            let Ok(rd) = std::fs::read_dir(versions_dir) else {
+                return (0, out);
+            };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !name.starts_with("before_restore_") || !e.path().is_dir() {
+                    continue;
+                }
+                assert!(
+                    !sync::is_snapshot_name(&name),
+                    "Before restore dir '{}' must not match normal snapshot name",
+                    name
+                );
+                count_dirs += 1;
+                if let Ok(inner) = std::fs::read_dir(e.path()) {
+                    for f in inner.flatten() {
+                        if f.path().extension().and_then(|x| x.to_str()) == Some("zst") {
+                            let file = std::fs::File::open(f.path()).unwrap();
+                            let dec = zstd::Decoder::new(file).unwrap();
+                            let mut tar = tar::Archive::new(dec);
+                            for entry in tar.entries().unwrap() {
+                                let mut entry = entry.unwrap();
+                                if entry.header().entry_type().is_file() {
+                                    let rel = entry.path().unwrap().to_string_lossy().to_string();
+                                    let mut buf = Vec::new();
+                                    entry.read_to_end(&mut buf).unwrap();
+                                    out.insert(norm_key(&rel), buf);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (count_dirs, out)
+        }
+
+        const POOL: &[&str] = &[
+            "a.txt",
+            "b.txt",
+            "config.ini",
+            "sub/x.txt",
+            "sub/deep/y.bin",
+            "app.db",
+            "app.db-wal",
+            "app.db-shm",
+            "app.db-journal",
+            "sub/store.sqlite",
+            "sub/store.sqlite-wal",
+            "sub/store.sqlite-shm",
+            "clash",
+            "clash/inner.txt",
+            "clash/nested/deep.txt",
+            "sub/item",
+            "sub/item/child.dat",
+            "CaseFile.txt",
+            "casefile.txt",
+            "ملف_العميل.txt",
+            "حفظ الألعاب/بيانات.dat",
+            "very_long_folder_segment_alpha_0123456789/very_long_subfolder_beta_0123456789/very_long_customer_file_gamma_0123456789.txt",
+        ];
+
+        let th = TempHome::new("random_restore_keeps_new");
+        let src = th.sources.join("CustomerFolder");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        add_folder_config(&src_str, true, false).unwrap();
+
+        let backup_file = config::backup_file_for(&src_str);
+        let versions_dir = config::trash_path_for(&src_str);
+        let mut rng = Rng(SEED);
+
+        let started = std::time::Instant::now();
+        for round in 0..ROUNDS {
+            clear_readonly_and_remove(&src);
+            clear_readonly_and_remove(&versions_dir);
+            if let Some(bp) = backup_file.parent() {
+                clear_readonly_and_remove(bp);
+            }
+
+            // Build random backup tree (1..=7 valid non-conflicting files).
+            let mut backup_map: BTreeMap<String, (String, Vec<u8>, bool)> = BTreeMap::new();
+            let b_target = 1 + rng.range(7);
+            for _ in 0..(b_target * 3) {
+                if backup_map.len() >= b_target {
+                    break;
+                }
+                let rel = POOL[rng.range(POOL.len())];
+                let k = norm_key(rel);
+                if backup_map.contains_key(&k)
+                    || backup_map.keys().any(|ek| path_conflicts_with(&k, ek))
+                {
+                    continue;
+                }
+                let data = rng.bytes(1, 64);
+                backup_map.insert(k, (rel.to_string(), data, false));
+            }
+
+            // Build random PC tree (1..=8 valid non-conflicting files).
+            let mut pc_map: BTreeMap<String, (String, Vec<u8>, bool)> = BTreeMap::new();
+            let p_target = 1 + rng.range(8);
+            for _ in 0..(p_target * 3) {
+                if pc_map.len() >= p_target {
+                    break;
+                }
+                let rel = POOL[rng.range(POOL.len())];
+                let k = norm_key(rel);
+                if pc_map.contains_key(&k)
+                    || pc_map.keys().any(|ek| path_conflicts_with(&k, ek))
+                {
+                    continue;
+                }
+                let data = if let Some((_, bdata, _)) = backup_map.get(&k) {
+                    if rng.coin(1, 3) {
+                        bdata.clone() // same content
+                    } else {
+                        let mut d = rng.bytes(1, 64);
+                        if d == *bdata {
+                            d.push(0xAA);
+                        }
+                        d
+                    }
+                } else {
+                    rng.bytes(1, 64)
+                };
+                let readonly = rng.coin(1, 4);
+                pc_map.insert(k, (rel.to_string(), data, readonly));
+            }
+
+            // Write archive & PC files.
+            write_tar_zst_from_map(&backup_file, &backup_map);
+            std::fs::create_dir_all(&src).unwrap();
+            for (_k, (rel, data, ro)) in &pc_map {
+                let p = src.join(rel);
+                if let Some(parent) = p.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(&p, data).unwrap();
+                if *ro {
+                    let mut perm = std::fs::metadata(&p).unwrap().permissions();
+                    perm.set_readonly(true);
+                    std::fs::set_permissions(&p, perm).unwrap();
+                }
+            }
+
+            let (ok, msg) = sync::restore_pair_from_cloud(&src_str);
+            assert!(ok, "round {} (seed 0x{:016x}): restore failed: {}", round, SEED, msg);
+
+            let after_map = read_dir_files(&src);
+            let (br_dirs, kept_map) = read_before_restore_files(&versions_dir);
+
+            // 1. Every backup file must be in the restored folder with exact content.
+            for (k, (orig, bdata, _)) in &backup_map {
+                assert_eq!(
+                    after_map.get(k).map(|v| v.as_slice()),
+                    Some(bdata.as_slice()),
+                    "round {}: backup file '{}' missing or altered after restore",
+                    round,
+                    orig
+                );
+            }
+
+            // Compute DB companions of backup files present on this PC.
+            let mut db_companions_on_pc: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut db_mains_with_pc_companions: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for bkey in backup_map.keys() {
+                for suf in ["-wal", "-shm", "-journal"] {
+                    let comp = format!("{}{}", bkey, suf);
+                    if pc_map.contains_key(&comp) {
+                        db_companions_on_pc.insert(comp);
+                        db_mains_with_pc_companions.insert(bkey.clone());
+                    }
+                }
+            }
+
+            // 2. Every PC file must either stay in the folder OR be in "Before restore" with exact content.
+            let mut expected_kept_count = 0usize;
+            for (k, (orig, pdata, _)) in &pc_map {
+                let in_backup = backup_map.get(k);
+                let clashes = backup_map.keys().any(|bk| path_conflicts_with(k, bk));
+                let is_db_comp = db_companions_on_pc.contains(k);
+                let is_db_main_with_comp = db_mains_with_pc_companions.contains(k);
+
+                if let Some((_, bdata, _)) = in_backup {
+                    if pdata != bdata || is_db_main_with_comp {
+                        expected_kept_count += 1;
+                        assert_eq!(
+                            kept_map.get(k).map(|v| v.as_slice()),
+                            Some(pdata.as_slice()),
+                            "round {}: replaced PC file '{}' missing from Before restore",
+                            round,
+                            orig
+                        );
+                    }
+                } else if clashes || is_db_comp {
+                    expected_kept_count += 1;
+                    assert_eq!(
+                        kept_map.get(k).map(|v| v.as_slice()),
+                        Some(pdata.as_slice()),
+                        "round {}: conflicting/DB-companion PC file '{}' missing from Before restore",
+                        round,
+                        orig
+                    );
+                    if is_db_comp {
+                        assert!(
+                            !after_map.contains_key(k),
+                            "round {}: stale PC DB companion '{}' leaked into restored folder",
+                            round,
+                            orig
+                        );
+                    }
+                } else {
+                    // PC-only file must stay in the restored folder with exact content.
+                    assert_eq!(
+                        after_map.get(k).map(|v| v.as_slice()),
+                        Some(pdata.as_slice()),
+                        "round {}: PC-only customer file '{}' was lost by restore",
+                        round,
+                        orig
+                    );
+                }
+            }
+
+            if expected_kept_count == 0 {
+                assert_eq!(
+                    br_dirs, 0,
+                    "round {}: no files needed keeping, but {} Before restore dir(s) created",
+                    round, br_dirs
+                );
+            } else {
+                assert_eq!(
+                    br_dirs, 1,
+                    "round {}: expected 1 Before restore dir for {} kept file(s), found {}",
+                    round, expected_kept_count, br_dirs
+                );
+            }
+        }
+
+        eprintln!(
+            "test_random_restore_keeps_new_files_and_conflicts: {} rounds passed in {:.2}s",
+            ROUNDS,
+            started.elapsed().as_secs_f64()
+        );
+        clear_readonly_and_remove(&src);
+    }
 }
