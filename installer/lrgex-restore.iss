@@ -150,9 +150,10 @@ end;
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
-; The list of games that the app downloaded, notification icon, and per-PC health state
+; The list of games that the app downloaded, notification icon, and per-PC health/sync state
 Type: files; Name: "{localappdata}\LRGEX\Restore\games-list.zst"
 Type: files; Name: "{localappdata}\LRGEX\Restore\app-icon.png"
 Type: files; Name: "{localappdata}\LRGEX\Restore\problem-state-*.json"
+Type: files; Name: "{localappdata}\LRGEX\Restore\last-sync-*"
 Type: dirifempty; Name: "{localappdata}\LRGEX\Restore"
 Type: dirifempty; Name: "{localappdata}\LRGEX"

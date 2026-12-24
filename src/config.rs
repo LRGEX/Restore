@@ -165,38 +165,49 @@ pub fn data_dir() -> PathBuf {
     d
 }
 
-/// One-time migration: move scattered root files into .lrgex/ subfolder.
-/// INTERVAL-GUARD marker: written ONLY at successful completion of a full sync
-/// cycle. A scheduled -sync that finds a completed sync younger than the
-/// configured interval exits early — protects a 1-minute interval from firing
-/// while/after a 4-minute mega-folder backup (the lock already serializes
-/// concurrent runs; this stops the pile-up of waiting task instances).
-/// Deliberately NOT sync-status.json — that file is rewritten constantly by
-/// progress writes and manual/GUI operations; a marker from it would suppress
-/// scheduled syncs after every manual backup.
-pub fn last_sync_marker_path() -> PathBuf {
+/// Legacy shared marker path inside `.lrgex/` (pre-1.8.0); removed automatically
+/// once this PC writes its per-PC marker so two PCs never block each other.
+fn old_shared_last_sync_marker_path() -> PathBuf {
     data_dir().join("last-sync-complete")
 }
 
-pub fn write_last_sync_marker() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let _ = std::fs::write(last_sync_marker_path(), secs.to_string());
+/// Per-PC interval-guard marker (`%LOCALAPPDATA%\LRGEX\Restore\last-sync-<home_hash>`),
+/// stored in the exact same per-PC directory as `problem-state-<home_hash>.json`.
+/// Holds the Unix epoch START timestamp of the last completed sync cycle on THIS PC.
+pub fn last_sync_marker_path() -> PathBuf {
+    crate::health::pc_state_dir().join(format!("last-sync-{}", active_home_hash()))
 }
 
-/// True if a completed sync is younger than `interval_minutes` (grace 1 min).
+/// Record the START timestamp of a completed sync cycle on this PC and remove
+/// any leftover legacy shared `.lrgex/last-sync-complete` file.
+pub fn write_last_sync_marker(started_at_secs: u64) {
+    let _ = write_atomic(&last_sync_marker_path(), started_at_secs.to_string(), false);
+    let _ = std::fs::remove_file(old_shared_last_sync_marker_path());
+}
+
+/// Remove this PC's last-sync marker (and any legacy shared marker). Called on Unlink.
+pub fn remove_last_sync_marker() {
+    let _ = std::fs::remove_file(last_sync_marker_path());
+    let _ = std::fs::remove_file(old_shared_last_sync_marker_path());
+}
+
+/// True ONLY when less than half of `interval_minutes` has passed since the START
+/// time of the last completed sync cycle on THIS PC.
+/// - A timestamp in the future (system clock moved back) NEVER skips.
+/// - A missing or unreadable marker NEVER skips.
 pub fn sync_completed_recently(interval_minutes: i64) -> bool {
-    let age = std::fs::read_to_string(last_sync_marker_path())
+    let Some(last_start) = std::fs::read_to_string(last_sync_marker_path())
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|then| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|now| now.as_secs().saturating_sub(then))
-                .unwrap_or(u64::MAX)
-        })
-        .unwrap_or(u64::MAX);
-    age < interval_minutes.max(1) as u64 * 60 + 60
+    else {
+        return false;
+    };
+    let now = now_unix_secs();
+    if now < last_start {
+        return false;
+    }
+    let half_interval_secs = (interval_minutes.max(1) as u64).saturating_mul(30);
+    now - last_start < half_interval_secs
 }
 
 pub fn migrate_to_data_dir() {

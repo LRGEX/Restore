@@ -252,16 +252,57 @@ Test 'Auto-restore brings a missing folder back, and only when it is on' {
 }
 
 Test 'The Windows schedule makes a backup' {
-    New-RandomFile "$normal\scheduled.txt" 5KB
-    Remove-Item $lastRun -ErrorAction SilentlyContinue
-    Start-ScheduledTask $taskName
-    for ($i = 0; $i -lt 90 -and -not (Test-Path $lastRun); $i++) { Start-Sleep 1 }
-    Need (Test-Path $lastRun) "No backup after 90 seconds. Task result: $((Get-ScheduledTaskInfo $taskName).LastTaskResult)"
-    $now = Get-Files $normal
-    Clear-Folder $normal
-    Good restore $normal --yes | Out-Null
-    Need-Same $now (Get-Files $normal) $normal
-    'the new file is in the backup'
+    $localSyncGlob = "$env:LOCALAPPDATA\LRGEX\Restore\last-sync-*"
+    try {
+        Good config set interval 1 | Out-Null
+        # Wait if the newly registered 1-minute task happened to start immediately.
+        for ($i = 0; $i -lt 60; $i++) {
+            if ((Get-ScheduledTask $taskName).State -ne 'Running') { break }
+            Start-Sleep -Milliseconds 500
+        }
+        Remove-Item $localSyncGlob -ErrorAction SilentlyContinue
+
+        # Scheduled start 1: backs up scheduled_1.txt and removes legacy shared marker.
+        New-RandomFile "$normal\scheduled_1.txt" 5KB
+        Start-ScheduledTask $taskName
+        $m1File = $null
+        for ($i = 0; $i -lt 90; $i++) {
+            $m1File = Get-ChildItem $localSyncGlob -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($m1File -and (Get-ScheduledTask $taskName).State -ne 'Running') { break }
+            Start-Sleep 1
+        }
+        Need ([bool]$m1File) "No per-PC sync marker after 90 seconds. Task result: $((Get-ScheduledTaskInfo $taskName).LastTaskResult)"
+        Need (-not (Test-Path $lastRun)) "Old shared marker $lastRun was not removed"
+        $m1 = [long](Get-Content $m1File.FullName -Raw).Trim()
+
+        # Scheduled start 2 (one real 1-minute interval after start 1): must also run and back up scheduled_2.txt!
+        New-RandomFile "$normal\scheduled_2.txt" 5KB
+        while (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $m1) -lt 60) {
+            Start-Sleep 1
+        }
+        Start-ScheduledTask $taskName
+        $m2 = $m1
+        for ($i = 0; $i -lt 90; $i++) {
+            $cur = Get-ChildItem $localSyncGlob -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cur) {
+                $val = [long](Get-Content $cur.FullName -Raw).Trim()
+                if ($val -gt $m1 -and (Get-ScheduledTask $taskName).State -ne 'Running') {
+                    $m2 = $val
+                    break
+                }
+            }
+            Start-Sleep 1
+        }
+        Need ($m2 -gt $m1) "Second scheduled start one interval later did not advance marker (m1=$m1, m2=$m2)"
+
+        $now = Get-Files $normal
+        Clear-Folder $normal
+        Good restore $normal --yes | Out-Null
+        Need-Same $now (Get-Files $normal) $normal
+        'two scheduled starts one interval apart both made backups (and old shared marker removed)'
+    } finally {
+        Good config set interval 1440 | Out-Null
+    }
 }
 
 Test 'Difficult files: 2,000 files, long paths, strange names, hidden, read-only and empty' {
@@ -1146,7 +1187,7 @@ Test 'Locked file across two days turns red and Windows receives one notificatio
         $lockZero = [IO.File]::Open($zeroFile, 'Open', 'ReadWrite', 'None')
 
         # Day 1 real -sync run: AMBER (will try again), NOT green, NOT red, NO notification.
-        Remove-Item $lastRun -ErrorAction SilentlyContinue
+        Remove-Item "$stateDir\last-sync-*" -ErrorAction SilentlyContinue
         Start-Process "$cloud\$exeName" -ArgumentList '-sync' -Wait
         $st1 = Json status
         Need ($st1.health_status -eq 'AMBER') "Day 1 locked file must be AMBER, got $($st1.health_status): $($st1.health_label)"
@@ -1172,7 +1213,7 @@ Test 'Locked file across two days turns red and Windows receives one notificatio
         $stateObj | ConvertTo-Json -Depth 10 | Set-Content $stateFile.FullName -Encoding utf8NoBOM
 
         # Day 2 (after limit) real -sync run while window is closed -> RED + ONE Windows notification!
-        Remove-Item $lastRun -ErrorAction SilentlyContinue
+        Remove-Item "$stateDir\last-sync-*" -ErrorAction SilentlyContinue
         Start-Process "$cloud\$exeName" -ArgumentList '-sync' -Wait
         $st2 = Json status
         Need ($st2.health_status -eq 'RED') "Day 2 locked file must be RED, got $($st2.health_status): $($st2.health_label)"
@@ -1224,7 +1265,7 @@ Test 'Locked file across two days turns red and Windows receives one notificatio
         # Unlock and sync -> problem clears cleanly to GREEN.
         $lockBusy.Dispose(); $lockBusy = $null
         $lockZero.Dispose(); $lockZero = $null
-        Remove-Item $lastRun -ErrorAction SilentlyContinue
+        Remove-Item "$stateDir\last-sync-*" -ErrorAction SilentlyContinue
         Start-Process "$cloud\$exeName" -ArgumentList '-sync' -Wait
         $st3 = Json status
         Need ($st3.health_status -eq 'GREEN') "After unlock, health must return to GREEN, got $($st3.health_status): $($st3.health_label)"
@@ -1274,7 +1315,8 @@ Test 'Uninstall keeps every file and backup' {
     Need (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -notcontains $userApp) 'The old PATH entry is still there'
     Need (-not (Test-Path 'HKCU:\Software\Classes\AppUserModelId\LRGEX.Restore')) 'Notification AUMID registry key was not removed on uninstall'
     Need (-not (Test-Path 'HKCU:\Software\Classes\lrgex-restore')) 'Notification protocol registry key was not removed on uninstall'
-    'the program is gone, everything of the customer is still there, notification keys removed'
+    Need (@(Get-ChildItem "$env:LOCALAPPDATA\LRGEX\Restore\last-sync-*" -ErrorAction SilentlyContinue).Count -eq 0) 'Per-PC last-sync marker was not removed on uninstall'
+    'the program is gone, everything of the customer is still there, notification keys and local markers removed'
 }
 
 Test 'Without the installer: the window adds lr by itself' {

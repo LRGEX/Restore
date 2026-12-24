@@ -1508,12 +1508,16 @@ pub enum ScheduledSyncOutcome {
     Ran(SyncReport),
 }
 
-/// Scheduled `-sync` entry point (in Commit 1: mirrors existing `main.rs` behavior verbatim).
-#[cfg(test)]
+/// Single entry point for scheduled background `-sync` runs (used by `main.rs` and tests).
+pub fn run_scheduled_sync() -> ScheduledSyncOutcome {
+    run_scheduled_sync_with_hook(|_| {})
+}
+
 pub(crate) fn run_scheduled_sync_with_hook(
     after_pair: impl FnMut(usize),
 ) -> ScheduledSyncOutcome {
     config::migrate_to_data_dir();
+    // Step 4a: never run cleanup, migration, or sync when the folder list cannot be read.
     let cfg_guard = config::load_config();
     if cfg_guard.unread {
         synclog::write("[SYNC-ABORT] folder list cannot be read — sync skipped, nothing changed");
@@ -1521,8 +1525,14 @@ pub(crate) fn run_scheduled_sync_with_hook(
     }
     config::ensure_versions_setup();
     if config::sync_completed_recently(cfg_guard.sync_interval_minutes as i64) {
+        synclog::write(&format!(
+            "[SYNC-SKIP] Scheduled backup skipped — last cycle started less than half an interval ({} min) ago.",
+            cfg_guard.sync_interval_minutes
+        ));
         return ScheduledSyncOutcome::SkippedRecent;
     }
+    sync::sweep_orphaned_temps(); // L7: headless machines never launch the GUI
+    sync::sweep_orphaned_restore_dirs(&cfg_guard); // M-5
     let report = sync_all_with_hook(false, after_pair);
     if report.aborted {
         return ScheduledSyncOutcome::Aborted;
@@ -1555,6 +1565,9 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
             aborted: true,
         };
     }
+    // Capture the START time of this cycle; written to the per-PC marker ONLY if
+    // the cycle completes without aborting.
+    let cycle_start = config::now_unix_secs();
     config::update_list_copy();
     let mut results: Vec<SyncPairResult> = Vec::with_capacity(cfg.junctions.len());
     let mut ok = 0i32;
@@ -1741,7 +1754,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
         ));
         health::write_status(ok + restored, fail, restored, &restored_names);
         if ok + restored + fail > 0 {
-            config::write_last_sync_marker();
+            config::write_last_sync_marker(cycle_start);
         }
     }
 

@@ -76,32 +76,9 @@ fn main() {
         i += 1;
     }
     if sync_mode {
-        // Mutex prevents concurrent sync processes from stacking up
-        // C3: per-pair locks now live inside sync_pair_to_cloud/
-        // restore_pair_from_cloud (acquire_pair_lock) — every entry point is
-        // covered, not just this one.
-        config::migrate_to_data_dir();
-        // Step 4a: never run cleanup, migration, or sync when the folder list cannot be read.
-        let cfg_guard = config::load_config();
-        if cfg_guard.unread {
-            synclog::write("[SYNC-ABORT] folder list cannot be read — sync skipped, nothing changed");
+        if matches!(ops::run_scheduled_sync(), ops::ScheduledSyncOutcome::Aborted) {
             std::process::exit(1);
         }
-        config::ensure_versions_setup();
-        // INTERVAL-GUARD: a scheduled fire while the previous cycle completed
-        // less than one interval ago is a no-op (1-min interval + 4-min backup
-        // no longer stacks waiting task instances). The pair lock still guards
-        // truly concurrent runs; this guards rapid-fire re-fires.
-        if config::sync_completed_recently(cfg_guard.sync_interval_minutes as i64) {
-            return;
-        }
-        sync::sweep_orphaned_temps(); // L7: headless machines never launch the GUI
-        sync::sweep_orphaned_restore_dirs(&cfg_guard); // M-5
-        let report = ops::sync_all(false);
-        if report.aborted {
-            std::process::exit(1);
-        }
-        health::maybe_notify_after_background_sync();
         return;
     }
     if auto_restore {
