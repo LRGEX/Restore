@@ -29,6 +29,11 @@ impl Places {
     /// from Windows, because a cloud drive or the user may have moved them.
     #[cfg(windows)]
     pub fn of_this_pc() -> Self {
+        // Unit tests never search the real PC or its AppData.
+        #[cfg(test)]
+        if crate::config::has_test_home_override() {
+            return Self::default();
+        }
         // In debug builds (isolated CLI tests), search only the synthetic profile folder
         // and never the real user or game folders.
         #[cfg(debug_assertions)]

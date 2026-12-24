@@ -761,6 +761,88 @@ pub fn health_check() -> HealthCheckReport {
 
 // ==================== ADD / REMOVE / TOGGLE ====================
 
+/// Classify whether a folder is a game save: uses any caller-known flag first,
+/// then fast path/content heuristics, and finally the big games list.
+fn detect_is_game(path_str: &str, already_game: bool) -> bool {
+    if already_game
+        || gamescan::is_game_path(path_str)
+        || sync::is_game_folder(path_str)
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        gamescan::are_known_game_saves(&[PathBuf::from(path_str)])
+            .into_iter()
+            .next()
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Background startup check: inspect protected folders that are still grey
+/// (`!is_game`) against the games list once. Never loads the list when every
+/// folder is already green (or none exist). Reloads the newest config before
+/// saving and updates ONLY `is_game`, never writing when unread or newer format.
+#[cfg(windows)]
+pub fn mark_known_game_folders() {
+    let Ok(cfg) = config::try_load_config() else {
+        return;
+    };
+    let grey: Vec<PathBuf> = cfg
+        .junctions
+        .iter()
+        .filter(|j| {
+            !j.is_game
+                && config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
+                    .is_none()
+        })
+        .map(|j| PathBuf::from(&j.source_path))
+        .collect();
+    if grey.is_empty() {
+        return;
+    }
+    let flags = gamescan::are_known_game_saves(&grey);
+    let matched: Vec<String> = grey
+        .into_iter()
+        .zip(flags)
+        .filter_map(|(p, is_game)| is_game.then(|| p.to_string_lossy().to_string()))
+        .collect();
+    mark_is_game_flags(&matched);
+}
+
+/// Reload the newest config and flip ONLY `is_game = true` for matching folders,
+/// preserving any concurrent changes. Never writes when unread or newer format.
+fn mark_is_game_flags(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let Ok(mut latest) = config::try_load_config() else {
+        return false;
+    };
+    if latest.unread || config::list_is_newer() {
+        return false;
+    }
+    let mut changed = false;
+    for j in &mut latest.junctions {
+        if !j.is_game
+            && config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_none()
+            && paths.iter().any(|p| config::same_path(&j.source_path, p))
+        {
+            j.is_game = true;
+            changed = true;
+        }
+    }
+    if changed {
+        config::save_config(&latest)
+    } else {
+        false
+    }
+}
+
 /// Add a folder to `junction-config.json` (deduped via `config::same_path`).
 /// Does NOT run compression — callers can invoke `sync::sync_pair_to_cloud`
 /// synchronously or on a GUI worker thread.
@@ -778,7 +860,17 @@ pub fn add_folder_config(
         return Err(format!("Path is not a directory: {}", path_str));
     }
 
-    let name = leaf_name(&path_str);
+    // Detect before loading config so load -> mutate -> save stays tight.
+    let is_game = detect_is_game(&path_str, is_game);
+    add_folder_config_with_flag(&path_str, auto_restore, is_game)
+}
+
+fn add_folder_config_with_flag(
+    path_str: &str,
+    auto_restore: bool,
+    is_game: bool,
+) -> Result<AddConfigOutcome, String> {
+    let name = leaf_name(path_str);
     let mut cfg = config::load_config();
     if cfg.unread {
         return Err(config::unread_msg().into());
@@ -786,7 +878,7 @@ pub fn add_folder_config(
     if let Some(existing) = cfg
         .junctions
         .iter()
-        .find(|j| config::same_path(&j.source_path, &path_str))
+        .find(|j| config::same_path(&j.source_path, path_str))
     {
         return Ok(AddConfigOutcome {
             path: existing.source_path.clone(),
@@ -798,7 +890,7 @@ pub fn add_folder_config(
     }
 
     cfg.junctions.push(Junction {
-        source_path: path_str.clone(),
+        source_path: path_str.to_string(),
         auto_restore,
         created: synclog::timestamp(),
         is_game,
@@ -813,7 +905,7 @@ pub fn add_folder_config(
     }
 
     Ok(AddConfigOutcome {
-        path: path_str,
+        path: path_str.to_string(),
         name,
         already_tracked: false,
         auto_restore,
@@ -842,11 +934,14 @@ pub fn start_new_list_and_add_folder(
         return Err(format!("Path is not a directory: {}", path_str));
     }
 
+    // Detect before loading config or archiving unreadable files.
+    let is_game = detect_is_game(&path_str, is_game);
+
     // Re-check live config after the Yes answer: if the cloud drive finished
     // downloading/unlocking the real list while the question was open, add to
     // it the normal way and archive nothing.
     if config::try_load_config().is_ok() {
-        return add_folder_config(raw_path, auto_restore, is_game);
+        return add_folder_config_with_flag(&path_str, auto_restore, is_game);
     }
 
     let archived = config::archive_unreadable_config()?;
@@ -957,6 +1052,8 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
     let norm = normalize_user_path(raw_path);
     let path_str = norm.to_string_lossy().to_string();
     let name = leaf_name(&path_str);
+    // Detect before loading config so load -> mutate -> save stays tight.
+    let is_game = detect_is_game(&path_str, false);
 
     let mut cfg = config::load_config();
     if cfg.unread {
@@ -996,7 +1093,7 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
         source_path: path_str.clone(),
         auto_restore: true,
         created: synclog::timestamp(),
-        is_game: false,
+        is_game,
         volume_id: None,
         waiting_since: None,
     });
@@ -6242,5 +6339,48 @@ mod tests {
         // Schedule and right-click were rolled back, registry stayed at OldHome, and new subfolder was cleaned up
         assert_eq!(config::test_os_seam::load().unwrap(), initial);
         assert!(!new_parent.join("LRGEX-Restore").exists());
+    }
+
+    #[test]
+    fn test_mark_is_game_flags_preserves_concurrent_changes_and_refuses_unread_or_newer() {
+        let th = TempHome::new("mark_is_game");
+        let game_dir = th.sources.join("SekiroMock");
+        let other_dir = th.sources.join("Notes");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let game_str = game_dir.to_string_lossy().to_string();
+
+        // Start with one grey folder.
+        add_folder_config(&game_str, true, false).unwrap();
+        assert!(!config::load_config().junctions[0].is_game);
+
+        // Simulate concurrent user changes (different interval + second folder added)
+        // before the background worker saves its `IsGame` flag.
+        set_interval(60, false).unwrap();
+        add_folder_config(&other_dir.to_string_lossy(), false, false).unwrap();
+
+        assert!(mark_is_game_flags(&[game_str.clone()]));
+        let after = config::load_config();
+        assert_eq!(after.sync_interval_minutes, 60, "concurrent setting change must be kept");
+        assert_eq!(after.junctions.len(), 2, "concurrently added folder must be kept");
+        assert!(after.junctions[0].is_game, "matched folder must flip to is_game = true");
+        assert!(!after.junctions[1].is_game, "unmatched folder must stay grey");
+
+        // Second call is a no-op (already true).
+        assert!(!mark_is_game_flags(&[game_str.clone()]));
+
+        // Must refuse to write when config is unread (damaged without .bak).
+        let cfg_path = config::config_path();
+        let bak_path = cfg_path.with_file_name("junction-config.json.bak");
+        let _ = std::fs::remove_file(&bak_path);
+        std::fs::write(&cfg_path, "{broken").unwrap();
+        assert!(!mark_is_game_flags(&[other_dir.to_string_lossy().to_string()]));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "{broken");
+
+        // Must refuse to write when config is from a newer format.
+        let newer = r#"{"Format": 99, "Junctions": []}"#;
+        std::fs::write(&cfg_path, newer).unwrap();
+        assert!(!mark_is_game_flags(&[other_dir.to_string_lossy().to_string()]));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), newer);
     }
 }

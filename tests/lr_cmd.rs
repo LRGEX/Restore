@@ -95,6 +95,7 @@ impl Env {
         let path = std::env::var("PATH").unwrap_or_default();
         c.env("PATH", format!("{};{}", self.app.display(), path))
             .env("LRGEX_RESTORE_HOME", &self.home)
+            .env("LRGEX_TEST_SCAN_PROFILE", self.root.join("scan_profile"))
             .current_dir(&self.work)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

@@ -994,6 +994,7 @@ fn test_closed_pipe_on_change_commands_does_not_panic() {
     let mut child = Command::new(BIN)
         .args(["add", &src_s, "--json"])
         .env("LRGEX_RESTORE_HOME", &env.home)
+        .env("LRGEX_TEST_SCAN_PROFILE", &env.fake_profile)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1008,4 +1009,48 @@ fn test_closed_pipe_on_change_commands_does_not_panic() {
     let log = std::fs::read_to_string(env.home.join(".lrgex").join("sync.log"))
         .unwrap_or_default();
     assert!(!log.contains("CRASH:"), "closed pipe panicked:\n{}", log);
+}
+
+#[test]
+fn test_add_known_game_by_hand_sets_is_game_true_from_games_list() {
+    let _shared = GLOBAL_LOCK_COORD.read().unwrap_or_else(|e| e.into_inner());
+    let env = TempCliEnv::new("add_known_game_circle", true);
+    let profile = env.root.join("profile");
+    let sekiro = profile.join("AppData").join("Roaming").join("Sekiro");
+    let sekiro_save_dir = sekiro.join("76561190000000001");
+    let program = profile.join("AppData").join("Roaming").join("RobotProgram");
+    let unknown = profile.join("Documents").join("UnknownFolder");
+    std::fs::create_dir_all(&sekiro_save_dir).unwrap();
+    std::fs::write(sekiro_save_dir.join("S0000.sl2"), b"save").unwrap();
+    std::fs::create_dir_all(&program).unwrap();
+    std::fs::write(program.join("settings.json"), b"{}").unwrap();
+    std::fs::create_dir_all(&unknown).unwrap();
+    std::fs::write(unknown.join("notes.txt"), b"hi").unwrap();
+
+    let profile_s = profile.to_string_lossy().to_string();
+    let scan_env = [("LRGEX_TEST_SCAN_PROFILE", profile_s.as_str())];
+
+    for dir in [&sekiro, &program, &unknown] {
+        let dir_s = dir.to_string_lossy().to_string();
+        let out = env.run_with_env(&["add", &dir_s, "--no-sync", "--json"], &scan_env);
+        assert_eq!(out.status.code(), Some(0), "add {} failed: {}", dir_s, stderr_utf8(&out));
+    }
+
+    let list_out = env.run_with_env(&["list", "--json"], &scan_env);
+    assert_eq!(list_out.status.code(), Some(0));
+    let j = parse_single_json(&list_out);
+    let folders = j["folders"].as_array().expect("folders array");
+    let flag_for = |target: &std::path::Path| -> bool {
+        // By name: the path in the list is the long form, a temp folder can have a short one
+        let name = target.file_name().unwrap().to_str();
+        folders
+            .iter()
+            .find(|f| f["name"].as_str() == name)
+            .and_then(|f| f["is_game"].as_bool())
+            .unwrap_or_else(|| panic!("missing folder {} in {:?}", target.display(), folders))
+    };
+
+    assert!(flag_for(&sekiro), "Sekiro added by hand must have is_game = true");
+    assert!(!flag_for(&program), "Program added by hand must stay is_game = false");
+    assert!(!flag_for(&unknown), "Unknown folder added by hand must stay is_game = false");
 }

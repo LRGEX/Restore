@@ -50,6 +50,7 @@ impl TempCliEnv {
         Command::new(BIN)
             .args(args)
             .env("LRGEX_RESTORE_HOME", &self.home)
+            .env("LRGEX_TEST_SCAN_PROFILE", self.root.join("scan_profile"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
