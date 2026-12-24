@@ -254,17 +254,65 @@ Test 'Difficult files: 2,000 files, long paths, strange names, hidden, read-only
     [IO.File]::WriteAllText("$long\deep.txt", 'deep')
     foreach ($name in 'اسم عربي.txt', '日本語.txt', 'émoji 🎮.txt', "it's 100% & [1] {2} ^ !.txt", '.dotfile') { [IO.File]::WriteAllText("$folder\$name", $name) }
     [IO.File]::WriteAllText("$folder\empty.txt", '')
-    foreach ($attribute in 'Hidden', 'ReadOnly') {
+    foreach ($attribute in 'Hidden', 'ReadOnly', 'System') {
         [IO.File]::WriteAllText("$folder\$attribute.txt", $attribute)
         [IO.File]::SetAttributes("$folder\$attribute.txt", $attribute)
     }
+    [IO.File]::WriteAllText("$folder\no-archive.txt", 'clean')
+    [IO.File]::SetAttributes("$folder\no-archive.txt", 'Normal')
+    $emptyHidden = "$folder\empty_hidden"
+    $emptyNested = "$folder\empty_parent\empty_readonly"
+    [IO.Directory]::CreateDirectory($emptyHidden) | Out-Null
+    [IO.Directory]::CreateDirectory($emptyNested) | Out-Null
+
+    # Give representative files (including the >400-char deep path) and empty folders distinct creation dates & marks
+    $cDate1 = [DateTime]::new(2021, 6, 15, 10, 20, 30, [DateTimeKind]::Utc)
+    $cDate2 = [DateTime]::new(2020, 3, 10, 8, 0, 0, [DateTimeKind]::Utc)
+    [IO.File]::SetCreationTimeUtc("$folder\Hidden.txt", $cDate1)
+    [IO.File]::SetCreationTimeUtc("$folder\System.txt", $cDate2)
+    [IO.File]::SetCreationTimeUtc("$folder\no-archive.txt", $cDate2)
+    [IO.File]::SetCreationTimeUtc("\\?\$long\deep.txt", $cDate1)
+    [IO.File]::SetAttributes("\\?\$long\deep.txt", ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::ReadOnly))
+    [IO.Directory]::SetCreationTimeUtc($emptyHidden, $cDate1)
+    [IO.File]::SetAttributes($emptyHidden, ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System))
+    [IO.Directory]::SetCreationTimeUtc($emptyNested, $cDate2)
+    [IO.File]::SetAttributes($emptyNested, [IO.FileAttributes]::ReadOnly)
+
+    $markMask = [int]([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System -bor [IO.FileAttributes]::Archive)
+    $metaTargets = @(
+        @{ Path = "$folder\Hidden.txt"; IsDir = $false },
+        @{ Path = "$folder\ReadOnly.txt"; IsDir = $false },
+        @{ Path = "$folder\System.txt"; IsDir = $false },
+        @{ Path = "$folder\no-archive.txt"; IsDir = $false },
+        @{ Path = "\\?\$long\deep.txt"; IsDir = $false },
+        @{ Path = $emptyHidden; IsDir = $true },
+        @{ Path = $emptyNested; IsDir = $true }
+    )
+    $metaBefore = foreach ($t in $metaTargets) {
+        $a = ([int][IO.File]::GetAttributes($t.Path)) -band $markMask
+        $c = if ($t.IsDir) { [IO.Directory]::GetCreationTimeUtc($t.Path) } else { [IO.File]::GetCreationTimeUtc($t.Path) }
+        [pscustomobject]@{ Path = $t.Path; IsDir = $t.IsDir; Marks = $a; Ctime = $c }
+    }
+
     $now = Get-Files $folder
     Good add $folder | Out-Null
     Remove-Item -LiteralPath $folder -Recurse -Force
     Good restore $folder --yes | Out-Null
     Need-Same $now (Get-Files $folder) $folder
+    foreach ($m in $metaBefore) {
+        if ($m.IsDir) {
+            Need ([IO.Directory]::Exists($m.Path)) "Empty folder missing after restore: $($m.Path)"
+            $gotC = [IO.Directory]::GetCreationTimeUtc($m.Path)
+        } else {
+            $gotC = [IO.File]::GetCreationTimeUtc($m.Path)
+        }
+        $gotA = ([int][IO.File]::GetAttributes($m.Path)) -band $markMask
+        Need ($gotA -eq $m.Marks) "Marks changed on $($m.Path): got $gotA want $($m.Marks)"
+        $diff = [Math]::Abs(($gotC - $m.Ctime).TotalSeconds)
+        Need ($diff -le 2) "Creation date changed on $($m.Path): got $gotC want $($m.Ctime)"
+    }
     Good remove $folder --delete-backup --yes | Out-Null
-    "$($now.Count) files are the same, the longest path has $($long.Length + 9) letters"
+    "$($now.Count) files + empty folders, marks & creation dates are the same, longest path has $($long.Length + 9) letters"
 }
 
 Test 'Every command, in text and in JSON' {

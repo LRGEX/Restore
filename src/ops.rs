@@ -6839,12 +6839,43 @@ mod tests {
             out
         }
 
-        fn write_tar_zst_from_map(archive_path: &Path, files: &BTreeMap<String, (String, Vec<u8>, bool)>) {
+        fn write_tar_zst_from_map(
+            archive_path: &Path,
+            files: &BTreeMap<String, (String, Vec<u8>, u32, u64)>,
+            empty_dirs: &BTreeMap<String, (String, u32, u64)>,
+        ) {
             std::fs::create_dir_all(archive_path.parent().unwrap()).unwrap();
             let f = std::fs::File::create(archive_path).unwrap();
             let enc = zstd::Encoder::new(f, 1).unwrap();
             let mut builder = tar::Builder::new(enc);
-            for (_k, (orig_rel, data, _ro)) in files {
+            for (_k, (orig_rel, attrs, ctime)) in empty_dirs {
+                let ct = ctime.to_string();
+                let at = attrs.to_string();
+                builder
+                    .append_pax_extensions([
+                        ("SCHILY.creationtime", ct.as_bytes()),
+                        ("LRGEX.fileattr", at.as_bytes()),
+                    ])
+                    .unwrap();
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_size(0);
+                h.set_mode(0o755);
+                h.set_mtime(1_700_000_000);
+                h.set_cksum();
+                builder
+                    .append_data(&mut h, orig_rel, std::io::empty())
+                    .unwrap();
+            }
+            for (_k, (orig_rel, data, attrs, ctime)) in files {
+                let ct = ctime.to_string();
+                let at = attrs.to_string();
+                builder
+                    .append_pax_extensions([
+                        ("SCHILY.creationtime", ct.as_bytes()),
+                        ("LRGEX.fileattr", at.as_bytes()),
+                    ])
+                    .unwrap();
                 let mut h = tar::Header::new_gnu();
                 h.set_size(data.len() as u64);
                 h.set_mode(0o644);
@@ -6860,9 +6891,107 @@ mod tests {
             enc.finish().unwrap();
         }
 
-        fn read_before_restore_files(versions_dir: &Path) -> (usize, HashMap<String, Vec<u8>>) {
+        #[cfg(windows)]
+        fn rand_set_meta(p: &Path, attrs: u32, ctime_secs: u64) {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, FileBasicInfo, GetFileAttributesW, SetFileInformationByHandle,
+                FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+            };
+            const MASK: u32 = FILE_ATTRIBUTE_READONLY
+                | FILE_ATTRIBUTE_HIDDEN
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_ARCHIVE;
+            let wide: Vec<u16> = p
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let cur = unsafe { GetFileAttributesW(wide.as_ptr()) };
+            let desired = if cur == INVALID_FILE_ATTRIBUTES {
+                attrs & MASK
+            } else {
+                (cur & !MASK) | (attrs & MASK)
+            };
+            let eff = if desired == 0 { FILE_ATTRIBUTE_NORMAL } else { desired };
+            let h = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_WRITE_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let intervals = ctime_secs.saturating_add(11_644_473_600).saturating_mul(10_000_000) as i64;
+            let info = FILE_BASIC_INFO {
+                CreationTime: intervals,
+                LastAccessTime: 0,
+                LastWriteTime: 0,
+                ChangeTime: 0,
+                FileAttributes: eff,
+            };
+            let ok = unsafe {
+                SetFileInformationByHandle(
+                    h,
+                    FileBasicInfo,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            unsafe { CloseHandle(h) };
+            assert_ne!(ok, 0);
+        }
+
+        #[cfg(windows)]
+        fn rand_get_meta(p: &Path) -> (u32, u64) {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+                FILE_ATTRIBUTE_SYSTEM,
+            };
+            const MASK: u32 = FILE_ATTRIBUTE_READONLY
+                | FILE_ATTRIBUTE_HIDDEN
+                | FILE_ATTRIBUTE_SYSTEM
+                | FILE_ATTRIBUTE_ARCHIVE;
+            let m = std::fs::symlink_metadata(p).unwrap();
+            let ctime = m
+                .created()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            (m.file_attributes() & MASK, ctime)
+        }
+
+        const EMPTY_DIR_POOL: &[&str] = &[
+            "empty_top",
+            "empty_hidden_box",
+            "sub/empty_nested",
+            "deep_empty/level2/leaf_empty",
+            "مجلد_فارغ",
+        ];
+
+        const ATTR_CHOICES: &[u32] = &[
+            0x20,                   // Archive (normal)
+            0x00,                   // Archive cleared
+            0x01 | 0x20,            // ReadOnly + Archive
+            0x02 | 0x20,            // Hidden + Archive
+            0x01 | 0x02,            // ReadOnly + Hidden
+            0x02 | 0x04 | 0x20,     // Hidden + System + Archive
+            0x01 | 0x02 | 0x04,     // ReadOnly + Hidden + System
+        ];
+
+        fn read_before_restore_files(versions_dir: &Path) -> (usize, HashMap<String, Vec<Vec<u8>>>) {
             let mut count_dirs = 0usize;
-            let mut out = HashMap::new();
+            let mut out: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
             let Ok(rd) = std::fs::read_dir(versions_dir) else {
                 return (0, out);
             };
@@ -6889,7 +7018,7 @@ mod tests {
                                     let rel = entry.path().unwrap().to_string_lossy().to_string();
                                     let mut buf = Vec::new();
                                     entry.read_to_end(&mut buf).unwrap();
-                                    out.insert(norm_key(&rel), buf);
+                                    out.entry(norm_key(&rel)).or_default().push(buf);
                                 }
                             }
                         }
@@ -6944,8 +7073,8 @@ mod tests {
                 clear_readonly_and_remove(bp);
             }
 
-            // Build random backup tree (1..=7 valid non-conflicting files).
-            let mut backup_map: BTreeMap<String, (String, Vec<u8>, bool)> = BTreeMap::new();
+            // Build random backup tree (1..=7 valid non-conflicting files + 0..=2 empty dirs).
+            let mut backup_map: BTreeMap<String, (String, Vec<u8>, u32, u64)> = BTreeMap::new();
             let b_target = 1 + rng.range(7);
             for _ in 0..(b_target * 3) {
                 if backup_map.len() >= b_target {
@@ -6959,11 +7088,32 @@ mod tests {
                     continue;
                 }
                 let data = rng.bytes(1, 64);
-                backup_map.insert(k, (rel.to_string(), data, false));
+                let attrs = ATTR_CHOICES[rng.range(ATTR_CHOICES.len())];
+                let ctime = 1_580_000_000u64 + (rng.next_u64() % 100_000_000);
+                backup_map.insert(k, (rel.to_string(), data, attrs, ctime));
+            }
+            let mut backup_empty_dirs: BTreeMap<String, (String, u32, u64)> = BTreeMap::new();
+            let be_target = rng.range(3);
+            for _ in 0..(be_target * 2) {
+                if backup_empty_dirs.len() >= be_target {
+                    break;
+                }
+                let rel = EMPTY_DIR_POOL[rng.range(EMPTY_DIR_POOL.len())];
+                let k = norm_key(rel);
+                if backup_empty_dirs.contains_key(&k)
+                    || backup_map.contains_key(&k)
+                    || backup_map.keys().any(|ek| path_conflicts_with(&k, ek))
+                    || backup_empty_dirs.keys().any(|ek| path_conflicts_with(&k, ek))
+                {
+                    continue;
+                }
+                let attrs = ATTR_CHOICES[rng.range(ATTR_CHOICES.len())];
+                let ctime = 1_580_000_000u64 + (rng.next_u64() % 100_000_000);
+                backup_empty_dirs.insert(k, (rel.to_string(), attrs, ctime));
             }
 
-            // Build random PC tree (1..=8 valid non-conflicting files).
-            let mut pc_map: BTreeMap<String, (String, Vec<u8>, bool)> = BTreeMap::new();
+            // Build random PC tree (1..=8 valid non-conflicting files + 0..=2 empty dirs).
+            let mut pc_map: BTreeMap<String, (String, Vec<u8>, u32, u64)> = BTreeMap::new();
             let p_target = 1 + rng.range(8);
             for _ in 0..(p_target * 3) {
                 if pc_map.len() >= p_target {
@@ -6976,7 +7126,7 @@ mod tests {
                 {
                     continue;
                 }
-                let data = if let Some((_, bdata, _)) = backup_map.get(&k) {
+                let data = if let Some((_, bdata, _, _)) = backup_map.get(&k) {
                     if rng.coin(1, 3) {
                         bdata.clone() // same content
                     } else {
@@ -6989,24 +7139,47 @@ mod tests {
                 } else {
                     rng.bytes(1, 64)
                 };
-                let readonly = rng.coin(1, 4);
-                pc_map.insert(k, (rel.to_string(), data, readonly));
+                let attrs = ATTR_CHOICES[rng.range(ATTR_CHOICES.len())];
+                let ctime = 1_580_000_000u64 + (rng.next_u64() % 100_000_000);
+                pc_map.insert(k, (rel.to_string(), data, attrs, ctime));
+            }
+            let mut pc_empty_dirs: BTreeMap<String, (String, u32, u64)> = BTreeMap::new();
+            let pe_target = rng.range(3);
+            for _ in 0..(pe_target * 2) {
+                if pc_empty_dirs.len() >= pe_target {
+                    break;
+                }
+                let rel = EMPTY_DIR_POOL[rng.range(EMPTY_DIR_POOL.len())];
+                let k = norm_key(rel);
+                if pc_empty_dirs.contains_key(&k)
+                    || pc_map.contains_key(&k)
+                    || pc_map.keys().any(|ek| path_conflicts_with(&k, ek))
+                    || pc_empty_dirs.keys().any(|ek| path_conflicts_with(&k, ek))
+                {
+                    continue;
+                }
+                let attrs = ATTR_CHOICES[rng.range(ATTR_CHOICES.len())];
+                let ctime = 1_580_000_000u64 + (rng.next_u64() % 100_000_000);
+                pc_empty_dirs.insert(k, (rel.to_string(), attrs, ctime));
             }
 
-            // Write archive & PC files.
-            write_tar_zst_from_map(&backup_file, &backup_map);
+            // Write archive & PC files/empty dirs with their random marks & creation dates.
+            write_tar_zst_from_map(&backup_file, &backup_map, &backup_empty_dirs);
             std::fs::create_dir_all(&src).unwrap();
-            for (_k, (rel, data, ro)) in &pc_map {
+            for (_k, (rel, data, attrs, ctime)) in &pc_map {
                 let p = src.join(rel);
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent).unwrap();
                 }
                 std::fs::write(&p, data).unwrap();
-                if *ro {
-                    let mut perm = std::fs::metadata(&p).unwrap().permissions();
-                    perm.set_readonly(true);
-                    std::fs::set_permissions(&p, perm).unwrap();
-                }
+                #[cfg(windows)]
+                rand_set_meta(&p, *attrs, *ctime);
+            }
+            for (_k, (rel, attrs, ctime)) in &pc_empty_dirs {
+                let d = src.join(rel);
+                std::fs::create_dir_all(&d).unwrap();
+                #[cfg(windows)]
+                rand_set_meta(&d, *attrs, *ctime);
             }
 
             // On ~5% of rounds, inject a simulated crash at a random step (and for mid-swap
@@ -7060,8 +7233,8 @@ mod tests {
             let after_map = read_dir_files(&src);
             let (br_dirs, kept_map) = read_before_restore_files(&versions_dir);
 
-            // 1. Every backup file must be in the restored folder with exact content.
-            for (k, (orig, bdata, _)) in &backup_map {
+            // 1. Every backup file must be in the restored folder with exact content, marks & creation date.
+            for (k, (orig, bdata, battrs, bctime)) in &backup_map {
                 assert_eq!(
                     after_map.get(k).map(|v| v.as_slice()),
                     Some(bdata.as_slice()),
@@ -7069,11 +7242,52 @@ mod tests {
                     round,
                     orig
                 );
+                #[cfg(windows)]
+                {
+                    let (got_attrs, got_ctime) = rand_get_meta(&src.join(orig));
+                    assert_eq!(
+                        got_attrs, *battrs,
+                        "round {}: backup file '{}' attrs mismatch (got 0x{:x}, want 0x{:x})",
+                        round, orig, got_attrs, battrs
+                    );
+                    assert!(
+                        got_ctime.abs_diff(*bctime) <= 2,
+                        "round {}: backup file '{}' ctime mismatch (got {}, want {})",
+                        round, orig, got_ctime, bctime
+                    );
+                }
             }
+
+            // 1b. Every backup empty dir must exist with exact marks & creation date.
+            for (_k, (orig, battrs, bctime)) in &backup_empty_dirs {
+                let d = src.join(orig);
+                assert!(d.is_dir(), "round {}: backup empty dir '{}' missing", round, orig);
+                #[cfg(windows)]
+                {
+                    let (got_attrs, got_ctime) = rand_get_meta(&d);
+                    assert_eq!(
+                        got_attrs, *battrs,
+                        "round {}: backup empty dir '{}' attrs mismatch",
+                        round, orig
+                    );
+                    assert!(
+                        got_ctime.abs_diff(*bctime) <= 2,
+                        "round {}: backup empty dir '{}' ctime mismatch",
+                        round, orig
+                    );
+                }
+            }
+
+            let kept_has = |key: &str, bytes: &[u8]| -> bool {
+                kept_map
+                    .get(key)
+                    .map(|vs| vs.iter().any(|v| v.as_slice() == bytes))
+                    .unwrap_or(false)
+            };
 
             if let Some((ref rk, ref rdata)) = recreated_extra {
                 let in_dest = after_map.get(rk).map(|v| v.as_slice()) == Some(rdata.as_slice());
-                let in_kept = kept_map.get(rk).map(|v| v.as_slice()) == Some(rdata.as_slice());
+                let in_kept = kept_has(rk, rdata.as_slice());
                 assert!(
                     in_dest || in_kept,
                     "round {}: file recreated by program after kill '{}' was lost!",
@@ -7099,7 +7313,7 @@ mod tests {
 
             // 2. Every PC file must either stay in the folder OR be in "Before restore" with exact content.
             let mut expected_kept_count = 0usize;
-            for (k, (orig, pdata, _)) in &pc_map {
+            for (k, (orig, pdata, pattrs, pctime)) in &pc_map {
                 let in_backup = backup_map.get(k);
                 let clashes = backup_map.keys().any(|bk| path_conflicts_with(k, bk));
                 let is_db_comp = db_companions_on_pc.contains(k);
@@ -7109,7 +7323,7 @@ mod tests {
                     // After a crash + possible recreated folder, every pre-kill PC file MUST still
                     // be preserved in either the restored folder OR Before restore with exact bytes!
                     let in_dest = after_map.get(k).map(|v| v.as_slice()) == Some(pdata.as_slice());
-                    let in_kept = kept_map.get(k).map(|v| v.as_slice()) == Some(pdata.as_slice());
+                    let in_kept = kept_has(k, pdata.as_slice());
                     assert!(
                         in_dest || in_kept,
                         "round {} (crash recovery): PC file '{}' was LOST!",
@@ -7119,12 +7333,11 @@ mod tests {
                     continue;
                 }
 
-                if let Some((_, bdata, _)) = in_backup {
+                if let Some((_, bdata, _, _)) = in_backup {
                     if pdata != bdata || is_db_main_with_comp {
                         expected_kept_count += 1;
-                        assert_eq!(
-                            kept_map.get(k).map(|v| v.as_slice()),
-                            Some(pdata.as_slice()),
+                        assert!(
+                            kept_has(k, pdata.as_slice()),
                             "round {}: replaced PC file '{}' missing from Before restore",
                             round,
                             orig
@@ -7132,9 +7345,8 @@ mod tests {
                     }
                 } else if clashes || is_db_comp {
                     expected_kept_count += 1;
-                    assert_eq!(
-                        kept_map.get(k).map(|v| v.as_slice()),
-                        Some(pdata.as_slice()),
+                    assert!(
+                        kept_has(k, pdata.as_slice()),
                         "round {}: conflicting/DB-companion PC file '{}' missing from Before restore",
                         round,
                         orig
@@ -7148,7 +7360,7 @@ mod tests {
                         );
                     }
                 } else {
-                    // PC-only file must stay in the restored folder with exact content.
+                    // PC-only file must stay in the restored folder with exact content, marks & ctime.
                     assert_eq!(
                         after_map.get(k).map(|v| v.as_slice()),
                         Some(pdata.as_slice()),
@@ -7156,6 +7368,48 @@ mod tests {
                         round,
                         orig
                     );
+                    #[cfg(windows)]
+                    {
+                        let (got_attrs, got_ctime) = rand_get_meta(&src.join(orig));
+                        assert_eq!(
+                            got_attrs, *pattrs,
+                            "round {}: PC-only file '{}' attrs mismatch",
+                            round, orig
+                        );
+                        assert!(
+                            got_ctime.abs_diff(*pctime) <= 2,
+                            "round {}: PC-only file '{}' ctime mismatch",
+                            round, orig
+                        );
+                    }
+                }
+            }
+
+            // 2b. Every non-clashing PC-only empty dir must stay with its marks & creation date.
+            if !did_crash {
+                for (k, (orig, pattrs, pctime)) in &pc_empty_dirs {
+                    let clashes_b = backup_map.contains_key(k)
+                        || backup_map.keys().any(|bk| path_conflicts_with(k, bk))
+                        || backup_empty_dirs.contains_key(k)
+                        || backup_empty_dirs.keys().any(|bk| path_conflicts_with(k, bk));
+                    if !clashes_b {
+                        let d = src.join(orig);
+                        assert!(d.is_dir(), "round {}: PC-only empty dir '{}' lost", round, orig);
+                        #[cfg(windows)]
+                        {
+                            let (got_attrs, got_ctime) = rand_get_meta(&d);
+                            assert_eq!(
+                                got_attrs, *pattrs,
+                                "round {}: PC-only empty dir '{}' attrs mismatch",
+                                round, orig
+                            );
+                            assert!(
+                                got_ctime.abs_diff(*pctime) <= 2,
+                                "round {}: PC-only empty dir '{}' ctime mismatch",
+                                round, orig
+                            );
+                        }
+                    }
                 }
             }
 
@@ -8048,13 +8302,23 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
 
         // 1. Files with distinct marks (Hidden, ReadOnly, System, Archive, and cleared Archive) + creation dates
+        //    including Arabic and a >350-char path exceeding MAX_PATH (260).
         let f_all = src.join("all_marks.txt");
         let f_no_arch = src.join("no_archive.txt");
         let f_arabic = src.join("مجلد عربي").join("ملف مخفي.txt");
+        let mut long_dir = src.clone();
+        for i in 1..=10 {
+            long_dir = long_dir.join(format!("a folder with a long name number {}", i));
+        }
+        let f_long = long_dir.join("deep_marked.txt");
+        let long_dir_fs = PathBuf::from(format!(r"\\?\{}", long_dir.display()));
+        let f_long_fs = PathBuf::from(format!(r"\\?\{}", f_long.display()));
         std::fs::create_dir_all(f_arabic.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&long_dir_fs).unwrap();
         std::fs::write(&f_all, b"all-marks-v1").unwrap();
         std::fs::write(&f_no_arch, b"clean-attrs").unwrap();
         std::fs::write(&f_arabic, b"arabic-secret").unwrap();
+        std::fs::write(&f_long_fs, b"deep-secret").unwrap();
 
         // 2. Empty folders (top-level + nested) with marks and creation dates
         let empty_hidden = src.join("empty_hidden");
@@ -8086,6 +8350,9 @@ mod tests {
 
         set_times(&f_arabic, ctime_1, mtime_2);
         set_marks(&f_arabic, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
+
+        set_times(&f_long, ctime_1, mtime_2);
+        set_marks(&f_long, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY);
 
         set_times(f_arabic.parent().unwrap(), ctime_dir, mtime_dir);
         set_marks(f_arabic.parent().unwrap(), FILE_ATTRIBUTE_HIDDEN);
@@ -8136,6 +8403,20 @@ mod tests {
             get_marks(&f_arabic),
             FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE,
             "Arabic file lost its marks"
+        );
+        assert_eq!(
+            std::fs::read(&f_long_fs).unwrap(),
+            b"deep-secret",
+            ">350-char path file must restore with exact content"
+        );
+        assert_eq!(
+            get_marks(&f_long),
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY,
+            ">350-char path file lost its marks"
+        );
+        assert!(
+            get_ctime(&f_long_fs).abs_diff(ctime_1) <= 2,
+            ">350-char path file lost its creation date"
         );
         assert_eq!(
             get_marks(f_arabic.parent().unwrap()),
@@ -8232,5 +8513,107 @@ mod tests {
         let rem = remove_folder(&src_str, true).expect("remove_folder with delete_backup");
         assert!(rem.backup_deleted);
         sync::remove_tree_readonly_safe(&src);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_old_archive_without_pax_unchanged_no_rebackup_and_links_excluded() {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_SYSTEM,
+        };
+
+        let th = TempHome::new("old_archive_rules_1_3_4");
+        let src = th.sources.join("LegacyApp");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        add_folder_config(&src_str, true, false).unwrap();
+
+        // --- Rule (1): Old backup archive WITHOUT PAX fields restores cleanly with default NTFS attrs & current ctime ---
+        let backup_file = config::backup_file_for(&src_str);
+        std::fs::create_dir_all(backup_file.parent().unwrap()).unwrap();
+        {
+            let f = std::fs::File::create(&backup_file).unwrap();
+            let enc = zstd::Encoder::new(f, 1).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(10);
+            h.set_mode(0o644);
+            h.set_mtime(1_680_000_000);
+            h.set_cksum();
+            builder.append_data(&mut h, "legacy.sav", &b"legacydata"[..]).unwrap();
+            builder.finish().unwrap();
+            let mut enc = builder.into_inner().unwrap();
+            std::io::Write::flush(&mut enc).unwrap();
+            enc.finish().unwrap();
+        }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let rep = restore(Some(&src_str), false).expect("restore old archive");
+        assert!(!rep.aborted && rep.ok_count == 1);
+        let legacy_path = src.join("legacy.sav");
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), b"legacydata");
+        let meta = std::fs::metadata(&legacy_path).unwrap();
+        let got_ctime = meta.created().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(
+            got_ctime + 5 >= now_secs,
+            "old archive without SCHILY.creationtime must keep current creation time, got {}",
+            got_ctime
+        );
+        let got_mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(got_mtime.abs_diff(1_680_000_000) <= 2);
+        let attrs = meta.file_attributes();
+        assert_ne!(attrs & FILE_ATTRIBUTE_ARCHIVE, 0, "default NTFS Archive bit untouched when LRGEX.fileattr absent");
+        assert_eq!(attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM), 0);
+
+        // --- Rule (4): Unchanged folder with existing manifest must NOT re-backup after update ---
+        // Add an empty subfolder on disk that wasn't in the pre-update archive; manifest only tracks files,
+        // so unchanged files must still report "No changes" (no automatic re-backup storm after update).
+        let (ok_first, _) = sync::sync_pair_to_cloud(&src_str, &[], 2, false);
+        assert!(ok_first);
+        let arch_mtime_before = std::fs::metadata(&backup_file).unwrap().modified().unwrap();
+        std::fs::create_dir_all(src.join("empty_after_update")).unwrap();
+        let (ok_second, msg_second) = sync::sync_pair_to_cloud(&src_str, &[], 2, false);
+        assert!(ok_second);
+        assert!(
+            msg_second.contains("No changes"),
+            "unchanged files must not trigger a re-backup: {}",
+            msg_second
+        );
+        assert_eq!(
+            std::fs::metadata(&backup_file).unwrap().modified().unwrap(),
+            arch_mtime_before
+        );
+
+        // --- Rule (3): Links and junctions stay OUT of normal backup archives ---
+        let ext_target = th.sources.join("ExternalJunctionTargetRule3");
+        std::fs::create_dir_all(&ext_target).unwrap();
+        std::fs::write(ext_target.join("outside.txt"), b"outside").unwrap();
+        let link_in_src = src.join("linked_dir");
+        sync::create_directory_junction(&link_in_src, &ext_target).unwrap();
+
+        let (ok_force, msg_force) = sync::sync_pair_to_cloud(&src_str, &[], 2, true);
+        assert!(ok_force, "force sync with junction failed: {}", msg_force);
+        let f = std::fs::File::open(&backup_file).unwrap();
+        let dec = zstd::Decoder::new(f).unwrap();
+        let mut tar = tar::Archive::new(dec);
+        for entry in tar.entries().unwrap() {
+            let e = entry.unwrap();
+            assert!(
+                !e.header().entry_type().is_symlink(),
+                "normal backup archive must NEVER contain symlink/junction entries (Rule 3): {}",
+                e.path().unwrap().display()
+            );
+            assert!(
+                !e.path().unwrap().to_string_lossy().to_lowercase().contains("linked_dir"),
+                "junction must not be archived into normal backup: {}",
+                e.path().unwrap().display()
+            );
+        }
+        let _ = std::fs::remove_dir(&link_in_src);
     }
 }

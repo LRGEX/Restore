@@ -2115,7 +2115,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                         let w2 = w.clone();
                         std::thread::spawn(move || {
                             let preview_dir = std::env::temp_dir().join("lrgex-preview");
-                            let _ = std::fs::remove_dir_all(&preview_dir);
+                            sync::remove_tree_readonly_safe(&preview_dir);
                             let _ = std::fs::create_dir_all(&preview_dir);
                             if sync::decompress_archive(&path, &preview_dir).0 {
                                 let _ = std::process::Command::new("explorer.exe")

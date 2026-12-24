@@ -233,63 +233,206 @@ pub struct FileEnt {
     /// Real modification time, clamped to FAT32's floor (1980-01-01) so
     /// restores onto FAT32/SD cards can set it. 0 = unknown (legacy walk).
     pub mtime: u64,
+    /// Real creation time (unix secs, 0 = unknown). Stored in PAX `SCHILY.creationtime`.
+    pub ctime: u64,
+    /// Windows attributes masked to `PRESERVED_ATTRS` (`None` = unknown/unset).
+    /// Stored in PAX `LRGEX.fileattr`.
+    pub attrs: Option<u32>,
+}
+
+pub struct DirEnt {
+    pub path: PathBuf,
+    pub rel: PathBuf,
+    pub mtime: u64,
+    pub ctime: u64,
+    pub attrs: Option<u32>,
+}
+
+/// Metadata snapshot shared by backup, restore, `"Before restore"`, and `copy_file_preserve`.
+#[derive(Clone, Copy, Default, Debug)]
+struct EntryMeta {
+    mtime: u64,
+    ctime: u64,
+    attrs: Option<u32>,
+}
+
+struct DeferredDirMeta {
+    rel: PathBuf,
+    mtime: u64,
+    ctime: u64,
+    attrs: Option<u32>,
 }
 
 /// FAT32 cannot represent times before 1980-01-01 UTC.
 const FAT32_EPOCH: u64 = 315532800;
 
-/// SINGLE WALK — replaces compute_stats + collect_files.
-/// Returns (entries, total_bytes, count). Uses DirEntry::metadata() which on
-/// Windows is served from the directory enumeration cache (no extra syscall).
-/// SINGLE WALK — replaces compute_stats + collect_files.
-/// Returns (entries, total_bytes, count). Uses DirEntry::metadata() which on
-/// Windows is served from the directory enumeration cache (no extra syscall).
-/// v1.6.2: ITERATIVE (explicit heap stack) — the recursive version was the
-/// prime suspect for the stack-overflow crashes; this shape physically cannot
-/// overflow, at any directory depth, on any thread's stack.
-pub fn walk_tree(base: &Path, excluded: &[String]) -> Option<(Vec<FileEnt>, u64, usize)> {
-    if std::fs::read_dir(base).is_err() {
+fn dur_to_secs(t: Option<std::time::SystemTime>) -> u64 {
+    t.and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_meta_from(m: &std::fs::Metadata) -> EntryMeta {
+    let mtime = dur_to_secs(m.modified().ok());
+    let ctime = dur_to_secs(m.created().ok());
+    #[cfg(windows)]
+    let attrs = {
+        use std::os::windows::fs::MetadataExt;
+        Some(m.file_attributes() & SETTABLE_FILE_ATTRS)
+    };
+    #[cfg(not(windows))]
+    let attrs = None;
+    EntryMeta { mtime, ctime, attrs }
+}
+
+fn read_meta(path: &Path) -> EntryMeta {
+    match std::fs::symlink_metadata(&win32_fs_path(path)) {
+        Ok(m) => read_meta_from(&m),
+        Err(_) => EntryMeta::default(),
+    }
+}
+
+/// Emit PAX local extensions `SCHILY.creationtime` and `LRGEX.fileattr` for the NEXT
+/// tar entry. Call ONLY right before `builder.append_data`/`append_link` once the entry
+/// is guaranteed to be written (never before an open/read that might skip the file).
+fn emit_pax_extensions<W: Write>(
+    builder: &mut tar::Builder<W>,
+    meta: EntryMeta,
+) -> std::io::Result<()> {
+    let ct_str = if meta.ctime > 0 {
+        Some(meta.ctime.to_string())
+    } else {
+        None
+    };
+    let attr_str = meta.attrs.map(|a| (a & SETTABLE_FILE_ATTRS).to_string());
+    let mut fields: [(&str, &[u8]); 2] = [("", &[]), ("", &[])];
+    let mut n = 0usize;
+    if let Some(ref ct) = ct_str {
+        fields[n] = ("SCHILY.creationtime", ct.as_bytes());
+        n += 1;
+    }
+    if let Some(ref at) = attr_str {
+        fields[n] = ("LRGEX.fileattr", at.as_bytes());
+        n += 1;
+    }
+    if n == 0 {
+        return Ok(());
+    }
+    builder.append_pax_extensions(fields[..n].iter().copied())
+}
+
+/// Read `SCHILY.creationtime` and `LRGEX.fileattr` PAX extensions from a tar entry.
+/// Missing `LRGEX.fileattr` returns `None` so old backups leave default NTFS attrs untouched.
+fn read_pax_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> (u64, Option<u32>) {
+    let mut ctime = 0u64;
+    let mut attrs: Option<u32> = None;
+    if let Ok(Some(pax)) = entry.pax_extensions() {
+        for f in pax.flatten() {
+            if let Ok(k) = f.key() {
+                match k {
+                    "SCHILY.creationtime" => {
+                        if let Ok(v) = f.value() {
+                            ctime = v
+                                .split('.')
+                                .next()
+                                .and_then(|s| s.parse::<u64>().ok())
+                                .unwrap_or(0);
+                        }
+                    }
+                    "LRGEX.fileattr" => {
+                        if let Ok(v) = f.value() {
+                            if let Ok(raw) = v.parse::<u32>() {
+                                attrs = Some(raw & SETTABLE_FILE_ATTRS);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (ctime, attrs)
+}
+
+/// SINGLE WALK — returns `(files, dirs, total_bytes, file_count)`.
+/// Uses `DirEntry::metadata()` which on Windows is served from `WIN32_FIND_DATA`
+/// (size, mtime, ctime, and attributes with zero extra per-file syscalls).
+/// Iterative (explicit heap stack) so deep trees never overflow the stack.
+/// Exclusions are skipped before recursing so excluded folders never enter `dirs`.
+/// Links/junctions are skipped (Rule 3: 1.7.5 compatibility).
+pub fn walk_tree_with_dirs(
+    base: &Path,
+    excluded: &[String],
+) -> Option<(Vec<FileEnt>, Vec<DirEnt>, u64, usize)> {
+    if std::fs::read_dir(&win32_fs_path(base)).is_err() {
         crate::synclog::write(&format!(
-            "[WALK-FAIL] source unreadable — backup ABORTED: {}", base.display()));
+            "[WALK-FAIL] source unreadable — backup ABORTED: {}",
+            base.display()
+        ));
         return None;
     }
-    let mut out: Vec<FileEnt> = Vec::with_capacity(4096);
+    let mut files: Vec<FileEnt> = Vec::with_capacity(4096);
+    let mut dirs: Vec<DirEnt> = Vec::with_capacity(256);
     let mut total = 0u64;
     let mut failed_dirs: Vec<String> = Vec::new();
-    // Explicit stack of directories to visit. Push children in reverse order
-    // so the walk visits them in the same order the recursion did.
-    let mut stack: Vec<PathBuf> = vec![base.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let entries = match std::fs::read_dir(&current) {
+    // Track (clean_abs_dir, rel_dir) explicitly so `\\?\` prefixing for long paths
+    // never breaks `strip_prefix` or leaks an absolute path into the tar stream.
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(base.to_path_buf(), PathBuf::new())];
+    while let Some((current_abs, current_rel)) = stack.pop() {
+        let entries = match std::fs::read_dir(&win32_fs_path(&current_abs)) {
             Ok(e) => e,
             Err(_) => {
-                failed_dirs.push(current.to_string_lossy().to_string());
+                failed_dirs.push(current_abs.to_string_lossy().to_string());
                 continue;
             }
         };
-        // collect dirs first so we can reverse-push
-        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
-            if is_migrate_stage_name(&name_s) { continue; }
-            if excluded.iter().any(|e| e.as_str() == name_s.as_ref()) { continue; }
+            if is_migrate_stage_name(&name_s) {
+                continue;
+            }
+            if excluded.iter().any(|e| e.as_str() == name_s.as_ref()) {
+                continue;
+            }
 
-            let ft = match entry.file_type() { Ok(t) => t, Err(_) => continue };
-            if ft.is_symlink() { continue; }
+            let ft = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            if ft.is_symlink() {
+                continue;
+            }
 
-            let path = entry.path();
+            let path = current_abs.join(&name);
+            let rel = current_rel.join(&name);
+            let meta_opt = entry.metadata().ok();
+            let snap = meta_opt
+                .as_ref()
+                .map(read_meta_from)
+                .unwrap_or_default();
+
             if ft.is_dir() {
-                subdirs.push(path);
+                dirs.push(DirEnt {
+                    path: path.clone(),
+                    rel: rel.clone(),
+                    mtime: snap.mtime,
+                    ctime: snap.ctime,
+                    attrs: snap.attrs,
+                });
+                subdirs.push((path, rel));
             } else {
-                let meta = entry.metadata();
-                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let mtime = meta.as_ref().ok().and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()).unwrap_or(0);
+                let size = meta_opt.as_ref().map(|m| m.len()).unwrap_or(0);
                 total += size;
-                let rel = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
-                out.push(FileEnt { path, rel, size, mtime });
+                files.push(FileEnt {
+                    path,
+                    rel,
+                    size,
+                    mtime: snap.mtime,
+                    ctime: snap.ctime,
+                    attrs: snap.attrs,
+                });
             }
         }
         for d in subdirs.into_iter().rev() {
@@ -306,11 +449,16 @@ pub fn walk_tree(base: &Path, excluded: &[String]) -> Option<(Vec<FileEnt>, u64,
         }
         crate::synclog::write(&msg);
     }
-    let count = out.len();
-    Some((out, total, count))
+    let count = files.len();
+    Some((files, dirs, total, count))
 }
 
-/// Exact header construction for tar 0.4 (deterministic: mtime/uid/gid zeroed, 0o644).
+/// File-only view over `walk_tree_with_dirs` for callers that only need file stats/entries.
+pub fn walk_tree(base: &Path, excluded: &[String]) -> Option<(Vec<FileEnt>, u64, usize)> {
+    walk_tree_with_dirs(base, excluded).map(|(files, _dirs, total, count)| (files, total, count))
+}
+
+/// Exact header construction for tar 0.4 (deterministic: uid/gid zeroed, 0o644).
 fn make_header(size: u64, mtime: u64) -> tar::Header {
     let mut h = tar::Header::new_gnu();
     h.set_entry_type(tar::EntryType::Regular);
@@ -318,10 +466,22 @@ fn make_header(size: u64, mtime: u64) -> tar::Header {
     h.set_mode(0o644);
     h.set_uid(0);
     h.set_gid(0);
-    // REAL mtime (clamped ≥ FAT32 floor) — preserves the user's actual file
-    // dates through backup→format→restore. Games/save-managers that sort by
+    // REAL mtime (clamped >= FAT32 floor) — preserves the user's actual file
+    // dates through backup->format->restore. Games/save-managers that sort by
     // date keep working. mtime=0 entries (legacy archives) are fine: restore
     // falls back to no-mtime on failure.
+    h.set_mtime(mtime.max(FAT32_EPOCH));
+    h.set_cksum();
+    h
+}
+
+fn make_dir_header(mtime: u64) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Directory);
+    h.set_size(0);
+    h.set_mode(0o755);
+    h.set_uid(0);
+    h.set_gid(0);
     h.set_mtime(mtime.max(FAT32_EPOCH));
     h.set_cksum();
     h
@@ -626,13 +786,15 @@ mod tests {
 
     /// Build a FileEnt for a real file on disk.
     fn ent(path: &Path, base: &Path) -> FileEnt {
+        let meta = std::fs::metadata(path).ok();
+        let snap = meta.as_ref().map(read_meta_from).unwrap_or_default();
         FileEnt {
             path: path.to_path_buf(),
             rel: path.strip_prefix(base).unwrap().to_path_buf(),
-            size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-            mtime: std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs()).unwrap_or(0),
+            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            mtime: snap.mtime,
+            ctime: snap.ctime,
+            attrs: snap.attrs,
         }
     }
 
@@ -641,7 +803,6 @@ mod tests {
         // v1.7: backup must capture the file's REAL mtime (≥ FAT32 floor) and
         // restore must preserve it. Guards the whole chain: walk capture →
         // header clamp → unpack preserve.
-        use std::io::Write;
         let dir = std::env::temp_dir().join(format!("lrgex_mtime_{}_src", tmp_tag()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -650,14 +811,18 @@ mod tests {
         let arch = std::env::temp_dir().join(format!("lrgex_mtime_{}.tar.zst", tmp_tag()));
         let (ok, _) = compress_folder(&dir, &arch, &[], None);
         assert!(ok, "backup failed");
-        // Read the archive header mtime — must be ≥ FAT32 floor (1980)
+        // Read the archive header mtime of game.sav — must be >= FAT32 floor (1980)
         let raw = std::fs::read(&arch).unwrap();
         let dec = zstd::stream::decode_all(&raw[..]).unwrap();
-        // GNU tar header: mtime at offset 136, 12 octal bytes
-        assert!(dec.len() > 148, "archive too small: {}", dec.len());
-        let mtime_digits: String = String::from_utf8_lossy(&dec[136..148])
-            .chars().take_while(|c| c.is_ascii_digit()).collect();
-        let mtime = u64::from_str_radix(&mtime_digits, 8).expect("octal mtime");
+        let mut tar = tar::Archive::new(&dec[..]);
+        let mut found_mtime = None;
+        for entry in tar.entries().unwrap() {
+            let e = entry.unwrap();
+            if e.path().unwrap().to_string_lossy() == "game.sav" {
+                found_mtime = Some(e.header().mtime().unwrap());
+            }
+        }
+        let mtime = found_mtime.expect("game.sav entry must exist in archive");
         assert!(mtime >= 315532800, "header mtime {} below FAT32 floor", mtime);
         assert!(mtime <= std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 5,
             "header mtime {} in the future", mtime);
@@ -1079,7 +1244,7 @@ pub fn compress_folder(
     source: &Path,
     dest: &Path,
     excluded: &[String],
-    prewalked: Option<(Vec<FileEnt>, u64, usize)>,
+    prewalked: Option<(Vec<FileEnt>, Vec<DirEnt>, u64, usize)>,
 ) -> (bool, Vec<String>) {
     crate::synclog::clear_status(); // start clean — clear any stale status from a previous run
     let t_all = std::time::Instant::now();
@@ -1088,9 +1253,9 @@ pub fn compress_folder(
     progress.set_phase(0); // walk
 
     let t_walk = std::time::Instant::now();
-    let (files, total_bytes, count) = match prewalked {
+    let (files, dirs, total_bytes, count) = match prewalked {
         Some(w) => w,
-        None => match walk_tree(source, excluded) {
+        None => match walk_tree_with_dirs(source, excluded) {
             Some(w) => w,
             None => { progress.finish(4); return (false, vec![]); } // M-1: stop set, no writer leaked
         },
@@ -1123,14 +1288,52 @@ pub fn compress_folder(
     let mut processed = 0usize;
     let mut skipped: Vec<String> = Vec::new();
 
-    for batch in chunk_by_bytes(&files, BATCH_BYTES, BATCH) {
+    let mut stream_corrupted = false;
+
+    // Archive directory entries (preserves empty folders, folder marks, and folder dates).
+    for d in &dirs {
+        if d.rel.is_absolute()
+            || d.rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        {
+            crate::synclog::write(&format!(
+                "  [SKIP-DIR] {} (non-relative path)",
+                d.rel.display()
+            ));
+            continue;
+        }
+        let meta = EntryMeta {
+            mtime: d.mtime,
+            ctime: d.ctime,
+            attrs: d.attrs,
+        };
+        let res = emit_pax_extensions(&mut builder, meta).and_then(|()| {
+            let mut h = make_dir_header(d.mtime);
+            builder.append_data(&mut h, &d.rel, std::io::empty())
+        });
+        if let Err(err) = res {
+            crate::synclog::write(&format!(
+                "  [COMPRESS-ERR] failed writing dir '{}': {}",
+                d.rel.display(),
+                err
+            ));
+            stream_corrupted = true;
+            break;
+        }
+    }
+
+    'batches: for batch in chunk_by_bytes(&files, BATCH_BYTES, BATCH) {
+        if stream_corrupted {
+            break;
+        }
         let loaded: Vec<Option<std::io::Result<Vec<u8>>>> = batch
             .par_iter()
             .map(|e| {
                 if e.size > BIG_FILE {
                     None
                 } else {
-                    let r = read_whole(&e.path, e.size);
+                    let r = read_whole(&win32_fs_path(&e.path), e.size);
                     progress.tick_bytes(e.size);
                     Some(r)
                 }
@@ -1138,36 +1341,72 @@ pub fn compress_folder(
             .collect();
 
         for (e, data) in batch.iter().zip(loaded.into_iter()) {
-            let res: std::io::Result<()> = match data {
-                Some(Ok(buf)) => {
-                    let mut h = make_header(buf.len() as u64, e.mtime);
-                    let mut slice: &[u8] = buf.as_slice();
-                    builder.append_data(&mut h, &e.rel, &mut slice)
-                }
+            if e.rel.is_absolute()
+                || e.rel
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+            {
+                let rel_s = e.rel.to_string_lossy().to_string();
+                crate::synclog::write(&format!("  [SKIP] {} (non-relative path)", rel_s));
+                skipped.push(rel_s);
+                continue;
+            }
+            let meta = EntryMeta {
+                mtime: e.mtime,
+                ctime: e.ctime,
+                attrs: e.attrs,
+            };
+            // Separate open/read errors (safe to skip BEFORE touching the tar stream)
+            // from tar stream write errors (never leave an orphaned PAX header behind).
+            enum PreparedFile {
+                Buf(Vec<u8>),
+                Handle(std::fs::File, u64),
+            }
+            let prepared: std::io::Result<PreparedFile> = match data {
+                Some(Ok(buf)) => Ok(PreparedFile::Buf(buf)),
                 Some(Err(err)) => Err(err),
-                None => {
-                    match std::fs::File::open(&e.path) {
-                        Ok(f) => match f.metadata() {
-                            Ok(m) => {
-                                let mut h = make_header(m.len(), e.mtime);
-                                let mut cr = ByteReader { inner: f, progress: progress.clone() };
-                                builder.append_data(&mut h, &e.rel, &mut cr)
-                            }
-                            Err(err) => Err(err),
-                        },
-                        Err(err) => Err(err),
-                    }
-                }
+                None => std::fs::File::open(&win32_fs_path(&e.path)).and_then(|f| {
+                    let len = f.metadata()?.len();
+                    Ok(PreparedFile::Handle(f, len))
+                }),
             };
 
-            match res {
-                Ok(()) => {
-                    processed += 1;
-                }
+            let prep = match prepared {
+                Ok(p) => p,
                 Err(_) => {
                     let rel_s = e.rel.to_string_lossy().to_string();
                     crate::synclog::write(&format!("  [SKIP] {} (locked/unreadable)", rel_s));
                     skipped.push(rel_s);
+                    continue;
+                }
+            };
+
+            let write_res: std::io::Result<()> = emit_pax_extensions(&mut builder, meta)
+                .and_then(|()| match prep {
+                    PreparedFile::Buf(buf) => {
+                        let mut h = make_header(buf.len() as u64, e.mtime);
+                        let mut slice: &[u8] = buf.as_slice();
+                        builder.append_data(&mut h, &e.rel, &mut slice)
+                    }
+                    PreparedFile::Handle(f, len) => {
+                        let mut h = make_header(len, e.mtime);
+                        let mut cr = ByteReader { inner: f, progress: progress.clone() };
+                        builder.append_data(&mut h, &e.rel, &mut cr)
+                    }
+                });
+
+            match write_res {
+                Ok(()) => {
+                    processed += 1;
+                }
+                Err(err) => {
+                    crate::synclog::write(&format!(
+                        "  [COMPRESS-ERR] failed writing '{}': {}",
+                        e.rel.display(),
+                        err
+                    ));
+                    stream_corrupted = true;
+                    break 'batches;
                 }
             }
         }
@@ -1176,7 +1415,7 @@ pub fn compress_folder(
 
     progress.set_phase(2); // flush
     let t_flush = std::time::Instant::now();
-    let mut ok = builder.finish().is_ok();
+    let mut ok = !stream_corrupted && builder.finish().is_ok();
     match builder.into_inner() {
         Ok(mut enc) => { if enc.flush().is_err() { ok = false; } }
         Err(_) => ok = false,
@@ -1216,62 +1455,286 @@ impl std::io::Read for CountingReader {
     }
 }
 
+/// Prefix long absolute drive paths (>= 248 chars) with `\\?\` on Windows so
+/// file creation and metadata APIs succeed even when LongPathsEnabled is off.
+#[cfg(windows)]
+fn win32_fs_path(path: &Path) -> PathBuf {
+    let s = path.as_os_str().to_string_lossy();
+    if s.len() >= 248
+        && !s.starts_with(r"\\?\")
+        && !s.starts_with(r"\\.\")
+        && s.as_bytes().get(1) == Some(&b':')
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        PathBuf::from(format!(r"\\?\{}", s.replace('/', "\\")))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_fs_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn path_to_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    win32_fs_path(path)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// The 4 user-meaningful Windows attribute marks preserved across backup/restore
+/// (matching LRGEX Compress `PRESERVED_ATTRS`).
 #[cfg(windows)]
 const SETTABLE_FILE_ATTRS: u32 = {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_SYSTEM,
     };
     FILE_ATTRIBUTE_READONLY
         | FILE_ATTRIBUTE_HIDDEN
         | FILE_ATTRIBUTE_SYSTEM
         | FILE_ATTRIBUTE_ARCHIVE
-        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
 };
 
-#[cfg(windows)]
-fn get_settable_attrs(path: &Path) -> Option<u32> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let raw = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    if raw == INVALID_FILE_ATTRIBUTES {
-        None
-    } else {
-        Some(raw & SETTABLE_FILE_ATTRS)
-    }
-}
-
 #[cfg(not(windows))]
-fn get_settable_attrs(_path: &Path) -> Option<u32> {
-    None
-}
+const SETTABLE_FILE_ATTRS: u32 = 0;
 
+/// Normalize the 4 preserved Windows attribute bits on `path` via read-modify-write,
+/// preserving non-owned bits like `DIRECTORY` or `NOT_CONTENT_INDEXED`.
 #[cfg(windows)]
-fn set_file_attrs(path: &Path, attrs: u32) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let eff = if attrs == 0 {
+fn set_file_attrs(path: &Path, attrs: u32) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, INVALID_FILE_ATTRIBUTES,
+    };
+    let wide = path_to_wide(path);
+    let cur = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    let desired = if cur == INVALID_FILE_ATTRIBUTES {
+        attrs & SETTABLE_FILE_ATTRS
+    } else {
+        (cur & !SETTABLE_FILE_ATTRS) | (attrs & SETTABLE_FILE_ATTRS)
+    };
+    let eff = if desired == 0 {
         FILE_ATTRIBUTE_NORMAL
     } else {
-        attrs & SETTABLE_FILE_ATTRS
+        desired
     };
-    unsafe {
-        SetFileAttributesW(wide.as_ptr(), eff);
+    let ok = unsafe { SetFileAttributesW(wide.as_ptr(), eff) };
+    if ok == 0 {
+        Err(format!(
+            "SetFileAttributesW('{}'): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
     }
 }
 
 #[cfg(not(windows))]
-fn set_file_attrs(_path: &Path, _attrs: u32) {}
+fn set_file_attrs(_path: &Path, _attrs: u32) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn secs_to_100ns_i64(secs: u64) -> i64 {
+    if secs == 0 {
+        return 0;
+    }
+    const EPOCH_DIFF: u64 = 11_644_473_600;
+    secs.saturating_add(EPOCH_DIFF)
+        .saturating_mul(10_000_000) as i64
+}
+
+/// Apply mtime, ctime, and Windows attributes to an open file handle in ONE
+/// `SetFileInformationByHandle(FileBasicInfo)` call (no second CreateFile open).
+/// `mtime == 0` / `ctime == 0` / `attrs == None` leave that field untouched.
+#[cfg(windows)]
+fn apply_file_meta_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    mtime: u64,
+    ctime: u64,
+    attrs: Option<u32>,
+) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, SetFileInformationByHandle, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
+    };
+    if mtime == 0 && ctime == 0 && attrs.is_none() {
+        return Ok(());
+    }
+    let file_attributes = match attrs {
+        None => 0, // 0 = leave unchanged in FILE_BASIC_INFO
+        Some(a) => {
+            let masked = a & SETTABLE_FILE_ATTRS;
+            if masked == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                masked
+            }
+        }
+    };
+    let info = FILE_BASIC_INFO {
+        CreationTime: secs_to_100ns_i64(ctime),
+        LastAccessTime: 0,
+        LastWriteTime: secs_to_100ns_i64(mtime),
+        ChangeTime: 0,
+        FileAttributes: file_attributes,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(format!(
+            "SetFileInformationByHandle: {}",
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Apply mtime, ctime, and normalized Windows attributes to a directory (or path
+/// without an already-open handle). Uses `FILE_WRITE_ATTRIBUTES` +
+/// `FILE_FLAG_BACKUP_SEMANTICS` so it succeeds on directories and read-only items.
+#[cfg(windows)]
+fn apply_dir_meta_path(
+    path: &Path,
+    mtime: u64,
+    ctime: u64,
+    attrs: Option<u32>,
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FileBasicInfo, GetFileAttributesW, SetFileInformationByHandle,
+        FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+        OPEN_EXISTING,
+    };
+    if mtime == 0 && ctime == 0 && attrs.is_none() {
+        return Ok(());
+    }
+    let wide = path_to_wide(path);
+    let file_attributes = match attrs {
+        None => 0,
+        Some(a) => {
+            let cur = unsafe { GetFileAttributesW(wide.as_ptr()) };
+            let desired = if cur == INVALID_FILE_ATTRIBUTES {
+                a & SETTABLE_FILE_ATTRS
+            } else {
+                (cur & !SETTABLE_FILE_ATTRS) | (a & SETTABLE_FILE_ATTRS)
+            };
+            if desired == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                desired
+            }
+        }
+    };
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return Err(format!(
+            "CreateFileW('{}'): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let info = FILE_BASIC_INFO {
+        CreationTime: secs_to_100ns_i64(ctime),
+        LastAccessTime: 0,
+        LastWriteTime: secs_to_100ns_i64(mtime),
+        ChangeTime: 0,
+        FileAttributes: file_attributes,
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            h,
+            FileBasicInfo,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    let err = std::io::Error::last_os_error();
+    unsafe {
+        CloseHandle(h);
+    }
+    if ok == 0 {
+        Err(format!(
+            "SetFileInformationByHandle('{}'): {}",
+            path.display(),
+            err
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_dir_meta_path(
+    _path: &Path,
+    _mtime: u64,
+    _ctime: u64,
+    _attrs: Option<u32>,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Apply deferred directory marks and dates deepest-first (children before parents).
+/// Rule 8: any failure is logged (rate-limited) and never fails the restore.
+fn apply_deferred_dir_meta(root: &Path, dirs: &[DeferredDirMeta]) {
+    if dirs.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..dirs.len()).collect();
+    order.sort_by(|&a, &b| {
+        dirs[b]
+            .rel
+            .components()
+            .count()
+            .cmp(&dirs[a].rel.components().count())
+    });
+    let mut warn_count = 0usize;
+    for idx in order {
+        let d = &dirs[idx];
+        let full = root.join(&d.rel);
+        if let Err(e) = apply_dir_meta_path(&full, d.mtime, d.ctime, d.attrs) {
+            warn_count += 1;
+            if warn_count <= 10 {
+                crate::synclog::write(&format!(
+                    "  [META-WARN] could not restore folder marks/dates for '{}': {}",
+                    d.rel.display(),
+                    e
+                ));
+            }
+        }
+    }
+    if warn_count > 10 {
+        crate::synclog::write(&format!(
+            "  [META-WARN] {} additional folder metadata warning(s) suppressed",
+            warn_count - 10
+        ));
+    }
+}
 
 /// Mark a staging directory HIDDEN (note: FILE_ATTRIBUTE_TEMPORARY is invalid on
 /// directories and causes SetFileAttributesW to fail silently). Cleared/restored
@@ -1279,7 +1742,7 @@ fn set_file_attrs(_path: &Path, _attrs: u32) {}
 #[cfg(windows)]
 fn mark_hidden(dir: &Path) {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
-    set_file_attrs(dir, FILE_ATTRIBUTE_HIDDEN);
+    let _ = set_file_attrs(dir, FILE_ATTRIBUTE_HIDDEN);
 }
 
 #[cfg(not(windows))]
@@ -1292,7 +1755,10 @@ fn same_ntfs_file(a: &Path, b: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    let (Ok(fa), Ok(fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+    let (Ok(fa), Ok(fb)) = (
+        std::fs::File::open(&win32_fs_path(a)),
+        std::fs::File::open(&win32_fs_path(b)),
+    ) else {
         return false;
     };
     let mut ia: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -1314,11 +1780,13 @@ fn same_ntfs_file(_a: &Path, _b: &Path) -> bool {
 /// Remove a directory tree safely even when it contains read-only files or
 /// symlinks/junctions (never follows links into their targets).
 pub(crate) fn remove_tree_readonly_safe(path: &Path) {
-    if !path.exists() && std::fs::symlink_metadata(path).is_err() {
+    let fs_root = win32_fs_path(path);
+    if !fs_root.exists() && std::fs::symlink_metadata(&fs_root).is_err() {
         return;
     }
     fn clear_ro(p: &Path) {
-        let Ok(meta) = std::fs::symlink_metadata(p) else {
+        let fp = win32_fs_path(p);
+        let Ok(meta) = std::fs::symlink_metadata(&fp) else {
             return;
         };
         if meta.file_type().is_symlink() {
@@ -1327,18 +1795,18 @@ pub(crate) fn remove_tree_readonly_safe(path: &Path) {
         if meta.permissions().readonly() {
             let mut perm = meta.permissions();
             perm.set_readonly(false);
-            let _ = std::fs::set_permissions(p, perm);
+            let _ = std::fs::set_permissions(&fp, perm);
         }
         if meta.file_type().is_dir() {
-            if let Ok(rd) = std::fs::read_dir(p) {
+            if let Ok(rd) = std::fs::read_dir(&fp) {
                 for entry in rd.flatten() {
                     clear_ro(&entry.path());
                 }
             }
         }
     }
-    clear_ro(path);
-    let _ = std::fs::remove_dir_all(path);
+    clear_ro(&fs_root);
+    let _ = std::fs::remove_dir_all(&fs_root);
 }
 
 /// Create a Windows NTFS directory junction directly via `DeviceIoControl(FSCTL_SET_REPARSE_POINT)`
@@ -1488,35 +1956,69 @@ fn recreate_link(link_path: &Path, target: &Path, _is_junction: bool, _is_dir_li
     std::os::unix::fs::symlink(target, link_path).map_err(|e| e.to_string())
 }
 
+/// Copy all bytes from `reader` into `writer` using a caller-owned reusable buffer.
+fn copy_with_buf<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    loop {
+        let n = reader.read(buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buf[..n])?;
+    }
+}
+
 /// Unpack an archive into dest with a FRESH decoder (the zstd stream is
 /// single-use). `preserve_mtime=false` for the legacy/FAT32 fallback.
+/// Restores mtime, `SCHILY.creationtime`, and `LRGEX.fileattr` on files in a single
+/// handle call, and returns deferred directory metadata to apply deepest-first after
+/// all children (including PC-only kept files) are in place.
 /// Handles symlinks/junctions safely without requiring admin privileges.
 fn unpack_fresh(
     archive: &Path,
     dest: &Path,
     preserve_mtime: bool,
     bytes_read: Arc<AtomicU64>,
-) -> Result<(), String> {
+) -> Result<Vec<DeferredDirMeta>, String> {
+    use std::path::Component;
+
     bytes_read.store(0, Ordering::Relaxed);
     let f = std::fs::File::open(archive).map_err(|e| e.to_string())?;
     let counting_file = CountingReader { inner: f, counter: bytes_read };
     let decoder = zstd::Decoder::new(counting_file).map_err(|e| e.to_string())?;
     let mut tar = tar::Archive::new(decoder);
-    tar.set_preserve_mtime(preserve_mtime);
-    tar.set_preserve_permissions(false);
     let entries = tar.entries().map_err(|e| e.to_string())?;
+
+    let mut dir_cache: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    dir_cache.insert(dest.to_path_buf());
+    let mut dir_meta_todo: Vec<DeferredDirMeta> = Vec::new();
+    let mut copy_buf = vec![0u8; RETIRE_STREAM_BUF_BYTES];
+    let mut meta_warn_count = 0usize;
+
     for entry_res in entries {
         let mut entry = entry_res.map_err(|e| e.to_string())?;
-        if entry.header().entry_type().is_symlink() {
-            let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
-            // Reject absolute or parent-traversal paths for safety.
-            if rel.is_absolute()
-                || rel
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(format!("unsafe link path in archive: {}", rel.display()));
-            }
+        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        {
+            return Err(format!("unsafe path in archive: {}", rel.display()));
+        }
+
+        let etype = entry.header().entry_type();
+        let mtime = if preserve_mtime {
+            entry.header().mtime().unwrap_or(0)
+        } else {
+            0
+        };
+        let (ctime_raw, attrs) = read_pax_meta(&mut entry);
+        let ctime = if preserve_mtime { ctime_raw } else { 0 };
+
+        if etype.is_symlink() {
             let target = entry
                 .link_name()
                 .map_err(|e| e.to_string())?
@@ -1525,11 +2027,65 @@ fn unpack_fresh(
             let dst_link = dest.join(&rel);
             let is_dir_target = target.is_dir() || entry.header().mode().ok() == Some(0o777);
             recreate_link(&dst_link, &target, is_dir_target, false)?;
-        } else {
-            entry.unpack_in(dest).map_err(|e| e.to_string())?;
+        } else if etype.is_dir() {
+            let dst_dir = dest.join(&rel);
+            if dir_cache.insert(dst_dir.clone()) {
+                std::fs::create_dir_all(&win32_fs_path(&dst_dir))
+                    .map_err(|e| format!("create dir '{}': {}", rel.display(), e))?;
+            }
+            dir_meta_todo.push(DeferredDirMeta {
+                rel,
+                mtime,
+                ctime,
+                attrs,
+            });
+        } else if etype.is_file() {
+            let dst = dest.join(&rel);
+            if let Some(parent) = dst.parent() {
+                if dir_cache.insert(parent.to_path_buf()) {
+                    std::fs::create_dir_all(&win32_fs_path(parent))
+                        .map_err(|e| format!("create parent for '{}': {}", rel.display(), e))?;
+                }
+            }
+            let dst_fs = win32_fs_path(&dst);
+            let mut out_file = match std::fs::File::create(&dst_fs) {
+                Ok(f) => f,
+                Err(_) => {
+                    // In case a duplicate archive entry overwrites an earlier read-only copy.
+                    let _ = set_file_attrs(&dst, 0);
+                    std::fs::File::create(&dst_fs)
+                        .map_err(|e| format!("create '{}': {}", rel.display(), e))?
+                }
+            };
+            copy_with_buf(&mut entry, &mut out_file, &mut copy_buf)
+                .map_err(|e| format!("write '{}': {}", rel.display(), e))?;
+
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                let raw = out_file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+                if let Err(e) = apply_file_meta_handle(raw, mtime, ctime, attrs) {
+                    meta_warn_count += 1;
+                    if meta_warn_count <= 10 {
+                        crate::synclog::write(&format!(
+                            "  [META-WARN] could not restore marks/dates for '{}': {}",
+                            rel.display(),
+                            e
+                        ));
+                    }
+                }
+            }
         }
     }
-    Ok(())
+
+    if meta_warn_count > 10 {
+        crate::synclog::write(&format!(
+            "  [META-WARN] {} additional file metadata warning(s) suppressed",
+            meta_warn_count - 10
+        ));
+    }
+
+    Ok(dir_meta_todo)
 }
 
 fn new_staging_dir(dest: &Path) -> PathBuf {
@@ -1547,7 +2103,7 @@ fn new_staging_dir(dest: &Path) -> PathBuf {
     temp_dir
 }
 
-fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<(), String> {
+fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<Vec<DeferredDirMeta>, String> {
     let arch_size = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
     let leaf_name = archive
         .file_name()
@@ -1598,15 +2154,16 @@ fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<(), String> {
     stop.store(true, Ordering::Relaxed);
     crate::synclog::write_progress("");
 
-    if let Err(e) = unpack_result {
-        return Err(format!("extract failed: {}", e));
-    }
+    let dir_meta = match unpack_result {
+        Ok(dm) => dm,
+        Err(e) => return Err(format!("extract failed: {}", e)),
+    };
     let ec = std::fs::read_dir(temp_dir).map(|d| d.count()).unwrap_or(0);
     crate::synclog::write(&format!(
         "  [DECOMPRESS] unpack OK - {} entries, {} bytes archive",
         ec, arch_size
     ));
-    Ok(())
+    Ok(dir_meta)
 }
 
 /// Pure archive unpack into `dest` (used by Preview and unit unpack tests).
@@ -1616,7 +2173,10 @@ pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
         return (false, format!("cannot create destination: {}", e));
     }
     match unpack_into_staging(archive, dest) {
-        Ok(()) => (true, String::new()),
+        Ok(dir_meta) => {
+            apply_deferred_dir_meta(dest, &dir_meta);
+            (true, String::new())
+        }
         Err(e) => (false, e),
     }
 }
@@ -1722,7 +2282,7 @@ fn compute_manifest_smart(
 fn hash_file(path: &Path) -> Option<u64> {
     use std::io::Read;
     use xxhash_rust::xxh64::Xxh64;
-    let f = std::fs::File::open(path).ok()?;
+    let f = std::fs::File::open(&win32_fs_path(path)).ok()?;
     let mut reader = std::io::BufReader::with_capacity(1 << 20, f);
     let mut hasher = Xxh64::new(0);
     let mut buf = vec![0u8; 65536]; // heap — no giant stack frame
@@ -1913,7 +2473,7 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
     //    The manifest computed here is REUSED at the write site — one hash pass total.
     // H-2: root-unreadable => ABORT. An empty archive would replace a good
     // backup, and the next auto-restore would wipe the user's folder.
-    let walked = match walk_tree(Path::new(source), excluded) {
+    let walked = match walk_tree_with_dirs(Path::new(source), excluded) {
         Some(w) => w,
         None => return (false, "source unreadable — refusing to overwrite the backup with an empty archive".into()),
     };
@@ -1924,9 +2484,9 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
     let home = config::script_dir();
     let home_lc = home.to_string_lossy().to_lowercase();
     let home_prefix = format!("{}{}", home_lc.trim_end_matches('\\'), "\\");
-    let (files, walked_raw_count, mut current_size, mut current_count) = {
-        let (f, s, c) = walked;
-        (f, c, s, c)
+    let (files, dirs, walked_raw_count, mut current_size, mut current_count) = {
+        let (f, d, s, c) = walked;
+        (f, d, c, s, c)
     };
     let filtered: Vec<crate::sync::FileEnt> = files.into_iter()
         .filter(|e| {
@@ -1938,11 +2498,18 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             !under_home
         })
         .collect();
+    let filtered_dirs: Vec<crate::sync::DirEnt> = dirs.into_iter()
+        .filter(|d| {
+            let p_lc = d.path.to_string_lossy().to_lowercase();
+            let is_home_or_under = p_lc == home_lc || p_lc.starts_with(&home_prefix);
+            !is_home_or_under
+        })
+        .collect();
     if filtered.len() != current_count {
         current_size = filtered.iter().map(|e| e.size).sum();
         current_count = filtered.len();
     }
-    let walked = (filtered, current_size, current_count);
+    let walked = (filtered, filtered_dirs, current_size, current_count);
     // H-2/M-3: a source reading ZERO files while a non-empty backup exists is
     // suspicious — refuse to destroy the chain silently. Three honest cases:
     //   (a) entire content was home members (M-6 filtered) — remove this pair.
@@ -1950,7 +2517,7 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
     //   (c) genuinely emptied/unreadable — refuse with an actionable message.
     // The OLD guard ran before the force check, turning "remove + re-add" into
     // a trap (M-3); force is now honored.
-    if walked.2 == 0 && backup_7z.exists() {
+    if walked.3 == 0 && backup_7z.exists() {
         let (_, stored_count) = read_stored_stats(&sidecar);
         if stored_count > 0 {
             if walked_raw_count > 0 {
@@ -1972,8 +2539,8 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             }
         }
     }
-    let current_size = walked.1;
-    let current_count = walked.2;
+    let current_size = walked.2;
+    let current_count = walked.3;
     let (stored_size, stored_count) = read_stored_stats(&sidecar);
     let mut manifest: Option<Vec<FileMeta>> = None;
 
@@ -2391,29 +2958,27 @@ pub(crate) fn key_clashes_with_index(
 }
 
 fn walk_tree_exact(root: &Path) -> Result<Vec<TreeEntry>, String> {
-    fn walk(base: &Path, cur: &Path, out: &mut Vec<TreeEntry>) -> Result<bool, String> {
-        let rd = std::fs::read_dir(cur)
-            .map_err(|e| format!("could not read '{}': {}", cur.display(), e))?;
+    fn walk(cur_abs: &Path, cur_rel: &Path, out: &mut Vec<TreeEntry>) -> Result<bool, String> {
+        let rd = std::fs::read_dir(&win32_fs_path(cur_abs))
+            .map_err(|e| format!("could not read '{}': {}", cur_abs.display(), e))?;
         let mut has_children = false;
         let mut items: Vec<_> = Vec::new();
         for res in rd {
-            let entry = res.map_err(|e| format!("could not read entry in '{}': {}", cur.display(), e))?;
+            let entry = res.map_err(|e| format!("could not read entry in '{}': {}", cur_abs.display(), e))?;
             items.push(entry);
         }
         items.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
         for entry in items {
             has_children = true;
-            let p = entry.path();
-            let rel = p
-                .strip_prefix(base)
-                .map_err(|e| e.to_string())?
-                .to_path_buf();
+            let name = entry.file_name();
+            let p = cur_abs.join(&name);
+            let rel = cur_rel.join(&name);
             let key = norm_rel_key(&rel);
-            let meta = std::fs::symlink_metadata(&p)
+            let meta = std::fs::symlink_metadata(&win32_fs_path(&p))
                 .map_err(|e| format!("could not inspect '{}': {}", p.display(), e))?;
             let ft = meta.file_type();
             if ft.is_symlink() {
-                let target = std::fs::read_link(&p)
+                let target = std::fs::read_link(&win32_fs_path(&p))
                     .map_err(|e| format!("could not read link '{}': {}", p.display(), e))?;
                 #[cfg(windows)]
                 let (is_junction, is_dir_link) = {
@@ -2435,7 +3000,7 @@ fn walk_tree_exact(root: &Path) -> Result<Vec<TreeEntry>, String> {
                     },
                 });
             } else if ft.is_dir() {
-                let child_has_items = walk(base, &p, out)?;
+                let child_has_items = walk(&p, &rel, out)?;
                 if !child_has_items {
                     out.push(TreeEntry {
                         key,
@@ -2456,22 +3021,24 @@ fn walk_tree_exact(root: &Path) -> Result<Vec<TreeEntry>, String> {
         Ok(has_children)
     }
 
-    if !root.exists() {
+    if !win32_fs_path(root).exists() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    walk(root, root, &mut out)?;
+    walk(root, Path::new(""), &mut out)?;
     Ok(out)
 }
 
 fn files_identical(a: &Path, b: &Path) -> Result<bool, String> {
-    let ma = std::fs::metadata(a).map_err(|e| format!("stat '{}': {}", a.display(), e))?;
-    let mb = std::fs::metadata(b).map_err(|e| format!("stat '{}': {}", b.display(), e))?;
+    let fa_path = win32_fs_path(a);
+    let fb_path = win32_fs_path(b);
+    let ma = std::fs::metadata(&fa_path).map_err(|e| format!("stat '{}': {}", a.display(), e))?;
+    let mb = std::fs::metadata(&fb_path).map_err(|e| format!("stat '{}': {}", b.display(), e))?;
     if ma.len() != mb.len() {
         return Ok(false);
     }
-    let mut fa = std::fs::File::open(a).map_err(|e| format!("open '{}': {}", a.display(), e))?;
-    let mut fb = std::fs::File::open(b).map_err(|e| format!("open '{}': {}", b.display(), e))?;
+    let mut fa = std::fs::File::open(&fa_path).map_err(|e| format!("open '{}': {}", a.display(), e))?;
+    let mut fb = std::fs::File::open(&fb_path).map_err(|e| format!("open '{}': {}", b.display(), e))?;
     let mut ba = vec![0u8; RETIRE_STREAM_BUF_BYTES];
     let mut bb = vec![0u8; RETIRE_STREAM_BUF_BYTES];
     loop {
@@ -2489,36 +3056,39 @@ fn files_identical(a: &Path, b: &Path) -> Result<bool, String> {
 
 fn copy_file_preserve(src: &Path, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
+        std::fs::create_dir_all(&win32_fs_path(parent))
             .map_err(|e| format!("create dir '{}': {}", parent.display(), e))?;
     }
-    let src_meta = std::fs::metadata(src)
+    let src_fs = win32_fs_path(src);
+    let dst_fs = win32_fs_path(dst);
+    let src_meta = std::fs::metadata(&src_fs)
         .map_err(|e| format!("read metadata '{}': {}", src.display(), e))?;
-    let src_attrs = get_settable_attrs(src);
-    let was_readonly = src_meta.permissions().readonly();
-    let mtime = src_meta.modified().ok();
+    let snap = read_meta_from(&src_meta);
 
+    let mut fin = std::fs::File::open(&src_fs)
+        .map_err(|e| format!("open '{}': {}", src.display(), e))?;
+    let mut fout = std::fs::File::create(&dst_fs)
+        .map_err(|e| format!("create '{}': {}", dst.display(), e))?;
+    std::io::copy(&mut fin, &mut fout)
+        .map_err(|e| format!("copy '{}' -> '{}': {}", src.display(), dst.display(), e))?;
+    fout.flush()
+        .map_err(|e| format!("flush '{}': {}", dst.display(), e))?;
+
+    #[cfg(windows)]
     {
-        let mut fin = std::fs::File::open(src)
-            .map_err(|e| format!("open '{}': {}", src.display(), e))?;
-        let mut fout = std::fs::File::create(dst)
-            .map_err(|e| format!("create '{}': {}", dst.display(), e))?;
-        std::io::copy(&mut fin, &mut fout)
-            .map_err(|e| format!("copy '{}' -> '{}': {}", src.display(), dst.display(), e))?;
-        if let Some(t) = mtime {
-            let _ = fout.set_modified(t);
+        use std::os::windows::io::AsRawHandle;
+        let raw = fout.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        if let Err(e) = apply_file_meta_handle(raw, snap.mtime, snap.ctime, snap.attrs) {
+            crate::synclog::write(&format!(
+                "  [META-WARN] could not preserve marks/dates on '{}': {}",
+                dst.display(),
+                e
+            ));
         }
-        fout.flush()
-            .map_err(|e| format!("flush '{}': {}", dst.display(), e))?;
     }
-    if let Some(attrs) = src_attrs {
-        set_file_attrs(dst, attrs);
-    } else if was_readonly {
-        if let Ok(m) = std::fs::metadata(dst) {
-            let mut perm = m.permissions();
-            perm.set_readonly(true);
-            let _ = std::fs::set_permissions(dst, perm);
-        }
+    #[cfg(not(windows))]
+    if let Ok(t) = src_meta.modified() {
+        let _ = fout.set_modified(t);
     }
     Ok(())
 }
@@ -2531,13 +3101,27 @@ fn copy_file_preserve(src: &Path, dst: &Path) -> Result<(), String> {
 ///   fall back to a real copy that preserves all Windows attributes and mtime.
 fn place_pc_only_file(src: &Path, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
+        std::fs::create_dir_all(&win32_fs_path(parent))
             .map_err(|e| format!("create dir '{}': {}", parent.display(), e))?;
     }
-    let is_ro = std::fs::metadata(src)
+    let src_fs = win32_fs_path(src);
+    let dst_fs = win32_fs_path(dst);
+    let meta = std::fs::metadata(&src_fs).ok();
+    let is_ro = meta
+        .as_ref()
         .map(|m| m.permissions().readonly())
         .unwrap_or(true);
-    if !is_ro && std::fs::hard_link(src, dst).is_ok() {
+    let orig_attrs = meta.as_ref().and_then(|m| read_meta_from(m).attrs);
+    if !is_ro && std::fs::hard_link(&src_fs, &dst_fs).is_ok() {
+        // Creating a hard link on NTFS can set FILE_ATTRIBUTE_ARCHIVE on the shared
+        // MFT record; restore the exact original marks if Archive was cleared.
+        #[cfg(windows)]
+        if let Some(a) = orig_attrs {
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+            if (a & FILE_ATTRIBUTE_ARCHIVE) == 0 {
+                let _ = set_file_attrs(dst, a);
+            }
+        }
         return Ok(());
     }
     copy_file_preserve(src, dst)
@@ -2943,8 +3527,9 @@ fn recover_or_retire_dest_baks(source: &str, dest: &Path) -> Result<usize, Strin
     Ok(total_kept)
 }
 
-fn stage_raw_dir(src_raw: &Path, temp_dir: &Path) -> Result<(), String> {
+fn stage_raw_dir(src_raw: &Path, temp_dir: &Path) -> Result<Vec<DeferredDirMeta>, String> {
     let entries = walk_tree_exact(src_raw)?;
+    let mut dir_meta = Vec::new();
     for entry in entries {
         let dst = temp_dir.join(&entry.rel);
         match entry.kind {
@@ -2955,12 +3540,19 @@ fn stage_raw_dir(src_raw: &Path, temp_dir: &Path) -> Result<(), String> {
                 is_dir_link,
             } => recreate_link(&dst, target, is_junction, is_dir_link)?,
             TreeEntryKind::EmptyDir => {
-                std::fs::create_dir_all(&dst)
+                std::fs::create_dir_all(&win32_fs_path(&dst))
                     .map_err(|e| format!("create dir '{}': {}", dst.display(), e))?;
+                let m = read_meta(&entry.abs);
+                dir_meta.push(DeferredDirMeta {
+                    rel: entry.rel,
+                    mtime: m.mtime,
+                    ctime: m.ctime,
+                    attrs: m.attrs,
+                });
             }
         }
     }
-    Ok(())
+    Ok(dir_meta)
 }
 
 fn save_before_restore(
@@ -3000,7 +3592,7 @@ fn save_before_restore(
             let rel_str = entry.rel.to_string_lossy().replace('\\', "/");
             match &entry.kind {
                 TreeEntryKind::File => {
-                    let mut src_f = std::fs::File::open(&entry.abs).map_err(|e| {
+                    let mut src_f = std::fs::File::open(&win32_fs_path(&entry.abs)).map_err(|e| {
                         format!(
                             "could not read '{}' to keep in Before restore: {}",
                             entry.rel.display(),
@@ -3014,17 +3606,15 @@ fn save_before_restore(
                             e
                         )
                     })?;
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let mut h = tar::Header::new_gnu();
-                    h.set_size(meta.len());
-                    h.set_mode(if meta.permissions().readonly() { 0o444 } else { 0o644 });
-                    h.set_mtime(mtime);
-                    h.set_cksum();
+                    let snap = read_meta_from(&meta);
+                    emit_pax_extensions(&mut builder, snap).map_err(|e| {
+                        format!(
+                            "could not write metadata for '{}' in Before restore: {}",
+                            entry.rel.display(),
+                            e
+                        )
+                    })?;
+                    let mut h = make_header(meta.len(), snap.mtime);
                     builder
                         .append_data(&mut h, &rel_str, &mut src_f)
                         .map_err(|e| {
@@ -3041,10 +3631,13 @@ fn save_before_restore(
                     is_junction,
                     is_dir_link,
                 } => {
+                    let snap = read_meta(&entry.abs);
+                    let _ = emit_pax_extensions(&mut builder, snap);
                     let mut h = tar::Header::new_gnu();
                     h.set_entry_type(tar::EntryType::Symlink);
                     h.set_size(0);
                     h.set_mode(if *is_junction || *is_dir_link { 0o777 } else { 0o644 });
+                    h.set_mtime(snap.mtime.max(FAT32_EPOCH));
                     h.set_cksum();
                     builder
                         .append_link(&mut h, &rel_str, target)
@@ -3058,11 +3651,11 @@ fn save_before_restore(
                     file_count += 1;
                 }
                 TreeEntryKind::EmptyDir => {
-                    let mut h = tar::Header::new_gnu();
-                    h.set_entry_type(tar::EntryType::Directory);
-                    h.set_size(0);
-                    h.set_mode(0o755);
-                    h.set_cksum();
+                    let snap = read_meta(&entry.abs);
+                    emit_pax_extensions(&mut builder, snap).map_err(|e| {
+                        format!("could not save dir metadata '{}': {}", rel_str, e)
+                    })?;
+                    let mut h = make_dir_header(snap.mtime);
                     let empty: &[u8] = &[];
                     builder
                         .append_data(&mut h, &rel_str, empty)
@@ -3177,22 +3770,24 @@ fn restore_payload_safe(
         }
     }
 
-    let orig_dest_attrs = if dest.exists() {
-        get_settable_attrs(dest)
+    let orig_dest_meta = if dest.exists() {
+        Some(read_meta(dest))
     } else {
         None
     };
 
     // Step 2: stage backup into hidden dir on the same volume as `dest`.
     let temp_dir = new_staging_dir(dest);
-    let stage_res = match payload {
+    let mut dir_meta = match match payload {
         RestorePayload::Archive(arch) => unpack_into_staging(arch, &temp_dir),
         RestorePayload::RawDir(raw) => stage_raw_dir(raw, &temp_dir),
+    } {
+        Ok(dm) => dm,
+        Err(e) => {
+            remove_tree_readonly_safe(&temp_dir);
+            return fail(e);
+        }
     };
-    if let Err(e) = stage_res {
-        remove_tree_readonly_safe(&temp_dir);
-        return fail(e);
-    }
 
     // Step 3: classify `dest` against `temp_dir` (read-only).
     let pc_entries = match walk_tree_exact(dest) {
@@ -3341,7 +3936,7 @@ fn restore_payload_safe(
         }
     };
 
-    // Step 5: place PC-only files/links into `temp_dir` BEFORE the swap
+    // Step 5: place PC-only files/links/empty dirs into `temp_dir` BEFORE the swap
     // (hard links for non-read-only files on same disk, attribute-preserving copy fallback).
     if !pc_only_to_copy.is_empty() {
         #[cfg(test)]
@@ -3350,6 +3945,10 @@ fn restore_payload_safe(
             rollback_new_br(&created_br);
             return fail("simulated failure while copying PC-only file".into());
         }
+        let mut known_dir_keys: std::collections::HashSet<String> = dir_meta
+            .iter()
+            .map(|d| norm_rel_key(&d.rel))
+            .collect();
         for pe in &pc_only_to_copy {
             let dst_in_stage = temp_dir.join(&pe.rel);
             let res = match &pe.kind {
@@ -3360,12 +3959,16 @@ fn restore_payload_safe(
                     is_dir_link,
                 } => recreate_link(&dst_in_stage, target, *is_junction, *is_dir_link),
                 TreeEntryKind::EmptyDir => {
-                    let r = std::fs::create_dir_all(&dst_in_stage)
+                    let r = std::fs::create_dir_all(&win32_fs_path(&dst_in_stage))
                         .map_err(|e| format!("create dir '{}': {}", dst_in_stage.display(), e));
-                    if r.is_ok() {
-                        if let Some(a) = get_settable_attrs(&pe.abs) {
-                            set_file_attrs(&dst_in_stage, a);
-                        }
+                    if r.is_ok() && known_dir_keys.insert(pe.key.clone()) {
+                        let m = read_meta(&pe.abs);
+                        dir_meta.push(DeferredDirMeta {
+                            rel: pe.rel.clone(),
+                            mtime: m.mtime,
+                            ctime: m.ctime,
+                            attrs: m.attrs,
+                        });
                     }
                     r
                 }
@@ -3375,8 +3978,30 @@ fn restore_payload_safe(
                 rollback_new_br(&created_br);
                 return fail(format!("could not keep PC file '{}': {}", pe.rel.display(), e));
             }
+            // Preserve marks/dates on any PC-only ancestor folders created for this kept item.
+            let mut cur_rel = pe.rel.parent();
+            while let Some(d_rel) = cur_rel {
+                if d_rel.as_os_str().is_empty() {
+                    break;
+                }
+                let dk = norm_rel_key(d_rel);
+                if known_dir_keys.insert(dk) {
+                    let m = read_meta(&dest.join(d_rel));
+                    dir_meta.push(DeferredDirMeta {
+                        rel: d_rel.to_path_buf(),
+                        mtime: m.mtime,
+                        ctime: m.ctime,
+                        attrs: m.attrs,
+                    });
+                }
+                cur_rel = d_rel.parent();
+            }
         }
     }
+
+    // Apply all folder marks and dates LAST (deepest-first, after all files and PC-only
+    // items are in place inside `temp_dir`). Rule 8: failures are logged, never fatal.
+    apply_deferred_dir_meta(&temp_dir, &dir_meta);
 
     // Step 6: atomic swap `dest` <-> `temp_dir`.
     // Unique bak name per swap — NEVER overwrites or blindly deletes an existing bak.
@@ -3414,8 +4039,11 @@ fn restore_payload_safe(
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
-        let pre_attrs = orig_dest_attrs.unwrap_or(0) & !FILE_ATTRIBUTE_READONLY;
-        set_file_attrs(&temp_dir, pre_attrs);
+        let pre_attrs = orig_dest_meta
+            .and_then(|m| m.attrs)
+            .unwrap_or(0)
+            & !FILE_ATTRIBUTE_READONLY;
+        let _ = set_file_attrs(&temp_dir, pre_attrs);
     }
 
     if dest.exists() && std::fs::rename(dest, &backup_name).is_err() {
@@ -3438,12 +4066,15 @@ fn restore_payload_safe(
         return fail(format!("swap failed: {}", e));
     }
 
-    // Restore original folder read-only bit if the folder had it (e.g. customized Windows folders).
+    // Restore original destination folder's creation date and read-only bit if it existed before.
     #[cfg(windows)]
-    if let Some(attrs) = orig_dest_attrs {
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
-        if attrs & FILE_ATTRIBUTE_READONLY != 0 {
-            set_file_attrs(dest, attrs);
+    if let Some(meta) = orig_dest_meta {
+        if let Err(e) = apply_dir_meta_path(dest, 0, meta.ctime, meta.attrs) {
+            crate::synclog::write(&format!(
+                "  [META-WARN] could not restore root folder marks/dates for '{}': {}",
+                dest.display(),
+                e
+            ));
         }
     }
 
