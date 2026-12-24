@@ -7,7 +7,7 @@ copy the new picture to tests/robot/pictures.
 #>
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
 Add-Type @'
-using System; using System.Runtime.InteropServices;
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
 public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
@@ -20,6 +20,40 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, int data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+    delegate bool Each(IntPtr h, IntPtr extra);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr extra);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Each each, IntPtr extra);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint process);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int size);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint what, IntPtr size, StringBuilder text);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint what, IntPtr zero, string text);
+
+    // A question of Windows, or one part of it: a button, a text or a box.
+    public class Part { public IntPtr Handle; public string Kind, Text; public int Id; }
+
+    static Part Read(IntPtr h) {
+        var kind = new StringBuilder(100); GetClassName(h, kind, 100);
+        var text = new StringBuilder(9000); SendMessage(h, 0x0D, (IntPtr)9000, text);
+        return new Part { Handle = h, Kind = kind.ToString(), Text = text.ToString(), Id = GetDlgCtrlID(h) };
+    }
+    public static List<Part> Questions(int process) {
+        var found = new List<Part>();
+        EnumWindows((h, _) => {
+            uint owner; GetWindowThreadProcessId(h, out owner);
+            if (owner == process && IsWindowVisible(h)) { var part = Read(h); if (part.Kind == "#32770") found.Add(part); }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static List<Part> Parts(IntPtr question) {
+        var found = new List<Part>();
+        EnumChildWindows(question, (h, _) => { found.Add(Read(h)); return true; }, IntPtr.Zero);
+        return found;
+    }
+    public static void Write(IntPtr box, string text) { SendMessage(box, 0x0C, IntPtr.Zero, text); }
 
     // Counts the pixels that are clearly different, and paints them red in `b`.
     public static int Different(byte[] a, byte[] b) {
@@ -68,7 +102,7 @@ function Get-Situation {
         $graphics.CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $picture.Size)
         $picture.Save("$Results\problem-$(Get-Date -Format HHmmss).png")
         $graphics.Dispose(); $picture.Dispose()
-        $questions = @(Get-Dialogs | ForEach-Object { "[$($_.Current.Name)] $(Get-DialogText $_)" })
+        $questions = @([Win]::Questions($script:app.Id) | ForEach-Object { "[$($_.Text)] $(Get-DialogText $_)" })
         "Open questions: $($questions -join ' ; '). The window shows: $((Get-Shown).Name -join ' | ')"
     } catch { "The window cannot be read: $($_.Exception.Message)" }
 }
@@ -90,8 +124,12 @@ function Use-OpenWindow {
     Need (-not $script:app.HasExited) "The app closed by itself, exit code $($script:app.ExitCode)"
     [Win]::SetWindowPos($script:window, 0, 60, 20, 0, 0, 5) | Out-Null    # move it, keep its size
     Wait-For { Find-Text 'Protect Folder' } 'The window does not show its buttons' 30 | Out-Null
+    Show-InFront
+}
+
+function Show-InFront {
     $area = Get-Area
-    Press-Mouse ($area.X + 200) ($area.Y - 12)    # the title bar, so the window is in front
+    Press-Mouse ($area.X + 200) ($area.Y - 12)    # the title bar
 }
 
 function Press-X { [Win]::PostMessage($script:window, 0x10, 0, 0) | Out-Null }
@@ -172,42 +210,36 @@ function Write-Box([string]$text) {
 
 # ==================== QUESTIONS AND FILE WINDOWS OF WINDOWS ====================
 
-function Get-Dialogs {
-    $ofApp = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $script:app.Id)
-    foreach ($dialog in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $ofApp)) {
-        if ($dialog.Current.NativeWindowHandle -ne $script:window -and $dialog.Current.ClassName -eq '#32770') { $dialog }
-    }
+function Get-DialogText($question) {
+    ([Win]::Parts($question.Handle) | Where-Object Kind -eq 'Static').Text -join ' ' -replace '\s+', ' '
 }
 
-function Get-Parts($dialog, [string[]]$kinds) {
-    foreach ($part in $dialog.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) {
-        if (($part.Current.ControlType.ProgrammaticName -replace '^ControlType\.') -in $kinds) { $part }
-    }
+function Wait-ForDialog([string]$title) {
+    Wait-For { [Win]::Questions($script:app.Id) | Where-Object Text -eq $title | Select-Object -First 1 } "The message '$title' did not come"
 }
 
-function Get-DialogText($dialog) { (Get-Parts $dialog 'Text').Current.Name -join ' ' -replace '\s+', ' ' }
-
-function Press-DialogButton($dialog, $button) {
-    $handle = [IntPtr]$dialog.Current.NativeWindowHandle
-    $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Wait-For { -not [Win]::IsWindow($handle) } 'The question stays open' | Out-Null
+function Press-DialogButton($question, $button) {
+    [Win]::PostMessage($question.Handle, 0x111, $button.Id, $button.Handle) | Out-Null
+    Wait-For { -not [Win]::IsWindow($question.Handle) } "'$($question.Text)' stays open" | Out-Null
 }
 
 # Waits for a question or message with this title, checks its text and presses a button.
 function Answer([string]$title, [string]$button, [string]$expected = '*') {
-    $dialog = Wait-For { Get-Dialogs | Where-Object { $_.Current.Name -eq $title } | Select-Object -First 1 } "The message '$title' did not come"
-    $text = Get-DialogText $dialog
+    $question = Wait-ForDialog $title
+    $found = Wait-For { [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Button' -and $_.Text.Replace('&', '') -eq $button } | Select-Object -First 1 } "'$title' has no button '$button'"
+    $text = Get-DialogText $question
     Need ($text -like $expected) "'$title' says: $text"
-    Press-DialogButton $dialog (Wait-For { Get-Parts $dialog 'Button' | Where-Object { $_.Current.Name -eq $button } | Select-Object -First 1 } "'$title' has no button '$button'")
+    Press-DialogButton $question $found
 }
 
 # Chooses a file or folder in the normal window of Windows.
 function Choose-Path([string]$title, [string]$path) {
-    $dialog = Wait-For { Get-Dialogs | Where-Object { $_.Current.Name -eq $title } | Select-Object -First 1 } "The window '$title' did not come"
-    $box = Wait-For { Get-Parts $dialog 'Edit' | Where-Object { $_.Current.AutomationId -in '1001', '1148', '1152' } | Select-Object -First 1 } "'$title' has no box for the name"
-    Start-Sleep 1    # Windows writes its own proposal into the box first
-    $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($path)
-    Press-DialogButton $dialog (Get-Parts $dialog 'Button', 'SplitButton' | Where-Object { $_.Current.AutomationId -eq '1' } | Select-Object -First 1)
+    $question = Wait-ForDialog $title
+    Start-Sleep 2    # Windows fills the window and writes its own proposal first
+    # The only box for a name. The search box and the address are of another kind
+    $box = Wait-For { [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Edit' -and $_.Id -in 1001, 1148, 1152 } | Select-Object -First 1 } "'$title' has no box for the name, only: $(([Win]::Parts($question.Handle) | ForEach-Object { "$($_.Kind) $($_.Id)" }) -join ', ')"
+    [Win]::Write($box.Handle, $path)
+    Press-DialogButton $question ([Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Button' -and $_.Id -eq 1 } | Select-Object -First 1)
 }
 
 # ==================== PICTURES ====================

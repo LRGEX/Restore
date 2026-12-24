@@ -491,6 +491,7 @@ Test 'Every part of the window looks as approved' {
         foreach ($i in 1..5) {
             foreach ($how in 6, 9) { [Win]::ShowWindow($script:window, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
         }
+        Show-InFront
         Look 'main'
         Need-Looks 8
     } finally { Close-Window; $script:looks.Clear() }
@@ -655,7 +656,31 @@ Test 'Unlink from Windows, and the first setup by hand' {
         Need ((Get-Protected) -eq $before) 'The list is different afterwards'
         Need-Same $backups (Get-Backups) 'the backups'
         Need-OneOfEverything
-    } finally { Close-Window }
+    } finally {
+        Close-Window
+        if (-not (Get-ItemProperty $homeKey -ErrorAction SilentlyContinue).HomePath) { Good init $cloud --direct --yes | Out-Null }
+    }
+}
+
+Test 'A backup folder of a newer version is never changed' {
+    $good = [IO.File]::ReadAllText($list)
+    $newer = $good -replace '"Format": \d+', '"Format": 99'
+    Need ($newer -ne $good) 'There is no format number in the list'
+    $backups = Get-Backups
+    try {
+        [IO.File]::WriteAllText($list, $newer)
+        foreach ($command in @('sync'), @('add', "$data\Saves"), @('config', 'set', 'max-versions', '5')) {
+            $r = Lr-Run @command
+            Need ($r.Code -eq 1 -and $r.Text -like '*newer version*') $r.Short
+        }
+        $script:app = Start-Process "$cloud\$exeName" -PassThru
+        Answer 'Folder List Unreadable' 'OK' '*newer version*Please update*'
+        Use-OpenWindow
+        Need (@(Get-Shown).Name -like '*from a newer version*') 'The green bar does not say it'
+        Need ([IO.File]::ReadAllText($list) -eq $newer) 'The list was changed'
+        Need-Same $backups (Get-Backups) 'the backups'
+        'it stopped, changed nothing, and asked for an update'
+    } finally { Close-Window; [IO.File]::WriteAllText($list, $good) }
 }
 
 # ==================== REMOVE AND INSTALL AGAIN ====================

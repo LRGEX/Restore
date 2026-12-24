@@ -113,7 +113,7 @@ pub(crate) fn evaluate_health(task_registered: bool, task_is_running: bool) -> H
     if cfg.unread {
         return HealthResult {
             status: "RED".into(),
-            label: "⚠ Folder list can't be read — nothing changed".into(),
+            label: crate::config::unread_label().into(),
             reason: String::new(),
         };
     }

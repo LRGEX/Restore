@@ -794,6 +794,11 @@ fn fmt_dur(secs: f64) -> String {
 /// Native Windows Yes/No confirmation dialog with **No** as the default button
 /// (`MB_DEFBUTTON2`) so pressing Enter never accidentally starts a new list.
 fn confirm_start_new_list() -> bool {
+    // A list of a newer app is not damaged, so there is nothing to ask
+    if config::list_is_newer() {
+        show_unread_list_dialog();
+        return false;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -828,7 +833,7 @@ fn confirm_start_new_list() -> bool {
 fn show_unread_list_dialog() {
     rfd::MessageDialog::new()
         .set_title("Folder List Unreadable")
-        .set_description(config::UNREAD_CONFIG_MSG)
+        .set_description(config::unread_msg())
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
 }
@@ -2108,7 +2113,7 @@ pub fn run() {
                 last_cfg_state = Some(state);
                 refresh_folders(&a);
                 if state.0 {
-                    let text: slint::SharedString = " ⚠ Folder list can't be read — nothing changed ".into();
+                    let text: slint::SharedString = format!(" {} ", config::unread_label()).into();
                     let red = slint::Color::from_rgb_u8(200, 30, 30);
                     *cache.lock().unwrap() = (text.clone(), red);
                     a.set_health_text(text);
