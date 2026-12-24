@@ -26,7 +26,7 @@
 ### Safer backups
 - When the folder list file gets damaged, the newest folder is not lost any more. The spare copy was always one change behind, now it is up to date
 - The folder list is never saved over when it could not be read (for example while the cloud drive is offline)
-- A backup folder written by a newer version of LRGEX Restore is never changed — the app asks you to update first
+- If a future version of LRGEX Restore uses a newer backup list format, this version never changes that backup folder — it stops and asks you to update first
 - Moving to a new PC with your old Windows disk plugged in keeps Windows-drive folders on the new Windows drive instead of following the old disk
 - A folder that waits for a locked backup is shown honestly, and turns the light red after 1 day
 - Moving saves to a new account number after a restore is all or nothing, and a failure is never shown as done

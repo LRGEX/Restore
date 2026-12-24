@@ -9,7 +9,7 @@ Your Windows folders. Remembered.
 
 **Automatic folder backup, versioning, and restore after a Windows reinstall.**
 
-**Portable • Open Source • GPL-3.0 Licensed**
+**Windows Installer & Portable • Open Source • GPL-3.0 Licensed**
 
 
 
@@ -60,7 +60,7 @@ Hours of progress and years of customization disappear because Windows doesn't p
 - **Automatic synchronization** — changes are backed up in the background.
 - **Built-in version history** — restore previous snapshots whenever you need them.
 - **Automatic restore** — after reinstalling Windows, missing folders are restored to their original paths.
-- **Portable** — a single 17 MB executable. No installer. No dependencies.
+- **Installer or portable** — use the Windows installer (`LRGEXRestore-Setup.exe`) for shortcuts and `lr` in PATH, or the standalone portable `LRGEXRestore.exe` with no dependencies.
 
 ---
 
@@ -118,9 +118,9 @@ Always put paths in quotes. Scripts can add `--json` for clean output and `--yes
 
 ## Installation
 
-1. Download `LRGEXRestore.exe`
-2. Run it — pick a **home folder** inside your cloud service (OneDrive, Google Drive, etc.) so your files survive a format. Local folder works too, but won't survive a format.
-3. Open the app from the home folder
+1. Download and run **`LRGEXRestore-Setup.exe`** (Windows installer — adds Desktop/Start Menu shortcuts and `lr` to PATH), or download the standalone portable **`LRGEXRestore.exe`**
+2. Run it — pick a **backup folder** inside your cloud service (OneDrive, Google Drive, etc.) so your files survive a format. A local folder works too, but won't survive a format.
+3. The app opens from your backup folder automatically (or launch it anytime from your Desktop or Start Menu shortcut)
 4. Right-click any folder you want to protect — select **"Add to LRGEX Restore"** (menu is enabled automatically; toggle via Tools → Right-Click Sync)
 
 Your folders are now backed up automatically on your sync schedule.
@@ -148,9 +148,9 @@ The files come from your backup, not from the old disk:
 
 > **Tip:** Update to **v1.8.0** before moving to a new PC. Earlier versions (up to v1.7.5) could follow a Windows-drive folder onto the old Windows disk when it was plugged in.
 >
-> **If a folder already shows the drive letter of the old disk:**
-> - To keep your existing backup and version history, unplug the old disk so the old path is missing, create the target folder on the Windows drive if it does not exist yet, and use **Tools → Repair Missing Folders…** to point it back to the Windows drive (or run `lr repair "<old path>" "<new path>"` without unplugging) — then press **Restore Now**.
-> - If your saves are already on the new Windows drive and you only want to start a fresh backup there, you can click **Stop Protecting**, answer **No** to deleting the backup, and protect the folder on the Windows drive again (note that this starts a new backup rather than linking to the old-disk backup).
+> **If a folder already shows the letter of the old disk:**
+> - **To keep your old backup and version history:** unplug the old disk, create the target folder on the Windows drive if needed, and use **Tools → Repair Missing Folders…** (or run `lr repair "<old path>" "<new path>"`). Press **Restore Now** only if the folder on the Windows drive has no newer files you want to keep — restoring replaces the whole folder.
+> - **If your newer files are already on the Windows drive:** click **Stop Protecting**, answer **No** to deleting the backup, and protect the folder on the Windows drive again (this starts a fresh backup there).
 
 ---
 

@@ -1002,16 +1002,6 @@ pub fn run() -> Option<std::path::PathBuf> {
     app.set_health_color(init_health_color);
     update_rc_label(&app);
 
-    // First launch from home: auto-enable right-click (flag set by setup_home).
-    let rc_flag = config::data_dir().join("enable-rc");
-    if rc_flag.exists() {
-        let _ = std::fs::remove_file(&rc_flag);
-        if !is_rightclick_enabled() {
-            toggle_rightclick(true);
-            update_rc_label(&app);
-        }
-    }
-
     // --- Browse ---
     // Runs on background thread to avoid rfd dialogs appearing behind Slint window
     {
@@ -2446,52 +2436,90 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
 
-    let picked = rfd::FileDialog::new()
+    let mut current_pick = rfd::FileDialog::new()
         .set_title("Select destination folder")
         .pick_folder();
+    let mut is_custom_pick = false;
 
-    if let Some(picked) = picked {
-        // Reuse the same existing-home detection as `lr init` so picking an
-        // existing backup folder (or its parent containing `LRGEX-Restore`)
-        // reconnects immediately instead of asking to create a nested subfolder.
-        let (home, reconnected) = if let Some(existing) = ops::detect_existing_home(&picked) {
-            (existing, true)
-        } else {
-            // v1.7.1: ask HOW to use the picked folder.
-            // Yes    = create a dedicated "LRGEX-Restore" subfolder (clean isolation)
-            // No     = use the folder directly (scaffold in its root)
-            // Cancel = user wants a CUSTOM name: they create+pick the folder themselves
-            let choice = rfd::MessageDialog::new()
-                .set_title("How to use this folder?")
-                .set_description(&format!(
-                    "You picked:\n{}\n\nYES — Create a dedicated 'LRGEX-Restore' subfolder here (recommended: everything stays isolated in one place).\n\nNO — Use this folder directly. The app, backups, and settings will be created in its root, alongside anything already inside it.\n\nCANCEL — Use a differently-named folder: create it yourself, then pick it.",
-                    picked.display()))
-                .set_buttons(rfd::MessageButtons::YesNoCancel)
-                .show();
-
-            match choice {
-                rfd::MessageDialogResult::Yes => (picked.join("LRGEX-Restore"), false),
-                rfd::MessageDialogResult::No => (picked, false),
-                _ => {
-                    // Custom name: user creates the folder, picks it (still check for existing home)
-                    match rfd::FileDialog::new()
-                        .set_title("Pick your folder (create it first if needed)")
-                        .pick_folder()
-                    {
-                        Some(f) => {
-                            if let Some(existing) = ops::detect_existing_home(&f) {
-                                (existing, true)
-                            } else {
-                                (f, false)
-                            }
-                        }
-                        None => return None, // cancelled setup entirely
-                    }
-                }
-            }
+    let (home, reconnected) = loop {
+        let Some(picked) = current_pick else {
+            return None;
         };
 
-        if let Ok(exe) = std::env::current_exe() {
+        // 1. Direct hit or LRGEX-Restore subfolder: connect immediately without asking.
+        if let Some(existing) = ops::detect_existing_home(&picked) {
+            break (existing, true);
+        }
+
+        // 2. Search up to 3 levels below `picked` for existing homes with any name.
+        let found = ops::find_existing_homes_below(&picked);
+        if found.len() == 1 {
+            let candidate = &found[0];
+            let use_found = rfd::MessageDialog::new()
+                .set_title("Found your backup folder")
+                .set_description(&format!(
+                    "Found your backup folder:\n{}\n\nUse it?",
+                    candidate.display()
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes;
+            if use_found {
+                break (candidate.clone(), true);
+            }
+        } else if found.len() > 1 {
+            let list = found
+                .iter()
+                .map(|p| format!("• {}", p.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            rfd::MessageDialog::new()
+                .set_title("Multiple backup folders found")
+                .set_description(&format!(
+                    "More than one backup folder was found inside:\n{}\n\n{}\n\nPlease pick the right one.",
+                    picked.display(),
+                    list
+                ))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            current_pick = rfd::FileDialog::new()
+                .set_title("Pick your backup folder")
+                .set_directory(&picked)
+                .pick_folder();
+            continue;
+        }
+
+        // After CANCEL, the user already chose their custom-named folder — use it directly.
+        if is_custom_pick {
+            break (picked, false);
+        }
+
+        // v1.7.1: ask HOW to use the picked folder.
+        // Yes    = create a dedicated "LRGEX-Restore" subfolder (clean isolation)
+        // No     = use the folder directly (scaffold in its root)
+        // Cancel = user wants a CUSTOM name: they create+pick the folder themselves
+        let choice = rfd::MessageDialog::new()
+            .set_title("How to use this folder?")
+            .set_description(&format!(
+                "You picked:\n{}\n\nYES — Create a dedicated 'LRGEX-Restore' subfolder here (recommended: everything stays isolated in one place).\n\nNO — Use this folder directly. The app, backups, and settings will be created in its root, alongside anything already inside it.\n\nCANCEL — Use a differently-named folder: create it yourself, then pick it.",
+                picked.display()))
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show();
+
+        match choice {
+            rfd::MessageDialogResult::Yes => break (picked.join("LRGEX-Restore"), false),
+            rfd::MessageDialogResult::No => break (picked, false),
+            _ => {
+                // Custom name: user creates the folder, picks it (runs the same home checks)
+                current_pick = rfd::FileDialog::new()
+                    .set_title("Pick your folder (create it first if needed)")
+                    .pick_folder();
+                is_custom_pick = true;
+            }
+        }
+    };
+
+    if let Ok(exe) = std::env::current_exe() {
             let dest = home.join("LRGEXRestore.exe");
             let home_existed = home.exists();
 
@@ -2650,7 +2678,6 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
                 .show();
 
             return Some(dest);
-        }
     }
     None
 }

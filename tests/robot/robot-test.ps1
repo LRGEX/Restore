@@ -790,6 +790,33 @@ Test 'First setup on an empty folder asks, creates LRGEX-Restore, and reconnects
     }
 }
 
+Test 'First setup finds the backup folder below a picked parent folder' {
+    $before = Get-Protected; $backups = Get-Backups
+    try {
+        Open-Window
+        Press-Tool 'Unlink from Windows...'; Write-Box 'yes'; Press 'OK'; Answer 'Unlinked' 'OK'
+        Need ($script:app.WaitForExit(10000)) 'The app still runs after the unlink'
+        Wait-For { -not (Test-Path $menuKey) -and -not (Get-ScheduledTask $taskName -ErrorAction SilentlyContinue) } 'The schedule or the right-click entry is still there' 30 | Out-Null
+
+        $script:app = Start-Process "$userApp\$exeName" -PassThru
+        Answer 'First Run Setup' 'OK'
+        Choose-Path 'Select destination folder' $work
+        Answer 'Found your backup folder' 'Yes' "*$cloud*"
+        Answer 'Setup Complete' 'OK' "*found and connected*$cloud*"
+        $script:app = Wait-For { Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) | Where-Object Path -eq "$cloud\$exeName" } 'The app did not start from the found backup folder'
+        Use-OpenWindow
+        Wait-For { Find-Text "✓ $($protected.Count) folders protected" } 'The folders are not in the window' | Out-Null
+        Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+        Need-Same $backups (Get-Backups) 'the backups'
+        Need-OneOfEverything
+    } finally {
+        Close-Window
+        if ((Get-ItemProperty $homeKey -ErrorAction SilentlyContinue).HomePath -ne $cloud) {
+            Good init $cloud --direct --yes | Out-Null
+        }
+    }
+}
+
 Test 'A backup folder of a newer version is never changed' {
     $good = [IO.File]::ReadAllText($list)
     $newer = $good -replace '"Format": \d+', '"Format": 99'

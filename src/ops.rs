@@ -2414,6 +2414,87 @@ pub fn detect_existing_home(picked: &Path) -> Option<PathBuf> {
     None
 }
 
+const MAX_HOME_SEARCH_DEPTH: usize = 3;
+const MAX_HOME_SEARCH_DIRS: usize = 2_000;
+const MAX_HOME_SEARCH_MS: u64 = 1_500;
+
+/// Read-only breadth-first search below `root` for existing LRGEX Restore homes
+/// (any folder name matching `is_existing_home`).
+/// - Searches at most 3 levels deep below `root` (depth 1..=3).
+/// - Bounded by folder count and wall-clock time so huge folders never freeze setup.
+/// - Never descends into a home once found (so a nested home is never a second hit).
+/// - Never follows symbolic links or directory junctions, while still descending
+///   into cloud-drive reparse-point folders (OneDrive, iCloud, etc., where
+///   `FileType::is_symlink()` is `false` and `FileType::is_dir()` is `true`).
+pub fn find_existing_homes_below(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() || is_existing_home(root) {
+        return Vec::new();
+    }
+
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(MAX_HOME_SEARCH_MS);
+    let mut visited_dirs: usize = 0;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= MAX_HOME_SEARCH_DEPTH {
+            continue;
+        }
+        if visited_dirs >= MAX_HOME_SEARCH_DIRS || std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in rd.flatten() {
+            if visited_dirs >= MAX_HOME_SEARCH_DIRS || std::time::Instant::now() >= deadline {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".lrgex")
+            {
+                continue;
+            }
+            subdirs.push(entry.path());
+        }
+        subdirs.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
+
+        for sub in subdirs {
+            if visited_dirs >= MAX_HOME_SEARCH_DIRS || std::time::Instant::now() >= deadline {
+                break;
+            }
+            visited_dirs += 1;
+            if is_existing_home(&sub) {
+                if !found
+                    .iter()
+                    .any(|p| config::same_path(&p.to_string_lossy(), &sub.to_string_lossy()))
+                {
+                    found.push(sub);
+                }
+                continue;
+            }
+            if depth + 1 < MAX_HOME_SEARCH_DEPTH {
+                queue.push_back((sub, depth + 1));
+            }
+        }
+    }
+
+    found
+}
+
 /// Parse `(major, minor, patch, 0)` from this crate's `CARGO_PKG_VERSION`.
 pub fn current_app_version() -> (u16, u16, u16, u16) {
     let mut parts = env!("CARGO_PKG_VERSION")
@@ -6391,5 +6472,104 @@ mod tests {
         std::fs::write(&cfg_path, newer).unwrap();
         assert!(!mark_is_game_flags(&[other_dir.to_string_lossy().to_string()]));
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), newer);
+    }
+
+    #[test]
+    fn test_find_existing_homes_below_depth_multiple_nested_and_links() {
+        let th = TempHome::new("find_homes_below");
+        let make_home = |dir: &Path| {
+            std::fs::create_dir_all(dir.join(".lrgex")).unwrap();
+            std::fs::write(dir.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        };
+
+        // 1. None found in an ordinary folder tree.
+        let none_root = th.sources.join("NoneRoot");
+        std::fs::create_dir_all(none_root.join("Docs").join("Notes")).unwrap();
+        assert!(find_existing_homes_below(&none_root).is_empty());
+
+        // 2. Deeper home with a custom name (depth 2 and depth 3) -> found!
+        let deep_root = th.sources.join("OneDriveRoot");
+        let custom_home = deep_root.join("Backups").join("MySaveVault");
+        make_home(&custom_home);
+        let found = find_existing_homes_below(&deep_root);
+        assert_eq!(found.len(), 1, "expected 1 deeper home, got {:?}", found);
+        assert!(config::same_path(
+            &found[0].to_string_lossy(),
+            &custom_home.to_string_lossy()
+        ));
+
+        // 3. Two homes under the same parent -> both found.
+        let two_root = th.sources.join("TwoHomesRoot");
+        let h1 = two_root.join("Alpha").join("VaultOne");
+        let h2 = two_root.join("Beta").join("Nested").join("VaultTwo"); // depth 3
+        make_home(&h1);
+        make_home(&h2);
+        let found_two = find_existing_homes_below(&two_root);
+        assert_eq!(found_two.len(), 2, "expected 2 homes, got {:?}", found_two);
+        assert!(found_two
+            .iter()
+            .any(|p| config::same_path(&p.to_string_lossy(), &h1.to_string_lossy())));
+        assert!(found_two
+            .iter()
+            .any(|p| config::same_path(&p.to_string_lossy(), &h2.to_string_lossy())));
+
+        // 4. Level limit: depth 3 is found, depth 4 is NOT found.
+        let depth_root = th.sources.join("DepthLimitRoot");
+        let depth3 = depth_root.join("L1").join("L2").join("Depth3Home");
+        let depth4 = depth_root.join("A1").join("A2").join("A3").join("Depth4Home");
+        make_home(&depth3);
+        make_home(&depth4);
+        let found_depth = find_existing_homes_below(&depth_root);
+        assert_eq!(found_depth.len(), 1, "only depth 3 must be found, got {:?}", found_depth);
+        assert!(config::same_path(
+            &found_depth[0].to_string_lossy(),
+            &depth3.to_string_lossy()
+        ));
+
+        // 5. A home inside a home must NOT be reported as a second home.
+        let nested_root = th.sources.join("NestedHomeRoot");
+        let outer = nested_root.join("OldBackupFolder");
+        let inner = outer.join("LRGEX-Restore");
+        make_home(&outer);
+        make_home(&inner);
+        let found_nested = find_existing_homes_below(&nested_root);
+        assert_eq!(
+            found_nested.len(),
+            1,
+            "nested home inside a home must not count as a second hit: {:?}",
+            found_nested
+        );
+        assert!(config::same_path(
+            &found_nested[0].to_string_lossy(),
+            &outer.to_string_lossy()
+        ));
+        // Calling directly on a home also never descends into it.
+        assert!(find_existing_homes_below(&outer).is_empty());
+
+        // 6. Symbolic link / directory junction is NOT followed.
+        #[cfg(windows)]
+        {
+            let ext_home = th.sources.join("ExternalTargetHome");
+            make_home(&ext_home);
+            let link_root = th.sources.join("LinkRoot");
+            std::fs::create_dir_all(&link_root).unwrap();
+            let junction = link_root.join("LinkedVault");
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &ext_home.to_string_lossy(),
+                ])
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J must succeed");
+            assert!(
+                find_existing_homes_below(&link_root).is_empty(),
+                "directory junction must never be followed"
+            );
+            let _ = std::fs::remove_dir(&junction);
+        }
     }
 }
