@@ -774,14 +774,14 @@ pub(crate) fn evaluate_health_detailed(
     if cfg.unread {
         return mk("RED", crate::config::unread_label().into());
     }
-    if !task_registered {
-        return mk("RED", "Protection off • will resume on next launch".into());
-    }
-    if task_is_running {
-        return mk("AMBER", "Protecting your folders…".into());
-    }
     let total = cfg.junctions.len();
     if total == 0 {
+        if !task_registered {
+            return mk("RED", "Protection off • will resume on next launch".into());
+        }
+        if task_is_running {
+            return mk("AMBER", "Protecting your folders…".into());
+        }
         return mk("GREEN", "Ready — add a folder to start backing up".into());
     }
 
@@ -836,6 +836,32 @@ pub(crate) fn evaluate_health_detailed(
                 pending_problems.push(summary);
             }
         }
+    }
+
+    // Even when the scheduled task is missing or currently running, keep
+    // `overdue_problems` and `pending_problems` populated so `lr status` and
+    // Backup Health Check always report every folder problem truthfully.
+    if !task_registered {
+        return HealthEvaluation {
+            status: "RED".into(),
+            label: "Protection off • will resume on next launch".into(),
+            reason: String::new(),
+            limit_secs,
+            stale_backup: false,
+            overdue_problems,
+            pending_problems,
+        };
+    }
+    if task_is_running {
+        return HealthEvaluation {
+            status: "AMBER".into(),
+            label: "Protecting your folders…".into(),
+            reason: String::new(),
+            limit_secs,
+            stale_backup: false,
+            overdue_problems,
+            pending_problems,
+        };
     }
 
     // Determine this PC's last good backup timestamp.
