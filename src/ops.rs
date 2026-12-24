@@ -8916,4 +8916,315 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_backup_false_versions_cleanup_snapshot_copy_verify_and_unpack_truncation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fn read_arch_text(arch: &Path, name: &str) -> String {
+            let f = std::fs::File::open(arch).unwrap();
+            let dec = zstd::Decoder::new(f).unwrap();
+            let mut tar = tar::Archive::new(dec);
+            for e in tar.entries().unwrap() {
+                let mut e = e.unwrap();
+                if e.header().entry_type().is_file()
+                    && e.path().unwrap().to_string_lossy().replace('\\', "/") == name
+                {
+                    let mut s = String::new();
+                    std::io::Read::read_to_string(&mut e, &mut s).unwrap();
+                    return s;
+                }
+            }
+            panic!("missing '{}' in {}", name, arch.display());
+        }
+
+        let th = TempHome::new("backup_hardening_all");
+        let src = th.sources.join("HardenedApp");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        add_folder_config(&src_str, true, false).unwrap();
+
+        let backup_file = config::backup_file_for(&src_str);
+        let backup_dir = config::backup_dir_for(&src_str);
+        let versions_dir = config::trash_path_for(&src_str);
+        let key = config::pair_key(&src_str);
+
+        // 1. Seed v1 -> v2, then simulate pre-fix Bug A damage: two false versions
+        //    hard-linked directly to the current live backup (v2), PLUS one genuine older
+        //    version (v1, distinct inode) and one Before restore snapshot (must never be touched!).
+        std::fs::write(src.join("save.txt"), b"genuine-v1").unwrap();
+        assert!(sync::sync_pair_to_cloud(&src_str, &[], 10, false).0);
+        std::fs::write(src.join("save.txt"), b"live-v2").unwrap();
+        assert!(sync::sync_pair_to_cloud(&src_str, &[], 10, false).0);
+
+        let genuine_v1_dir = list_versions_for_source(&src_str)[0].path.clone();
+        let false_dir_1 = versions_dir.join("20260101_100000");
+        let false_dir_2 = versions_dir.join("20260102_100000");
+        std::fs::create_dir_all(&false_dir_1).unwrap();
+        std::fs::create_dir_all(&false_dir_2).unwrap();
+        std::fs::hard_link(&backup_file, false_dir_1.join(format!("{}.tar.zst", key))).unwrap();
+        std::fs::hard_link(&backup_file, false_dir_2.join(format!("{}.tar.zst", key))).unwrap();
+
+        let br_dir = versions_dir.join("before_restore_20260101_090000");
+        std::fs::create_dir_all(&br_dir).unwrap();
+        std::fs::write(br_dir.join("meta.json"), "{\"kind\":\"before_restore\",\"created\":\"2026-01-01 09:00:00\",\"file_count\":1,\"replace_whole\":false}").unwrap();
+
+        // Next backup (v3) must clean up BOTH false hard-linked versions while keeping genuine v1,
+        // Before restore, and the newly created honest v2 snapshot!
+        std::fs::write(src.join("save.txt"), b"live-v3").unwrap();
+        let (ok, msg) = sync::sync_pair_to_cloud(&src_str, &[], 10, false);
+        assert!(ok, "v3 backup failed: {}", msg);
+        assert!(!false_dir_1.exists(), "false hard-linked version 1 must be removed");
+        assert!(!false_dir_2.exists(), "false hard-linked version 2 must be removed");
+        assert!(genuine_v1_dir.exists(), "genuine v1 version must stay untouched");
+        assert!(br_dir.exists(), "Before restore snapshot must never be removed");
+        assert_eq!(read_arch_text(&backup_file, "save.txt"), "live-v3");
+
+        // 2. Snapshot failure must abort BEFORE swapping backup_file and leave no .tmp behind.
+        std::fs::write(src.join("save.txt"), b"live-v4-blocked-snap").unwrap();
+        sync::set_test_fail_snapshot(true);
+        let (ok_sf, _) = sync::sync_pair_to_cloud(&src_str, &[], 10, false);
+        sync::set_test_fail_snapshot(false);
+        assert!(!ok_sf, "backup must fail when version snapshot cannot be created");
+        assert_eq!(read_arch_text(&backup_file, "save.txt"), "live-v3");
+        for e in std::fs::read_dir(&backup_dir).unwrap().flatten() {
+            assert!(!e.file_name().to_string_lossy().ends_with(".tmp"), "no .tmp left after snap failure");
+        }
+
+        // 3. Verification failure before swap must keep old backup & versions untouched.
+        sync::set_test_corrupt_temp_before_verify(true);
+        let (ok_vf, msg_vf) = sync::sync_pair_to_cloud(&src_str, &[], 10, false);
+        sync::set_test_corrupt_temp_before_verify(false);
+        assert!(!ok_vf, "corrupt temp archive must fail verification");
+        assert!(msg_vf.contains("verification"), "unexpected verify msg: {}", msg_vf);
+        assert_eq!(read_arch_text(&backup_file, "save.txt"), "live-v3");
+
+        // 4. Snapshot copy fallback (virtual drive without hard links) succeeds cleanly.
+        sync::set_test_force_snapshot_copy(true);
+        let (ok_cp, msg_cp) = sync::sync_pair_to_cloud(&src_str, &[], 10, false);
+        sync::set_test_force_snapshot_copy(false);
+        assert!(ok_cp, "snapshot copy fallback failed: {}", msg_cp);
+        assert_eq!(read_arch_text(&backup_file, "save.txt"), "live-v4-blocked-snap");
+
+        // 5. Temporary lock that releases within retry window succeeds on retry!
+        std::fs::write(src.join("save.txt"), b"live-v5-after-retry").unwrap();
+        let lock_path = backup_file.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _h = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2)
+                .open(&lock_path)
+                .unwrap();
+            let _ = locked_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        });
+        locked_rx.recv().unwrap();
+        sync::set_test_rename_timeout_ms(Some(4_000));
+        let (ok_rt, msg_rt) = sync::sync_pair_to_cloud(&src_str, &[], 10, false);
+        sync::set_test_rename_timeout_ms(None);
+        holder.join().unwrap();
+        assert!(ok_rt, "rename retry should succeed once lock releases: {}", msg_rt);
+        assert_eq!(read_arch_text(&backup_file, "save.txt"), "live-v5-after-retry");
+
+        // 6. Dead-PID .tmp file inside backup_dir is cleaned by sweep_orphaned_temps().
+        let dead_tmp = backup_dir.join("lrgex_999999_0_dead.tar.zst.tmp");
+        std::fs::write(&dead_tmp, b"partial-dead-tmp").unwrap();
+        sync::sweep_orphaned_temps();
+        assert!(!dead_tmp.exists(), "dead-PID .tmp in backup_dir must be swept");
+
+        // 7. unpack_fresh rejects a truncated tar entry (header claims 1000 bytes, stream ends at 200).
+        let trunc_arch = th.home.join("truncated_entry.tar.zst");
+        {
+            let mut raw_tar = Vec::new();
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_path("short.bin").unwrap();
+            h.set_size(1000);
+            h.set_mode(0o644);
+            h.set_mtime(1_700_000_000);
+            h.set_cksum();
+            raw_tar.extend_from_slice(h.as_bytes());
+            raw_tar.extend_from_slice(&[0x42u8; 200]); // truncated mid-entry!
+            let compressed = zstd::stream::encode_all(raw_tar.as_slice(), 1).unwrap();
+            std::fs::write(&trunc_arch, compressed).unwrap();
+        }
+        let trunc_out = th.sources.join("trunc_out");
+        let (dok, dmsg) = sync::decompress_archive(&trunc_arch, &trunc_out);
+        assert!(!dok, "unpack_fresh must reject a truncated tar entry, got ok");
+        assert!(
+            dmsg.contains("truncated") || dmsg.contains("extract failed"),
+            "unexpected truncated error: {}",
+            dmsg
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_random_backup_versions_with_locks_and_failures() {
+        use std::collections::BTreeMap;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn range(&mut self, n: usize) -> usize {
+                (self.next_u64() as usize) % n
+            }
+        }
+
+        fn read_archive_map(arch: &Path) -> BTreeMap<String, Vec<u8>> {
+            let f = std::fs::File::open(arch).expect("open archive");
+            let dec = zstd::Decoder::new(f).expect("zstd decoder");
+            let mut tar = tar::Archive::new(dec);
+            let mut map = BTreeMap::new();
+            for e in tar.entries().expect("entries") {
+                let mut e = e.expect("entry");
+                if e.header().entry_type().is_file() {
+                    let rel = e.path().unwrap().to_string_lossy().replace('\\', "/");
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut e, &mut buf).unwrap();
+                    map.insert(rel, buf);
+                }
+            }
+            map
+        }
+
+        const SEED: u64 = 0x5eed202612241801;
+        const ROUNDS: usize = 60;
+        let th = TempHome::new("random_backup_versions");
+        let src = th.sources.join("RandomVerFolder");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        add_folder_config(&src_str, true, false).unwrap();
+
+        let backup_file = config::backup_file_for(&src_str);
+        let backup_dir = config::backup_dir_for(&src_str);
+        let mut rng = Rng(SEED);
+        let mut expected_history: Vec<BTreeMap<String, Vec<u8>>> = Vec::new();
+        let mut current_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+        sync::set_test_rename_timeout_ms(Some(80));
+
+        for round in 0..ROUNDS {
+            // Mutate source folder with deterministic content unique to this round.
+            let names = ["slot1.sav", "sub/config.json", "notes.txt", "ملف.dat"];
+            let pick = names[rng.range(names.len())];
+            let data = format!("round-{}-seed-{:x}", round, rng.next_u64()).into_bytes();
+            let p = src.join(pick);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, &data).unwrap();
+            current_files.insert(pick.to_string(), data);
+
+            // Inject random locks and failures once we have an initial backup.
+            let mode = if expected_history.is_empty() { 0 } else { rng.range(10) };
+            let (ok, msg) = match mode {
+                // 0..=4: normal hard-link snapshot
+                0..=4 => sync::sync_pair_to_cloud(&src_str, &[], 100, false),
+                // 5: virtual drive real-copy snapshot fallback
+                5 => {
+                    sync::set_test_force_snapshot_copy(true);
+                    let r = sync::sync_pair_to_cloud(&src_str, &[], 100, false);
+                    sync::set_test_force_snapshot_copy(false);
+                    r
+                }
+                // 6: backup locked against rename (FILE_SHARE_READ | FILE_SHARE_WRITE, no DELETE)
+                6 => {
+                    let _lock = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0x1 | 0x2)
+                        .open(&backup_file)
+                        .unwrap();
+                    sync::sync_pair_to_cloud(&src_str, &[], 100, false)
+                }
+                // 7: backup locked read-only (FILE_SHARE_READ only)
+                7 => {
+                    let _lock = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0x1)
+                        .open(&backup_file)
+                        .unwrap();
+                    sync::sync_pair_to_cloud(&src_str, &[], 100, false)
+                }
+                // 8: snapshot creation fails
+                8 => {
+                    sync::set_test_fail_snapshot(true);
+                    let r = sync::sync_pair_to_cloud(&src_str, &[], 100, false);
+                    sync::set_test_fail_snapshot(false);
+                    r
+                }
+                // 9: temp archive corrupted before verify
+                _ => {
+                    sync::set_test_corrupt_temp_before_verify(true);
+                    let r = sync::sync_pair_to_cloud(&src_str, &[], 100, false);
+                    sync::set_test_corrupt_temp_before_verify(false);
+                    r
+                }
+            };
+
+            let should_succeed = mode <= 5;
+            assert_eq!(
+                ok, should_succeed,
+                "round {} (mode {}): expected ok={}, got ok={} ({})",
+                round, mode, should_succeed, ok, msg
+            );
+            if should_succeed {
+                expected_history.push(current_files.clone());
+            }
+
+            // Invariants after EVERY round (success OR failure):
+            // 1. Live backup matches the latest SUCCEEDED day exactly.
+            assert_eq!(
+                read_archive_map(&backup_file),
+                *expected_history.last().unwrap(),
+                "round {} (mode {}): live backup drifted from latest good snapshot",
+                round, mode
+            );
+            // 2. Zero leftover .tmp files in backup_dir.
+            for e in std::fs::read_dir(&backup_dir).unwrap().flatten() {
+                assert!(
+                    !e.file_name().to_string_lossy().ends_with(".tmp"),
+                    "round {}: leftover temp file '{}'",
+                    round,
+                    e.file_name().to_string_lossy()
+                );
+            }
+            // 3. Exact version count matches succeeded_count - 1.
+            let vers = list_versions_for_source(&src_str);
+            assert_eq!(
+                vers.len(),
+                expected_history.len() - 1,
+                "round {} (mode {}): version count mismatch",
+                round, mode
+            );
+        }
+
+        sync::set_test_rename_timeout_ms(None);
+
+        // Final proof: EVERY saved version from oldest to newest has the EXACT content of its day!
+        let mut vers = list_versions_for_source(&src_str);
+        vers.sort_by(|a, b| a.id.cmp(&b.id)); // oldest -> newest
+        assert_eq!(vers.len(), expected_history.len() - 1);
+        for (i, v) in vers.iter().enumerate() {
+            let arch = std::fs::read_dir(&v.path)
+                .unwrap()
+                .flatten()
+                .find(|e| e.path().extension().and_then(|x| x.to_str()) == Some("zst"))
+                .unwrap()
+                .path();
+            assert_eq!(
+                read_archive_map(&arch),
+                expected_history[i],
+                "version #{} ('{}') lost the exact content of its day!",
+                i,
+                v.id
+            );
+        }
+    }
 }
