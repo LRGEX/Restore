@@ -7851,24 +7851,22 @@ mod tests {
         std::fs::write(bak1.join("big.bin"), &big_payload).unwrap();
         std::fs::write(bak1.join("dest_same.bin"), &dest_same_payload).unwrap();
 
-        sync::reset_test_retire_stats();
-        let kept1 = sync::test_retire_dest_bak(&src_str, &src, &bak1).expect("retire case 1");
-        let (max_buf1, opened1, hashed1) = sync::test_retire_stats();
+        let (kept1, stats1) = sync::test_retire_dest_bak(&src_str, &src, &bak1).expect("retire case 1");
         assert_eq!(kept1, 0, "all files in bak1 were already proven safe");
         assert!(!bak1.exists(), "bak1 must be deleted after proof");
         assert!(
-            max_buf1 > 0 && max_buf1 <= sync::RETIRE_STREAM_BUF_BYTES,
+            stats1.max_buf_bytes > 0 && stats1.max_buf_bytes <= sync::RETIRE_STREAM_BUF_BYTES,
             "streaming buffer must stay <= {} bytes (file was {} bytes), got {}",
             sync::RETIRE_STREAM_BUF_BYTES,
             big_size,
-            max_buf1
+            stats1.max_buf_bytes
         );
         assert_eq!(
-            opened1, 1,
+            stats1.archives_opened, 1,
             "newest-first + early-stop must NOT open the older archive once all entries are proven"
         );
         assert_eq!(
-            hashed1, 1,
+            stats1.entries_hashed, 1,
             "only the open matching entry (big.bin) should be hashed"
         );
 
@@ -7878,13 +7876,11 @@ mod tests {
         std::fs::create_dir_all(&bak2).unwrap();
         std::fs::write(bak2.join("size_mismatch.bin"), &mismatch_payload).unwrap();
 
-        sync::reset_test_retire_stats();
-        let kept2 = sync::test_retire_dest_bak(&src_str, &src, &bak2).expect("retire case 2");
-        let (_max_buf2, _opened2, hashed2) = sync::test_retire_stats();
+        let (kept2, stats2) = sync::test_retire_dest_bak(&src_str, &src, &bak2).expect("retire case 2");
         assert_eq!(kept2, 1, "size-mismatched file must be saved to Before restore");
         assert!(!bak2.exists(), "bak2 deleted after saving unaccounted file");
         assert_eq!(
-            hashed2, 0,
+            stats2.entries_hashed, 0,
             "size-first filter must skip hashing when archive size differs from bak size"
         );
 
@@ -7896,21 +7892,19 @@ mod tests {
         std::fs::create_dir_all(&bak3).unwrap();
         std::fs::write(bak3.join("big.bin"), &flipped_big).unwrap();
 
-        sync::reset_test_retire_stats();
-        let kept3 = sync::test_retire_dest_bak(&src_str, &src, &bak3).expect("retire case 3");
-        let (max_buf3, _opened3, hashed3) = sync::test_retire_stats();
+        let (kept3, stats3) = sync::test_retire_dest_bak(&src_str, &src, &bak3).expect("retire case 3");
         assert_eq!(
             kept3, 1,
             "1-byte difference at offset 3.5 MB must NOT match and must be saved to Before restore"
         );
         assert!(!bak3.exists(), "bak3 deleted after saving modified 4 MB file");
         assert!(
-            max_buf3 > 0 && max_buf3 <= sync::RETIRE_STREAM_BUF_BYTES,
+            stats3.max_buf_bytes > 0 && stats3.max_buf_bytes <= sync::RETIRE_STREAM_BUF_BYTES,
             "streaming buffer must stay <= {} bytes, got {}",
             sync::RETIRE_STREAM_BUF_BYTES,
-            max_buf3
+            stats3.max_buf_bytes
         );
-        assert_eq!(hashed3, 1, "same-size candidate must be stream-hashed");
+        assert_eq!(stats3.entries_hashed, 1, "same-size candidate must be stream-hashed");
 
         // Verify the newly saved Before restore archive actually contains the exact flipped 4 MB file.
         let versions = list_versions_for_source(&src_str);

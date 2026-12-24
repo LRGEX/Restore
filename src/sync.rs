@@ -2547,44 +2547,31 @@ fn place_pc_only_file(src: &Path, dst: &Path) -> Result<(), String> {
 /// Whole files and `"Before restore"` archives are NEVER buffered in memory.
 pub(crate) const RETIRE_STREAM_BUF_BYTES: usize = 64 * 1024;
 
-#[cfg(test)]
-static TEST_RETIRE_MAX_BUF: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static TEST_RETIRE_ARCHIVES_OPENED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static TEST_RETIRE_ENTRIES_HASHED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub fn reset_test_retire_stats() {
-    TEST_RETIRE_MAX_BUF.store(0, Ordering::SeqCst);
-    TEST_RETIRE_ARCHIVES_OPENED.store(0, Ordering::SeqCst);
-    TEST_RETIRE_ENTRIES_HASHED.store(0, Ordering::SeqCst);
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct RetireStats {
+    pub max_buf_bytes: usize,
+    pub archives_opened: usize,
+    pub entries_hashed: usize,
 }
 
 #[cfg(test)]
-pub fn test_retire_stats() -> (usize, usize, usize) {
-    (
-        TEST_RETIRE_MAX_BUF.load(Ordering::SeqCst),
-        TEST_RETIRE_ARCHIVES_OPENED.load(Ordering::SeqCst),
-        TEST_RETIRE_ENTRIES_HASHED.load(Ordering::SeqCst),
-    )
-}
-
-#[cfg(test)]
-pub fn test_retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, String> {
-    retire_dest_bak(source, dest, bak)
+pub(crate) fn test_retire_dest_bak(
+    source: &str,
+    dest: &Path,
+    bak: &Path,
+) -> Result<(usize, RetireStats), String> {
+    retire_dest_bak_inner(source, dest, bak)
 }
 
 fn stream_size_and_sha256<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
+    stats: &mut RetireStats,
 ) -> Result<(u64, [u8; 32]), String> {
     use sha2::{Digest, Sha256};
-    #[cfg(test)]
-    TEST_RETIRE_MAX_BUF.fetch_max(buf.len(), Ordering::SeqCst);
+    if buf.len() > stats.max_buf_bytes {
+        stats.max_buf_bytes = buf.len();
+    }
 
     let mut hasher = Sha256::new();
     let mut total = 0u64;
@@ -2641,8 +2628,17 @@ struct PendingBakEntry {
 /// (checking key -> size -> SHA-256, stopping as soon as every entry is proven)
 /// so memory stays flat even with tens of gigabytes of kept files.
 fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, String> {
+    retire_dest_bak_inner(source, dest, bak).map(|(kept, _)| kept)
+}
+
+fn retire_dest_bak_inner(
+    source: &str,
+    dest: &Path,
+    bak: &Path,
+) -> Result<(usize, RetireStats), String> {
+    let mut stats = RetireStats::default();
     if !bak.exists() {
-        return Ok(0);
+        return Ok((0, stats));
     }
     let bak_entries = walk_tree_exact(bak)?;
     let dest_entries = walk_tree_exact(dest)?;
@@ -2761,8 +2757,7 @@ fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, Strin
                 let Ok(dec) = zstd::Decoder::new(file) else {
                     continue;
                 };
-                #[cfg(test)]
-                TEST_RETIRE_ARCHIVES_OPENED.fetch_add(1, Ordering::SeqCst);
+                stats.archives_opened += 1;
 
                 let mut tar = tar::Archive::new(dec);
                 let Ok(entries) = tar.entries() else {
@@ -2815,11 +2810,10 @@ fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, Strin
                             continue;
                         }
 
-                        #[cfg(test)]
-                        TEST_RETIRE_ENTRIES_HASHED.fetch_add(1, Ordering::SeqCst);
+                        stats.entries_hashed += 1;
 
                         let Ok((actual_size, archive_hash)) =
-                            stream_size_and_sha256(&mut entry, &mut stream_buf)
+                            stream_size_and_sha256(&mut entry, &mut stream_buf, &mut stats)
                         else {
                             continue;
                         };
@@ -2848,7 +2842,7 @@ fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, Strin
                                                 )
                                             })?;
                                         let (bak_len, h) =
-                                            stream_size_and_sha256(&mut f, &mut stream_buf)
+                                            stream_size_and_sha256(&mut f, &mut stream_buf, &mut stats)
                                                 .map_err(|e| {
                                                     format!(
                                                         "read bak file '{}': {}",
@@ -2898,7 +2892,7 @@ fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, Strin
 
     // Every single file in `bak` is now proven safe in `dest` or `"Before restore"`.
     remove_tree_readonly_safe(bak);
-    Ok(newly_kept)
+    Ok((newly_kept, stats))
 }
 
 /// Recover or safely retire any pre-existing `<name>.lrgex_bak.*` directories
