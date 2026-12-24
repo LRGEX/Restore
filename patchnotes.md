@@ -15,6 +15,7 @@
 - Shows the size of each folder. No limit of 20 results
 - When only one sign says that it is a game, it is shown as "Maybe a game" and is not selected
 - Game Pass, Microsoft Store and GOG Galaxy saves are not offered, the store keeps them itself. Folders you already protect stay protected
+- The green game circle in the main window also knows the games list, so game folders you added by hand are recognized too
 
 ### Your saves follow you to a new player ID, for many more games
 - After a restore on a new PC, some games create a new ID folder. The save is copied into it, now also for games that keep their files directly in that folder (known from the list of games)
@@ -25,11 +26,17 @@
 ### Safer backups
 - When the folder list file gets damaged, the newest folder is not lost any more. The spare copy was always one change behind, now it is up to date
 - The folder list is never saved over when it could not be read (for example while the cloud drive is offline)
+- If a future version of LRGEX Restore uses a newer backup list format, this version never changes that backup folder — it stops and asks you to update first
+- Moving to a new PC with your old Windows disk plugged in keeps Windows-drive folders on the new Windows drive instead of following the old disk
 - A folder that waits for a locked backup is shown honestly, and turns the light red after 1 day
 - Moving saves to a new account number after a restore is all or nothing, and a failure is never shown as done
 - A real error is shown when a save, export, import or delete fails
 
 ### Fixed
+- First setup now recognizes an existing backup folder (or its `LRGEX-Restore` subfolder) and connects it directly without asking to create a new subfolder, and never replaces a newer copy of the app with an older one
+- The app window now opens right after first setup finishes
+- The green status bar now counts the folders currently in your list
+- The Tools menu box now fits all of its items
 - Find Game Saves no longer offers the whole `C:\Users` folder when the Windows user name is a number
 
 ## v1.7.5 — Windows Installer (Desktop + Start Menu) + Atomic Config Recovery

@@ -2414,6 +2414,87 @@ pub fn detect_existing_home(picked: &Path) -> Option<PathBuf> {
     None
 }
 
+const MAX_HOME_SEARCH_DEPTH: usize = 3;
+const MAX_HOME_SEARCH_DIRS: usize = 2_000;
+const MAX_HOME_SEARCH_MS: u64 = 1_500;
+
+/// Read-only breadth-first search below `root` for existing LRGEX Restore homes
+/// (any folder name matching `is_existing_home`).
+/// - Searches at most 3 levels deep below `root` (depth 1..=3).
+/// - Bounded by folder count and wall-clock time so huge folders never freeze setup.
+/// - Never descends into a home once found (so a nested home is never a second hit).
+/// - Never follows symbolic links or directory junctions, while still descending
+///   into cloud-drive reparse-point folders (OneDrive, iCloud, etc., where
+///   `FileType::is_symlink()` is `false` and `FileType::is_dir()` is `true`).
+pub fn find_existing_homes_below(root: &Path) -> Vec<PathBuf> {
+    if !root.is_dir() || is_existing_home(root) {
+        return Vec::new();
+    }
+
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(MAX_HOME_SEARCH_MS);
+    let mut visited_dirs: usize = 0;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
+        std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= MAX_HOME_SEARCH_DEPTH {
+            continue;
+        }
+        if visited_dirs >= MAX_HOME_SEARCH_DIRS || std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        for entry in rd.flatten() {
+            if visited_dirs >= MAX_HOME_SEARCH_DIRS || std::time::Instant::now() >= deadline {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".lrgex")
+            {
+                continue;
+            }
+            subdirs.push(entry.path());
+        }
+        subdirs.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
+
+        for sub in subdirs {
+            if visited_dirs >= MAX_HOME_SEARCH_DIRS || std::time::Instant::now() >= deadline {
+                break;
+            }
+            visited_dirs += 1;
+            if is_existing_home(&sub) {
+                if !found
+                    .iter()
+                    .any(|p| config::same_path(&p.to_string_lossy(), &sub.to_string_lossy()))
+                {
+                    found.push(sub);
+                }
+                continue;
+            }
+            if depth + 1 < MAX_HOME_SEARCH_DEPTH {
+                queue.push_back((sub, depth + 1));
+            }
+        }
+    }
+
+    found
+}
+
 /// Parse `(major, minor, patch, 0)` from this crate's `CARGO_PKG_VERSION`.
 pub fn current_app_version() -> (u16, u16, u16, u16) {
     let mut parts = env!("CARGO_PKG_VERSION")
@@ -2518,7 +2599,7 @@ pub fn read_exe_version(_path: &Path) -> Option<(u16, u16, u16, u16)> {
     None
 }
 
-fn should_copy_exe(cur_exe: &Path, dest_exe: &Path) -> bool {
+pub(crate) fn should_copy_exe(cur_exe: &Path, dest_exe: &Path) -> bool {
     if config::same_path(&cur_exe.to_string_lossy(), &dest_exe.to_string_lossy()) {
         return false;
     }
@@ -2574,7 +2655,7 @@ fn move_file_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// rename. If `dest_exe` already exists (an older exe being updated), keeps a
 /// temporary backup copy so the caller can restore it verbatim if a later init
 /// step fails. Never leaves a stray `.tmp` file behind on failure.
-fn copy_exe_atomic(cur_exe: &Path, dest_exe: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn copy_exe_atomic(cur_exe: &Path, dest_exe: &Path) -> Result<Option<PathBuf>, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -3121,6 +3202,7 @@ mod tests {
         fn drop(&mut self) {
             sync::set_test_task_register_result(None);
             config::set_test_now_secs(None);
+            config::set_test_system_drive(None);
             config::set_test_volume_guids(None);
             config::set_test_home_override(None);
             config::reset_test_unread_log_state();
@@ -4090,20 +4172,18 @@ mod tests {
     #[cfg(windows)]
     fn test_locked_drive_heal_with_other_disk_keeps_guid_across_settings_save_and_heals_on_unlock() {
         let th = TempHome::new("heal_other_disk_guid");
-        let wrong_disk_dir = th.sources.join("OtherDiskOnOldLetter").join("Saves");
-        std::fs::create_dir_all(&wrong_disk_dir).unwrap();
-        let old_path = pathutil::expand_short_path(&wrong_disk_dir.to_string_lossy());
-        let old_letter = old_path[..2].to_ascii_uppercase();
-        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
-        let expected_healed = format!("{}{}", new_letter, &old_path[2..]);
+        // Use non-system data drive letters (Windows drive never heals to another drive).
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        let old_letter = if sys == "X:" { "M:" } else { "X:" };
+        let new_letter = if sys == "Y:" { "N:" } else { "Y:" };
 
         // Simulate another disk now holding `old_letter`, while our original disk moved to `new_letter`.
         let mut guids = std::collections::HashMap::new();
-        guids.insert(old_letter.clone(), "{WRONG-OTHER-DISK-GUID}".to_string());
+        guids.insert(old_letter.to_string(), "{WRONG-OTHER-DISK-GUID}".to_string());
         guids.insert(new_letter.to_string(), "{ORIGINAL-RIGHT-DISK-GUID}".to_string());
         config::set_test_volume_guids(Some(guids));
 
-        // Use a non-contractable path on the old letter so save_config records VolumeId cleanly.
+        // Use a non-contractable path on the old data drive so save_config records VolumeId cleanly.
         let non_contractable_old = format!("{}\\LRGEX-OtherDiskTest\\Saves", old_letter);
         let non_contractable_new = format!("{}\\LRGEX-OtherDiskTest\\Saves", new_letter);
         let old_key = config::pair_key(&non_contractable_old);
@@ -4157,7 +4237,6 @@ mod tests {
         assert!(th.home.join("backup").join(&new_key).join(format!("{}.tar.zst", new_key)).exists());
         assert!(th.home.join("_versions").join(&new_key).join("20260105_100000").exists());
         assert!(!old_bdir.exists());
-        let _ = expected_healed;
     }
 
     #[test]
@@ -4175,6 +4254,10 @@ mod tests {
         let old_letter = wrong_path[..2].to_ascii_uppercase();
         let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
         let new_path = format!("{}{}", new_letter, &wrong_path[2..]);
+
+        // Treat `old_letter` (temp dir's drive) as a data drive, not the Windows system drive.
+        let fake_sys = if old_letter == "W:" { "V:" } else { "W:" };
+        config::set_test_system_drive(Some(fake_sys));
 
         // Put wrong disk GUID on `old_letter` (where `wrong_dir` lives) and original GUID on `new_letter`.
         let mut guids = std::collections::HashMap::new();
@@ -4432,13 +4515,17 @@ mod tests {
         std::fs::write(findgame_dir.join("slot.sav"), b"game").unwrap();
 
         let good_path = pathutil::expand_short_path(&good_dir.to_string_lossy());
-        let old_letter = good_path[..2].to_ascii_uppercase();
-        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+        let good_letter = good_path[..2].to_ascii_uppercase();
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        // Waiting folder lives on a non-system data drive (Windows drive never heals to another drive).
+        let old_letter = if sys != "X:" && good_letter != "X:" { "X:" } else { "M:" };
+        let new_letter = if sys != "Y:" && good_letter != "Y:" { "Y:" } else { "N:" };
 
-        // Normal drive has its own GUID; waiting folder's old letter has another disk's GUID,
+        // Normal drive has its own GUID; waiting folder's old data drive has another disk's GUID,
         // while its original disk moved to `new_letter`.
         let mut guids = std::collections::HashMap::new();
-        guids.insert(old_letter.clone(), "{CURRENT-MAIN-DISK}".to_string());
+        guids.insert(good_letter, "{CURRENT-MAIN-DISK}".to_string());
+        guids.insert(old_letter.to_string(), "{OTHER-DATA-DISK}".to_string());
         guids.insert(new_letter.to_string(), "{MOVED-DISK-GUID}".to_string());
         config::set_test_volume_guids(Some(guids));
 
@@ -4554,14 +4641,13 @@ mod tests {
         let t0: u64 = 1_700_100_000;
         config::set_test_now_secs(Some(t0));
 
-        let base_dir = th.sources.join("BaseDriveCheck");
-        std::fs::create_dir_all(&base_dir).unwrap();
-        let base_str = pathutil::expand_short_path(&base_dir.to_string_lossy());
-        let old_letter = base_str[..2].to_ascii_uppercase();
-        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        // Use non-system data drive letters (Windows drive never heals to another drive).
+        let old_letter = if sys == "X:" { "M:" } else { "X:" };
+        let new_letter = if sys == "Y:" { "N:" } else { "Y:" };
 
         let mut guids = std::collections::HashMap::new();
-        guids.insert(old_letter.clone(), "{OTHER-DISK}".to_string());
+        guids.insert(old_letter.to_string(), "{OTHER-DISK}".to_string());
         guids.insert(new_letter.to_string(), "{ORIG-DISK}".to_string());
         config::set_test_volume_guids(Some(guids));
 
@@ -4642,7 +4728,7 @@ mod tests {
         std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded_c).unwrap()).unwrap();
         // Switch GUID map so FolderC is NOT auto-healed on repair_folder's load_config (simulate missing disk)
         let mut guids2 = std::collections::HashMap::new();
-        guids2.insert(old_letter.clone(), "{OTHER-DISK}".to_string());
+        guids2.insert(old_letter.to_string(), "{OTHER-DISK}".to_string());
         config::set_test_volume_guids(Some(guids2));
         let _ = repair_folder("FolderC", &repair_dest.to_string_lossy()).expect("repair waiting folder");
         let cfg_repaired = config::load_config();
@@ -4664,6 +4750,10 @@ mod tests {
         let wrong_path = pathutil::expand_short_path(&wrong_dir.to_string_lossy());
         let old_letter = wrong_path[..2].to_ascii_uppercase();
         let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+
+        // Treat `old_letter` (temp dir's drive) as a data drive, not the Windows system drive.
+        let fake_sys = if old_letter == "W:" { "V:" } else { "W:" };
+        config::set_test_system_drive(Some(fake_sys));
 
         let mut guids = std::collections::HashMap::new();
         guids.insert(old_letter, "{WRONG-DISK}".to_string());
@@ -6382,5 +6472,104 @@ mod tests {
         std::fs::write(&cfg_path, newer).unwrap();
         assert!(!mark_is_game_flags(&[other_dir.to_string_lossy().to_string()]));
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), newer);
+    }
+
+    #[test]
+    fn test_find_existing_homes_below_depth_multiple_nested_and_links() {
+        let th = TempHome::new("find_homes_below");
+        let make_home = |dir: &Path| {
+            std::fs::create_dir_all(dir.join(".lrgex")).unwrap();
+            std::fs::write(dir.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        };
+
+        // 1. None found in an ordinary folder tree.
+        let none_root = th.sources.join("NoneRoot");
+        std::fs::create_dir_all(none_root.join("Docs").join("Notes")).unwrap();
+        assert!(find_existing_homes_below(&none_root).is_empty());
+
+        // 2. Deeper home with a custom name (depth 2 and depth 3) -> found!
+        let deep_root = th.sources.join("OneDriveRoot");
+        let custom_home = deep_root.join("Backups").join("MySaveVault");
+        make_home(&custom_home);
+        let found = find_existing_homes_below(&deep_root);
+        assert_eq!(found.len(), 1, "expected 1 deeper home, got {:?}", found);
+        assert!(config::same_path(
+            &found[0].to_string_lossy(),
+            &custom_home.to_string_lossy()
+        ));
+
+        // 3. Two homes under the same parent -> both found.
+        let two_root = th.sources.join("TwoHomesRoot");
+        let h1 = two_root.join("Alpha").join("VaultOne");
+        let h2 = two_root.join("Beta").join("Nested").join("VaultTwo"); // depth 3
+        make_home(&h1);
+        make_home(&h2);
+        let found_two = find_existing_homes_below(&two_root);
+        assert_eq!(found_two.len(), 2, "expected 2 homes, got {:?}", found_two);
+        assert!(found_two
+            .iter()
+            .any(|p| config::same_path(&p.to_string_lossy(), &h1.to_string_lossy())));
+        assert!(found_two
+            .iter()
+            .any(|p| config::same_path(&p.to_string_lossy(), &h2.to_string_lossy())));
+
+        // 4. Level limit: depth 3 is found, depth 4 is NOT found.
+        let depth_root = th.sources.join("DepthLimitRoot");
+        let depth3 = depth_root.join("L1").join("L2").join("Depth3Home");
+        let depth4 = depth_root.join("A1").join("A2").join("A3").join("Depth4Home");
+        make_home(&depth3);
+        make_home(&depth4);
+        let found_depth = find_existing_homes_below(&depth_root);
+        assert_eq!(found_depth.len(), 1, "only depth 3 must be found, got {:?}", found_depth);
+        assert!(config::same_path(
+            &found_depth[0].to_string_lossy(),
+            &depth3.to_string_lossy()
+        ));
+
+        // 5. A home inside a home must NOT be reported as a second home.
+        let nested_root = th.sources.join("NestedHomeRoot");
+        let outer = nested_root.join("OldBackupFolder");
+        let inner = outer.join("LRGEX-Restore");
+        make_home(&outer);
+        make_home(&inner);
+        let found_nested = find_existing_homes_below(&nested_root);
+        assert_eq!(
+            found_nested.len(),
+            1,
+            "nested home inside a home must not count as a second hit: {:?}",
+            found_nested
+        );
+        assert!(config::same_path(
+            &found_nested[0].to_string_lossy(),
+            &outer.to_string_lossy()
+        ));
+        // Calling directly on a home also never descends into it.
+        assert!(find_existing_homes_below(&outer).is_empty());
+
+        // 6. Symbolic link / directory junction is NOT followed.
+        #[cfg(windows)]
+        {
+            let ext_home = th.sources.join("ExternalTargetHome");
+            make_home(&ext_home);
+            let link_root = th.sources.join("LinkRoot");
+            std::fs::create_dir_all(&link_root).unwrap();
+            let junction = link_root.join("LinkedVault");
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &ext_home.to_string_lossy(),
+                ])
+                .status()
+                .expect("mklink /J");
+            assert!(status.success(), "mklink /J must succeed");
+            assert!(
+                find_existing_homes_below(&link_root).is_empty(),
+                "directory junction must never be followed"
+            );
+            let _ = std::fs::remove_dir(&junction);
+        }
     }
 }

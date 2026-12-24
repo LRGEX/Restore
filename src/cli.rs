@@ -7,7 +7,7 @@
 
 use serde::Serialize;
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -464,6 +464,10 @@ struct JsonInit {
     #[serde(skip_serializing_if = "Option::is_none")]
     schedule_note: Option<&'static str>,
     right_click_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    found_backup_folders: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    found_backup_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     exit_code: i32,
@@ -3458,7 +3462,8 @@ fn cmd_init(
     yes: bool,
     json: bool,
 ) -> i32 {
-    let mut plan = match ops::plan_init(Path::new(folder), direct) {
+    let mut init_target = PathBuf::from(folder);
+    let mut plan = match ops::plan_init(&init_target, direct) {
         Ok(p) => p,
         Err(msg) => return emit_error(&msg, EXIT_ERR, json),
     };
@@ -3466,6 +3471,7 @@ fn cmd_init(
     let mut use_direct = direct;
     let mut register_schedule = !no_schedule;
     let mut enable_right_click = !no_rightclick;
+    let mut noted_deeper_homes: Vec<PathBuf> = Vec::new();
 
     if plan.reconnected {
         if let Some(ref old_home) = plan.switching_from {
@@ -3473,7 +3479,8 @@ fn cmd_init(
                 return code;
             }
         }
-    } else if json || !is_stdin_tty() {
+    } else if json || !is_stdin_tty() || yes {
+        let deeper = ops::find_existing_homes_below(&plan.picked);
         if let Some(ref old_home) = plan.switching_from {
             if let Err(code) = confirm_switch_home(old_home, &plan.target_home, yes, json) {
                 return code;
@@ -3481,50 +3488,106 @@ fn cmd_init(
         }
         let any_unanswered = !yes && (!direct || !no_schedule || !no_rightclick);
         if any_unanswered {
+            let extra = if deeper.is_empty() {
+                String::new()
+            } else {
+                let paths = deeper
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("\nNote: found existing backup folder(s) below '{}': {}", plan.picked.display(), paths)
+            };
             return emit_error(
                 &format!(
-                    "Confirmation required to initialize a new home at '{}'. Re-run with --yes to confirm.",
-                    plan.target_home.display()
+                    "Confirmation required to initialize a new home at '{}'. Re-run with --yes to confirm.{}",
+                    plan.target_home.display(),
+                    extra
                 ),
                 EXIT_USAGE,
                 json,
             );
         }
+        noted_deeper_homes = deeper;
     } else {
-        if !direct && !yes {
+        // Interactive terminal: search up to 3 levels below `picked` for existing homes.
+        let deeper = ops::find_existing_homes_below(&plan.picked);
+        if deeper.len() == 1 {
+            let candidate = &deeper[0];
             match prompt_default_yes(&format!(
-                "Create a dedicated 'LRGEX-Restore' subfolder inside '{}'?",
-                plan.picked.display()
+                "Found your backup folder:\n  {}\nUse it?",
+                candidate.display()
             )) {
-                Ok(use_sub) => {
-                    if !use_sub {
-                        use_direct = true;
-                        plan = match ops::plan_init(Path::new(folder), true) {
-                            Ok(p) => p,
-                            Err(msg) => return emit_error(&msg, EXIT_ERR, json),
-                        };
-                    }
+                Ok(true) => {
+                    init_target = candidate.clone();
+                    use_direct = true;
+                    plan = match ops::plan_init(&init_target, true) {
+                        Ok(p) => p,
+                        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+                    };
                 }
+                Ok(false) => {}
                 Err(code) => return code,
             }
+        } else if deeper.len() > 1 {
+            let list = deeper
+                .iter()
+                .map(|p| format!("  - {}", p.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return emit_error(
+                &format!(
+                    "More than one backup folder was found inside '{}':\n{}\nRun 'lr init \"<path>\"' with the one you want.",
+                    plan.picked.display(),
+                    list
+                ),
+                EXIT_ERR,
+                json,
+            );
         }
-        if let Some(ref old_home) = plan.switching_from {
-            if let Err(code) = confirm_switch_home(old_home, &plan.target_home, yes, json) {
-                return code;
+
+        if plan.reconnected {
+            if let Some(ref old_home) = plan.switching_from {
+                if let Err(code) = confirm_switch_home(old_home, &plan.target_home, yes, json) {
+                    return code;
+                }
             }
-        }
-        if !no_schedule && !yes {
-            match prompt_default_yes("Register automatic background backup schedule?") {
-                Ok(v) => register_schedule = v,
-                Err(code) => return code,
+        } else {
+            if !direct && !yes {
+                match prompt_default_yes(&format!(
+                    "Create a dedicated 'LRGEX-Restore' subfolder inside '{}'?",
+                    plan.picked.display()
+                )) {
+                    Ok(use_sub) => {
+                        if !use_sub {
+                            use_direct = true;
+                            plan = match ops::plan_init(&init_target, true) {
+                                Ok(p) => p,
+                                Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+                            };
+                        }
+                    }
+                    Err(code) => return code,
+                }
             }
-        }
-        if !no_rightclick && !yes {
-            match prompt_default_yes(
-                "Add 'Add to LRGEX Restore' to the folder right-click menu?",
-            ) {
-                Ok(v) => enable_right_click = v,
-                Err(code) => return code,
+            if let Some(ref old_home) = plan.switching_from {
+                if let Err(code) = confirm_switch_home(old_home, &plan.target_home, yes, json) {
+                    return code;
+                }
+            }
+            if !no_schedule && !yes {
+                match prompt_default_yes("Register automatic background backup schedule?") {
+                    Ok(v) => register_schedule = v,
+                    Err(code) => return code,
+                }
+            }
+            if !no_rightclick && !yes {
+                match prompt_default_yes(
+                    "Add 'Add to LRGEX Restore' to the folder right-click menu?",
+                ) {
+                    Ok(v) => enable_right_click = v,
+                    Err(code) => return code,
+                }
             }
         }
     }
@@ -3538,7 +3601,7 @@ fn cmd_init(
         write_system_hooks: true,
     };
 
-    match ops::init_home(Path::new(folder), &opts) {
+    match ops::init_home(&init_target, &opts) {
         Ok(res) => {
             let exit_code = if res.list_unreadable {
                 EXIT_ERR
@@ -3558,6 +3621,28 @@ fn cmd_init(
             } else {
                 None
             };
+            let (found_backup_folders, found_backup_note) = if !res.reconnected
+                && !noted_deeper_homes.is_empty()
+            {
+                let paths: Vec<String> = noted_deeper_homes
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                let note = if paths.len() == 1 {
+                    format!(
+                        "Found an existing backup folder at {}. Run 'lr init \"{}\"' if you meant to connect to it instead.",
+                        paths[0], paths[0]
+                    )
+                } else {
+                    format!(
+                        "Found existing backup folders at: {}. Run 'lr init \"<path>\"' if you meant to connect to one of them instead.",
+                        paths.join(", ")
+                    )
+                };
+                (Some(paths), Some(note))
+            } else {
+                (None, None)
+            };
 
             if json {
                 emit_json(&JsonInit {
@@ -3571,6 +3656,8 @@ fn cmd_init(
                     schedule_registered: res.schedule_registered,
                     schedule_note,
                     right_click_enabled: res.right_click_enabled,
+                    found_backup_folders,
+                    found_backup_note,
                     error: unread_error,
                     exit_code,
                 });
@@ -3588,6 +3675,9 @@ fn cmd_init(
                 ));
             } else {
                 out.push_str(&format!("Initialized new home: {}\n", res.home));
+            }
+            if let Some(ref note) = found_backup_note {
+                out.push_str(&format!("Note: {}\n", note));
             }
             if let Some(ref old) = res.switched_from {
                 out.push_str(&format!(

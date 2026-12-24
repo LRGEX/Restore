@@ -1301,3 +1301,55 @@ fn test_init_puts_lr_in_path_once_and_a_switch_replaces_it() {
         assert!(Path::new(&home).join("lr.cmd").is_file());
     }
 }
+
+/// When `lr init <parent>` is run with `--yes` or `--json` and an existing backup folder
+/// with another name lives deeper inside `<parent>`, it behaves as today AND includes a
+/// note pointing to the backup folder that was found.
+#[test]
+fn test_init_yes_and_json_note_deeper_existing_backup_folder() {
+    // 1. Text mode with --yes
+    {
+        let env = InitTestEnv::new("deeper_note_text");
+        let parent = env.root.join("CloudRoot");
+        let existing = parent.join("Personal").join("MyBackups");
+        std::fs::create_dir_all(existing.join(".lrgex")).unwrap();
+        std::fs::write(existing.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+
+        let out = env.run(&["init", parent.to_str().unwrap(), "--yes"]);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_utf8(&out));
+        let text = stdout_utf8(&out);
+        assert!(
+            text.contains("Initialized new home:"),
+            "must still initialize new home with --yes: {}",
+            text
+        );
+        assert!(
+            text.contains("Note:") && text.contains("MyBackups"),
+            "must include a note with the found backup folder path: {}",
+            text
+        );
+    }
+
+    // 2. JSON mode with --yes --json
+    {
+        let env = InitTestEnv::new("deeper_note_json");
+        let parent = env.root.join("CloudRoot");
+        let existing = parent.join("Personal").join("MyBackups");
+        std::fs::create_dir_all(existing.join(".lrgex")).unwrap();
+        std::fs::write(existing.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+
+        let out = env.run(&["init", parent.to_str().unwrap(), "--yes", "--json"]);
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_utf8(&out));
+        let j = parse_single_json(&out);
+        assert_eq!(j["reconnected"], false);
+        let found = j["found_backup_folders"]
+            .as_array()
+            .expect("found_backup_folders array in JSON");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].as_str().unwrap().ends_with("MyBackups"));
+        assert!(j["found_backup_note"]
+            .as_str()
+            .unwrap()
+            .contains("MyBackups"));
+    }
+}

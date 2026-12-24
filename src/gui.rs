@@ -1002,16 +1002,6 @@ pub fn run() -> Option<std::path::PathBuf> {
     app.set_health_color(init_health_color);
     update_rc_label(&app);
 
-    // First launch from home: auto-enable right-click (flag set by setup_home).
-    let rc_flag = config::data_dir().join("enable-rc");
-    if rc_flag.exists() {
-        let _ = std::fs::remove_file(&rc_flag);
-        if !is_rightclick_enabled() {
-            toggle_rightclick(true);
-            update_rc_label(&app);
-        }
-    }
-
     // --- Browse ---
     // Runs on background thread to avoid rfd dialogs appearing behind Slint window
     {
@@ -2446,11 +2436,64 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
 
-    let picked = rfd::FileDialog::new()
+    let mut current_pick = rfd::FileDialog::new()
         .set_title("Select destination folder")
         .pick_folder();
+    let mut is_custom_pick = false;
 
-    if let Some(picked) = picked {
+    let (home, reconnected) = loop {
+        let Some(picked) = current_pick else {
+            return None;
+        };
+
+        // 1. Direct hit or LRGEX-Restore subfolder: connect immediately without asking.
+        if let Some(existing) = ops::detect_existing_home(&picked) {
+            break (existing, true);
+        }
+
+        // 2. Search up to 3 levels below `picked` for existing homes with any name.
+        let found = ops::find_existing_homes_below(&picked);
+        if found.len() == 1 {
+            let candidate = &found[0];
+            let use_found = rfd::MessageDialog::new()
+                .set_title("Found your backup folder")
+                .set_description(&format!(
+                    "Found your backup folder:\n{}\n\nUse it?",
+                    candidate.display()
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes;
+            if use_found {
+                break (candidate.clone(), true);
+            }
+        } else if found.len() > 1 {
+            let list = found
+                .iter()
+                .map(|p| format!("• {}", p.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            rfd::MessageDialog::new()
+                .set_title("Multiple backup folders found")
+                .set_description(&format!(
+                    "More than one backup folder was found inside:\n{}\n\n{}\n\nPlease pick the right one.",
+                    picked.display(),
+                    list
+                ))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            current_pick = rfd::FileDialog::new()
+                .set_title("Pick your backup folder")
+                .set_directory(&picked)
+                .pick_folder();
+            continue;
+        }
+
+        // After CANCEL, the user already chose their custom-named folder — use it directly.
+        if is_custom_pick {
+            break (picked, false);
+        }
+
         // v1.7.1: ask HOW to use the picked folder.
         // Yes    = create a dedicated "LRGEX-Restore" subfolder (clean isolation)
         // No     = use the folder directly (scaffold in its root)
@@ -2463,51 +2506,98 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
             .set_buttons(rfd::MessageButtons::YesNoCancel)
             .show();
 
-        let home = match choice {
-            rfd::MessageDialogResult::Yes => picked.join("LRGEX-Restore"),
-            rfd::MessageDialogResult::No => picked,
+        match choice {
+            rfd::MessageDialogResult::Yes => break (picked.join("LRGEX-Restore"), false),
+            rfd::MessageDialogResult::No => break (picked, false),
             _ => {
-                // Custom name: user creates the folder, picks it
-                match rfd::FileDialog::new()
+                // Custom name: user creates the folder, picks it (runs the same home checks)
+                current_pick = rfd::FileDialog::new()
                     .set_title("Pick your folder (create it first if needed)")
-                    .pick_folder()
-                {
-                    Some(f) => f,
-                    None => return None, // cancelled setup entirely
+                    .pick_folder();
+                is_custom_pick = true;
+            }
+        }
+    };
+
+    if let Ok(exe) = std::env::current_exe() {
+            let dest = home.join("LRGEXRestore.exe");
+            let home_existed = home.exists();
+
+            if let Err(e) = std::fs::create_dir_all(&home) {
+                rfd::MessageDialog::new()
+                    .set_title("Setup Failed")
+                    .set_description(&format!(
+                        "Could not create backup folder '{}': {}\n\nNothing was changed.",
+                        home.display(),
+                        e
+                    ))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                return None;
+            }
+
+            // Use the same version check and atomic copy as `lr init`: never replace
+            // a newer (or equal-version) exe in the home, and change nothing on failure.
+            if ops::should_copy_exe(&exe, &dest) {
+                match ops::copy_exe_atomic(&exe, &dest) {
+                    Ok(prev_bak) => {
+                        if let Some(bak) = prev_bak {
+                            let _ = std::fs::remove_file(bak);
+                        }
+                    }
+                    Err(err) => {
+                        if !home_existed {
+                            let _ = std::fs::remove_dir(&home);
+                        }
+                        rfd::MessageDialog::new()
+                            .set_title("Setup Failed")
+                            .set_description(&format!("{}\n\nNothing was changed.", err))
+                            .set_buttons(rfd::MessageButtons::Ok)
+                            .show();
+                        return None;
+                    }
                 }
             }
-        };
-
-        if let Ok(exe) = std::env::current_exe() {
-            let exe_name = exe.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "LRGEXRestore.exe".into());
-            let _ = std::fs::create_dir_all(&home);
-            let dest = home.join(&exe_name);
-            let _ = std::fs::copy(&exe, &dest);
-            let _ = std::fs::create_dir_all(home.join(".lrgex"));
-            let _ = std::fs::write(home.join(".lrgex").join("home"), "LRGEX Restore Home");
-            // Set canonical home in registry — ONE source of truth
-            config::set_canonical_home(&home);
 
             let lrgex_dir = home.join(".lrgex");
             let _ = std::fs::create_dir_all(&lrgex_dir);
+            let marker_path = lrgex_dir.join("home");
+            if !config::file_present_or_blocked(&marker_path) {
+                let _ = std::fs::write(&marker_path, "LRGEX Restore Home");
+            }
+
+            // Create a default folder list ONLY for a genuinely new empty home —
+            // never touch an existing home's list, copy, backups, or settings.
             let cfg_path = lrgex_dir.join("junction-config.json");
             let bak_path = lrgex_dir.join("junction-config.json.bak");
-            if !cfg_path.exists() && !bak_path.exists() && !config::home_has_backups(&home) {
+            if !reconnected
+                && !config::file_present_or_blocked(&cfg_path)
+                && !config::file_present_or_blocked(&bak_path)
+                && !config::home_has_backups(&home)
+            {
                 if let Ok(data) = serde_json::to_string_pretty(&config::Config::default()) {
                     let _ = std::fs::write(&cfg_path, data);
                 }
             }
 
-            // Clean up any stray .lrgex created in the ORIGINAL location (Desktop/Downloads).
-            let orig_lrgex = config::script_dir().join(".lrgex");
-            if orig_lrgex != home.join(".lrgex") {
+            // Set canonical home in registry — ONE source of truth
+            config::set_canonical_home(&home);
+
+            // Clean up any stray .lrgex created in the ORIGINAL location (Desktop/Downloads),
+            // using case-insensitive path comparison and never deleting any real home.
+            let orig_dir = config::script_dir();
+            let orig_lrgex = orig_dir.join(".lrgex");
+            if !config::same_path(&orig_lrgex.to_string_lossy(), &lrgex_dir.to_string_lossy())
+                && !ops::is_existing_home(&orig_dir)
+            {
                 let _ = std::fs::remove_dir_all(&orig_lrgex);
             }
 
-            // Flag: tell the new exe (launching from home) to enable right-click by default.
-            let _ = std::fs::write(home.join(".lrgex").join("enable-rc"), "");
+            // Enable right-click directly in the registry instead of writing a
+            // transient `enable-rc` file into the backup home folder.
+            if !is_rightclick_enabled() {
+                let _ = ops::set_rightclick_enabled(true, Some(&dest));
+            }
 
             let is_inno = config::is_inno_install();
 
@@ -2530,8 +2620,7 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
                     .map(std::path::PathBuf::from)
                     .unwrap_or_else(|| std::path::PathBuf::from("."));
                 let shortcut_path = desktop_dir.join("LRGEX Restore.lnk");
-                let target_exe = home.join(&exe_name);
-                let target_str = target_exe.to_string_lossy().to_string();
+                let target_str = dest.to_string_lossy().to_string();
                 let home_str = home.to_string_lossy().to_string();
                 // PowerShell -EncodedCommand: base64(UTF-16LE) — handles
                 // spaces/unicode in transport. Apostrophes need '' doubling.
@@ -2551,17 +2640,30 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
 
             // Tell the user where to find the app.
             let is_winget = exe.display().to_string().to_lowercase().contains("microsoft\\winget\\packages");
-            let setup_desc = if is_inno {
+            let cleanup_msg = if is_winget {
+                "\n\nThis copy was installed by winget — you can remove it with:\nwinget uninstall LRGEX.Restore".to_string()
+            } else {
+                format!("\n\nYou can delete this copy ({}).", exe.display())
+            };
+            let setup_desc = if reconnected {
+                if is_inno {
+                    format!(
+                        "Existing backup folder found and connected:\n{}\n\nUse the Desktop or Start Menu shortcut to launch it anytime.",
+                        home.display()
+                    )
+                } else {
+                    format!(
+                        "Existing backup folder found and connected:\n{}\n\nA desktop shortcut has been created — double-click it to launch.{}",
+                        home.display(),
+                        cleanup_msg
+                    )
+                }
+            } else if is_inno {
                 format!(
                     "LRGEX Restore is now configured at:\n{}\n\nUse the Desktop or Start Menu shortcut to launch it anytime.",
                     home.display()
                 )
             } else {
-                let cleanup_msg = if is_winget {
-                    "\n\nThis copy was installed by winget — you can remove it with:\nwinget uninstall LRGEX.Restore".to_string()
-                } else {
-                    format!("\n\nYou can delete this copy ({}).", exe.display())
-                };
                 format!(
                     "LRGEX Restore is now installed at:\n{}\n\nA desktop shortcut has been created — double-click it to launch.{}",
                     home.display(),
@@ -2576,7 +2678,6 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
                 .show();
 
             return Some(dest);
-        }
     }
     None
 }

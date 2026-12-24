@@ -879,7 +879,7 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
         let sep = std::path::MAIN_SEPARATOR;
         // L4: heal on the ACTUAL system drive (%SystemDrive%, not hardcoded c:) —
         // Windows installed on D:/E: previously never healed after a reinstall.
-        let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let sys_drive = system_drive();
         let prefix = format!("{}{}users{}", sys_drive.to_lowercase(), sep, sep);
         if lower.starts_with(&prefix) && !current_user.is_empty() {
             let after_prefix = &j.source_path[prefix.len()..];
@@ -1474,6 +1474,8 @@ pub fn legacy_raw_folder(source: &str) -> Option<PathBuf> {
 thread_local! {
     static TEST_VOLUME_GUIDS: std::cell::RefCell<Option<std::collections::HashMap<String, String>>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_SYSTEM_DRIVE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Test-only thread-local volume GUID override (zero code in release builds).
@@ -1481,6 +1483,14 @@ thread_local! {
 pub fn set_test_volume_guids(map: Option<std::collections::HashMap<String, String>>) {
     TEST_VOLUME_GUIDS.with(|cell| {
         *cell.borrow_mut() = map;
+    });
+}
+
+/// Test-only thread-local Windows system drive override (zero code in release builds).
+#[cfg(test)]
+pub fn set_test_system_drive(drive: Option<&str>) {
+    TEST_SYSTEM_DRIVE.with(|cell| {
+        *cell.borrow_mut() = drive.map(|d| d.to_string());
     });
 }
 
@@ -1528,6 +1538,21 @@ fn drive_letter(path: &str) -> Option<String> {
     }
 }
 
+/// Active Windows system drive letter (e.g. `"C:"`) from `%SystemDrive%`.
+/// Shared by user-name healing and drive-letter healing — never hardcoded.
+fn system_drive() -> String {
+    #[cfg(test)]
+    if let Some(d) = TEST_SYSTEM_DRIVE.with(|cell| cell.borrow().clone()) {
+        if let Some(letter) = drive_letter(d.trim()) {
+            return letter;
+        }
+    }
+    std::env::var("SystemDrive")
+        .ok()
+        .and_then(|v| drive_letter(v.trim()))
+        .unwrap_or_else(|| "C:".to_string())
+}
+
 /// Find which drive letter currently hosts the given volume GUID.
 /// `lookup` is injectable for tests.
 fn find_guid_letter(guid: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
@@ -1540,10 +1565,14 @@ fn find_guid_letter(guid: &str, lookup: impl Fn(&str) -> Option<String>) -> Opti
     None
 }
 
-/// v1.7 DRIVE HEALING: called from load_config for each junction with a
-/// non-system (non-contractable) absolute path. Three cases:
+/// v1.7 DRIVE HEALING: called from load_config (and read-only from
+/// pending_move_for_junction) for each junction's expanded path.
+/// Folders on the Windows system drive (%SystemDrive%) are NEVER followed to
+/// another drive — if an old Windows disk is plugged into a new PC as G:,
+/// saves on the new Windows drive must stay on the Windows drive.
+/// For all other drives, three cases:
 ///   1. Stored GUID, letter missing or reassigned → find GUID on another letter → heal + re-key.
-///   2. No stored GUID (pre-v1.7 config) + drive missing → LEGACY fallback:
+///   2. No stored GUID (pre-v1.7 config) + path missing → LEGACY fallback:
 ///      scan other drives for the SAME relative path — accept only if exactly one match.
 ///   3. Nothing found → leave untouched, log clearly (GUI Repair tool handles it).
 fn heal_drive_letter(source: &str, stored_guid: Option<&str>) -> Option<String> {
@@ -1552,6 +1581,7 @@ fn heal_drive_letter(source: &str, stored_guid: Option<&str>) -> Option<String> 
 
 fn heal_drive_letter_inner(source: &str, stored_guid: Option<&str>, log: bool) -> Option<String> {
     let letter = drive_letter(source)?; // only drive-letter paths
+    if letter.eq_ignore_ascii_case(&system_drive()) { return None; } // never follow Windows drive to another disk
     if source.len() < 4 { return None; } // bare "E:" — nothing relative to keep
     let rel = &source[3..]; // after "X:\"
     let current = volume_guid(&letter);
@@ -1983,5 +2013,192 @@ mod tests {
         assert!(parse_config_file(&bak_path).is_some(), ".bak must not be overwritten with corrupt primary");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn test_windows_drive_never_follows_to_other_drive_while_data_drive_heals() {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                set_test_system_drive(None);
+                set_test_volume_guids(None);
+                set_test_home_override(None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "lrgex_win_drive_stays_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".lrgex")).unwrap();
+        let _guard = Guard(root.clone());
+        set_test_home_override(Some(home.clone()));
+
+        // Real Windows drive (%SystemDrive%, e.g. C:), old Windows disk plugged in as G:,
+        // and a separate data drive that moved from D: to E:.
+        let sys = std::env::var("SystemDrive")
+            .ok()
+            .and_then(|v| drive_letter(v.trim()))
+            .unwrap_or_else(|| "C:".to_string())
+            .to_ascii_uppercase();
+        let old_win_disk = if sys == "G:" { "H:" } else { "G:" };
+        let data_old = if sys == "D:" { "M:" } else { "D:" };
+        let data_new = if sys == "E:" { "N:" } else { "E:" };
+
+        let mut guids = std::collections::HashMap::new();
+        guids.insert(sys.clone(), "{NEW-PC-WIN-DISK-GUID}".to_string());
+        guids.insert(old_win_disk.to_string(), "{OLD-PC-WIN-DISK-GUID}".to_string());
+        guids.insert(data_old.to_string(), "{OTHER-DATA-DISK-GUID}".to_string());
+        guids.insert(data_new.to_string(), "{MOVED-DATA-DISK-GUID}".to_string());
+        set_test_volume_guids(Some(guids));
+
+        // 1. User folder on Windows drive with stored GUID of old C: now on G: -> MUST stay on C:.
+        let user_folder = format!("{}\\Users\\Player\\AppData\\Roaming\\Sekiro", sys);
+        assert_eq!(
+            heal_drive_letter(&user_folder, Some("{OLD-PC-WIN-DISK-GUID}")),
+            None,
+            "user folder on Windows drive must never follow old Windows disk GUID to {}",
+            old_win_disk
+        );
+
+        // 2. Non-user folder on Windows drive (e.g. C:\Games\Saves) with old GUID -> MUST stay on C:.
+        let win_games = format!("{}\\Games\\Saves", sys);
+        assert_eq!(
+            heal_drive_letter(&win_games, Some("{OLD-PC-WIN-DISK-GUID}")),
+            None,
+            "folder on Windows drive must never follow old Windows disk GUID to {}",
+            old_win_disk
+        );
+
+        // 3. Data drive D: that became E: -> MUST still be followed.
+        let data_old_path = format!("{}\\Games\\Saves", data_old);
+        let data_new_path = format!("{}\\Games\\Saves", data_new);
+        assert_eq!(
+            heal_drive_letter(&data_old_path, Some("{MOVED-DATA-DISK-GUID}")).as_deref(),
+            Some(data_new_path.as_str()),
+            "data drive {} must still heal to {}",
+            data_old,
+            data_new
+        );
+
+        // 4. End-to-end load_config + pending_move_for_junction with backups present:
+        //    Windows-drive folders stay on C: (and are not waiting); data drive heals D: -> E:.
+        let appdata_sekiro = crate::pathutil::expand(r"%APPDATA%\Sekiro");
+        for src in [&appdata_sekiro, &win_games, &data_old_path] {
+            let k = pair_key(src);
+            let bdir = home.join("backup").join(&k);
+            std::fs::create_dir_all(&bdir).unwrap();
+            std::fs::write(bdir.join(format!("{}.tar.zst", k)), b"archive").unwrap();
+        }
+        assert!(
+            pending_move_for_junction(&appdata_sekiro, Some("{OLD-PC-WIN-DISK-GUID}")).is_none(),
+            "Windows-drive user folder must not be marked as pending drive move"
+        );
+        assert!(
+            pending_move_for_junction(&win_games, Some("{OLD-PC-WIN-DISK-GUID}")).is_none(),
+            "Windows-drive non-user folder must not be marked as pending drive move"
+        );
+        assert!(
+            pending_move_for_junction(&data_old_path, Some("{MOVED-DATA-DISK-GUID}")).is_some(),
+            "data-drive folder with moved GUID must still report pending move"
+        );
+
+        let seeded = serde_json::json!({
+            "Junctions": [
+                {
+                    "SourcePath": "%APPDATA%\\Sekiro",
+                    "AutoRestore": true,
+                    "Created": "test",
+                    "IsGame": true,
+                    "VolumeId": "{OLD-PC-WIN-DISK-GUID}"
+                },
+                {
+                    "SourcePath": win_games,
+                    "AutoRestore": true,
+                    "Created": "test",
+                    "IsGame": false,
+                    "VolumeId": "{OLD-PC-WIN-DISK-GUID}"
+                },
+                {
+                    "SourcePath": data_old_path,
+                    "AutoRestore": true,
+                    "Created": "test",
+                    "IsGame": false,
+                    "VolumeId": "{MOVED-DATA-DISK-GUID}"
+                }
+            ],
+            "SyncIntervalMinutes": 1440,
+            "MaxVersions": 2,
+            "ExcludedNames": []
+        });
+        std::fs::write(config_path(), serde_json::to_string_pretty(&seeded).unwrap()).unwrap();
+
+        let cfg = load_config();
+        assert!(
+            same_path(&cfg.junctions[0].source_path, &appdata_sekiro),
+            "AppData\\Roaming\\Sekiro must stay on {}, got {}",
+            sys,
+            cfg.junctions[0].source_path
+        );
+        assert!(
+            same_path(&cfg.junctions[1].source_path, &win_games),
+            "C:\\Games\\Saves must stay on {}, got {}",
+            sys,
+            cfg.junctions[1].source_path
+        );
+        assert!(
+            same_path(&cfg.junctions[2].source_path, &data_new_path),
+            "data drive folder must heal to {}, got {}",
+            data_new_path,
+            cfg.junctions[2].source_path
+        );
+        assert_eq!(cfg.junctions[0].waiting_since, None);
+        assert_eq!(cfg.junctions[1].waiting_since, None);
+
+        // 5. Legacy branch (no stored GUID): missing on Windows drive, exists uniquely on another drive.
+        //    Create a real dir under temp and override SystemDrive to a non-existent letter W:
+        //    so this works deterministically even on single-drive CI runners AND verifies we use
+        //    SystemDrive instead of a hardcoded "C:".
+        let legacy_real = root.join("LegacyOldDisk").join("Sekiro");
+        std::fs::create_dir_all(&legacy_real).unwrap();
+        let legacy_real_str = crate::pathutil::expand_short_path(&legacy_real.to_string_lossy());
+        let real_drive = drive_letter(&legacy_real_str).unwrap().to_ascii_uppercase();
+        let rel = &legacy_real_str[3..];
+        let fake_win = if real_drive == "W:" { "V:" } else { "W:" };
+        let fake_data = if real_drive == "Q:" || fake_win == "Q:" { "P:" } else { "Q:" };
+
+        set_test_system_drive(Some(fake_win));
+        let mut legacy_guids = std::collections::HashMap::new();
+        legacy_guids.insert(fake_win.to_string(), "{NEW-WIN-DISK}".to_string());
+        legacy_guids.insert(real_drive.clone(), "{OLD-WIN-DISK}".to_string());
+        set_test_volume_guids(Some(legacy_guids));
+
+        let missing_on_win = format!("{}\\{}", fake_win, rel);
+        assert!(
+            !std::path::Path::new(&missing_on_win).exists(),
+            "test precondition: {} must not exist",
+            missing_on_win
+        );
+        assert_eq!(
+            heal_drive_letter(&missing_on_win, None),
+            None,
+            "legacy no-GUID heal must never follow a missing Windows-drive folder to {}",
+            real_drive
+        );
+
+        // Contrast: same missing relative path on a DATA drive (not SystemDrive) still legacy-heals.
+        let missing_on_data = format!("{}\\{}", fake_data, rel);
+        assert_eq!(
+            heal_drive_letter(&missing_on_data, None).as_deref(),
+            Some(legacy_real_str.as_str()),
+            "legacy no-GUID heal must still work for non-system data drives"
+        );
     }
 }
