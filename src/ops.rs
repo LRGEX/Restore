@@ -781,7 +781,7 @@ pub fn add_folder_config(
     let name = leaf_name(&path_str);
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     if let Some(existing) = cfg
         .junctions
@@ -960,7 +960,7 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
 
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     if let Some(existing) = cfg
         .junctions
@@ -1029,7 +1029,7 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
 pub fn remove_folder_from_config(target: &str) -> Result<(String, String, bool), String> {
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     let source_path = cfg.junctions[idx].source_path.clone();
@@ -1164,7 +1164,7 @@ pub(crate) fn remove_folder_with_timeout_and_hook(
 
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     let source_path = cfg.junctions[idx].source_path.clone();
@@ -1204,7 +1204,7 @@ pub(crate) fn remove_folder_with_timeout_and_hook(
 pub fn set_auto_restore(target: &str, enabled: bool) -> Result<(String, bool), String> {
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     cfg.junctions[idx].auto_restore = enabled;
@@ -1218,7 +1218,7 @@ pub fn set_auto_restore(target: &str, enabled: bool) -> Result<(String, bool), S
 pub fn toggle_auto_restore(target: &str) -> Result<(String, bool), String> {
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     let next = !cfg.junctions[idx].auto_restore;
@@ -1245,7 +1245,7 @@ pub fn sync_one_pair(
 ) -> Result<SyncPairResult, String> {
     let cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     let j = &cfg.junctions[idx];
@@ -1343,7 +1343,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 name: "junction-config.json".into(),
                 path: config::config_path().to_string_lossy().to_string(),
                 outcome: "failed".into(),
-                message: config::UNREAD_CONFIG_MSG.into(),
+                message: config::unread_msg().into(),
             }],
             ok_count: 0,
             restored_count: 0,
@@ -1381,7 +1381,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 name: leaf,
                 path: j.source_path.clone(),
                 outcome: "failed".into(),
-                message: config::UNREAD_CONFIG_MSG.into(),
+                message: config::unread_msg().into(),
             });
             break;
         }
@@ -1556,7 +1556,7 @@ pub fn sync(target: Option<&str>, force: bool) -> Result<SyncReport, String> {
 pub fn resolve_restore_targets(target: Option<&str>, all: bool) -> Result<Vec<String>, String> {
     let cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     if cfg.junctions.is_empty() {
         return Err("No protected folders configured.".into());
@@ -1692,7 +1692,7 @@ pub fn try_run_auto_restore() -> Result<usize, String> {
         synclog::write(
             "[AUTORESTORE-ABORT] folder list cannot be read — autorestore skipped, nothing changed",
         );
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let mut restored = 0usize;
     for j in &cfg.junctions {
@@ -1919,7 +1919,7 @@ pub fn repair_folder_with_timeout(
 
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let idx = resolve_folder(&cfg, target).map_err(|e| e.to_string())?;
     let old_path = cfg.junctions[idx].source_path.clone();
@@ -2000,7 +2000,7 @@ pub(crate) fn set_interval_with_register(
     }
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let old_minutes = cfg.sync_interval_minutes;
     cfg.sync_interval_minutes = minutes;
@@ -2029,7 +2029,7 @@ pub fn set_max_versions(n: i32) -> Result<i32, String> {
     }
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     cfg.max_versions = n;
     if !config::save_config(&cfg) {
@@ -2046,7 +2046,7 @@ pub fn set_exclusions(names: Vec<String>) -> Result<Vec<String>, String> {
         .collect();
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     cfg.excluded_names = cleaned.clone();
     if !config::save_config(&cfg) {
@@ -2058,7 +2058,7 @@ pub fn set_exclusions(names: Vec<String>) -> Result<Vec<String>, String> {
 pub fn export_config(out_path: &Path) -> Result<usize, String> {
     let mut cfg = config::load_config();
     if cfg.unread {
-        return Err(config::UNREAD_CONFIG_MSG.into());
+        return Err(config::unread_msg().into());
     }
     let count = cfg.junctions.len();
     for j in &mut cfg.junctions {
@@ -2075,6 +2075,9 @@ pub fn import_config(in_path: &Path) -> Result<usize, String> {
     let raw = std::fs::read_to_string(in_path)
         .map_err(|e| format!("Could not read '{}': {}", in_path.display(), e))?;
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if config::is_newer_format(clean) {
+        return Err("This file was made by a newer version of LRGEX Restore. Please update LRGEX Restore first. Nothing was changed.".into());
+    }
     let val: serde_json::Value = serde_json::from_str(clean)
         .map_err(|_| "Could not read configuration file. Invalid format.".to_string())?;
     let has_junctions_array = val
@@ -4634,6 +4637,11 @@ mod tests {
         assert_eq!(h_ok.status, "GREEN");
         assert!(h_ok.label.starts_with("✔ 2 folders protected • "), "got: {}", h_ok.label);
 
+        // The last backup had a third folder that is not in the list any more
+        health::write_status(3, 0, 0, &[]);
+        let h_removed = health::evaluate_health(true, false);
+        assert!(h_removed.label.starts_with("✔ 2 folders protected • "), "got: {}", h_removed.label);
+
         // Failed sync -> exact 1.7.5 RED text
         health::write_status(1, 1, 0, &[]);
         let h_fail = health::evaluate_health(true, false);
@@ -4924,6 +4932,57 @@ mod tests {
         let ok_lines = log.lines().filter(|l| l.contains("[CONFIG-OK]")).count();
         assert_eq!(err_lines, 1, "must log [CONFIG-ERROR] once, not flood:\n{}", log);
         assert_eq!(ok_lines, 1, "must log [CONFIG-OK] once on recovery:\n{}", log);
+    }
+
+    #[test]
+    fn test_list_of_a_newer_app_is_never_changed() {
+        let th = TempHome::new("newer_list");
+        let folder = th.sources.join("Saves");
+        let other = th.sources.join("Other");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // This app writes its format, and a list up to 1.7.5 without a number is format 1
+        let path = config::config_path();
+        let bak = path.with_file_name("junction-config.json.bak");
+        let mine = std::fs::read_to_string(&path).unwrap();
+        assert!(mine.contains(&format!("\"Format\": {}", config::LIST_FORMAT)), "{}", mine);
+        let stale = config::load_config();
+        let old = mine.replace(&format!("\"Format\": {},", config::LIST_FORMAT), "");
+        std::fs::write(&path, &old).unwrap();
+        let loaded = config::try_load_config().unwrap();
+        assert_eq!((loaded.format, loaded.junctions.len()), (1, 1));
+
+        // A newer app wrote the list. Its copy is still the old one and must not come back
+        let export = th.home.join("newer.json");
+        for newer in [
+            mine.replace(&format!("\"Format\": {}", config::LIST_FORMAT), "\"Format\": 99"),
+            r#"{"Format": 99, "Junctions": "something completely different"}"#.to_string(),
+        ] {
+            std::fs::write(&path, &newer).unwrap();
+            std::fs::write(&bak, &mine).unwrap();
+            std::fs::write(&export, &newer).unwrap();
+
+            assert!(config::load_config().unread);
+            assert_eq!(config::try_load_config().err().unwrap(), config::NEWER_LIST_MSG);
+            assert_eq!(config::peek_config_state(), (true, 0));
+            assert_eq!(config::peek_config_for_init(&th.home).unwrap_err(), config::NEWER_LIST_MSG);
+            let h = health::evaluate_health(true, false);
+            assert_eq!(h.status, "RED");
+            assert!(h.label.contains("newer version"), "label={}", h.label);
+
+            let other = other.to_string_lossy();
+            assert_eq!(add_folder_config(&other, true, false).err().unwrap(), config::NEWER_LIST_MSG);
+            assert_eq!(start_new_list_and_add_folder(&other, true, false).err().unwrap(), config::NEWER_LIST_MSG);
+            assert!(import_config(&export).unwrap_err().contains("newer version"));
+            assert!(!config::save_config(&stale), "a list read before the update must not be saved over it");
+            assert!(sync_all(true).ok_count == 0);
+            config::update_list_copy();
+
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+            assert_eq!(std::fs::read_to_string(&bak).unwrap(), mine);
+        }
     }
 
     #[test]

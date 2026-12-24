@@ -342,13 +342,13 @@ slint::slint! {
                 x: 8px;
                 y: 40px;
                 width: 240px;
-                height: 308px;
+                height: menu-lines.preferred-height;
                 background: #191919;
                 border-radius: 4px;
                 border-width: 1px;
                 border-color: #3a3a3a;
 
-                VerticalLayout {
+                menu-lines := VerticalLayout {
                     MenuItem {
                         label: "Junction Health Check";
                         clicked => { root.health-clicked(); root.menu-open = false; }
@@ -794,6 +794,11 @@ fn fmt_dur(secs: f64) -> String {
 /// Native Windows Yes/No confirmation dialog with **No** as the default button
 /// (`MB_DEFBUTTON2`) so pressing Enter never accidentally starts a new list.
 fn confirm_start_new_list() -> bool {
+    // A list of a newer app is not damaged, so there is nothing to ask
+    if config::list_is_newer() {
+        show_unread_list_dialog();
+        return false;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -828,7 +833,7 @@ fn confirm_start_new_list() -> bool {
 fn show_unread_list_dialog() {
     rfd::MessageDialog::new()
         .set_title("Folder List Unreadable")
-        .set_description(config::UNREAD_CONFIG_MSG)
+        .set_description(config::unread_msg())
         .set_buttons(rfd::MessageButtons::Ok)
         .show();
 }
@@ -862,7 +867,7 @@ fn prompt_and_add_folder(
 
 use crate::{config, sync, health, synclog, ops};
 
-pub fn run() {
+pub fn run() -> Option<std::path::PathBuf> {
     // Startup sweep: clean up orphaned temp files from killed compressions
     // (skipped when the folder list cannot be read — Step 4a).
     config::migrate_to_data_dir();
@@ -890,7 +895,7 @@ pub fn run() {
                     .set_description(&format!("LRGEX Restore is already installed at:\n{}\n\nOpen it from there.\n\nTo move: Tools -> Unlink from Windows first, then run this exe again.", existing_str))
                     .set_buttons(rfd::MessageButtons::Ok)
                     .show();
-                return;
+                return None;
             } else {
                 // Old home is gone — clean up ALL stale references (full cascade):
                 use std::os::windows::process::CommandExt;
@@ -910,8 +915,7 @@ pub fn run() {
                 // New exe on next launch registers fresh task (register_sync_task at line ~708).
             }
         }
-        setup_home();
-        return;
+        return setup_home();
     }
 
     // Migration: if canonical home not in registry yet, promote current home
@@ -942,7 +946,7 @@ pub fn run() {
                 .set_description(&format!("This is not the installed copy.\n\nThe real installation is at:\n{}", canonical.display()))
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
-            return;
+            return None;
             }
         }
     }
@@ -2108,7 +2112,7 @@ pub fn run() {
                 last_cfg_state = Some(state);
                 refresh_folders(&a);
                 if state.0 {
-                    let text: slint::SharedString = " ⚠ Folder list can't be read — nothing changed ".into();
+                    let text: slint::SharedString = format!(" {} ", config::unread_label()).into();
                     let red = slint::Color::from_rgb_u8(200, 30, 30);
                     *cache.lock().unwrap() = (text.clone(), red);
                     a.set_health_text(text);
@@ -2419,7 +2423,7 @@ fn base64_utf16le(data: &[u8]) -> String {
     out
 }
 
-fn setup_home() {
+fn setup_home() -> Option<std::path::PathBuf> {
     rfd::MessageDialog::new()
         .set_title("First Run Setup")
         .set_description("Pick the folder where LRGEX Restore will live.
@@ -2457,7 +2461,7 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
                     .pick_folder()
                 {
                     Some(f) => f,
-                    None => return, // cancelled setup entirely
+                    None => return None, // cancelled setup entirely
                 }
             }
         };
@@ -2559,9 +2563,10 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
 
-            let _ = std::process::Command::new(&dest).spawn();
+            return Some(dest);
         }
     }
+    None
 }
 
 fn refresh_folders(app: &App) {

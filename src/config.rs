@@ -27,6 +27,9 @@ pub struct Junction {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct Config {
+    /// See `LIST_FORMAT`. Lists up to 1.7.5 have no number, they are format 1.
+    #[serde(default = "default_format")]
+    pub format: u64,
     #[serde(default, rename = "Junctions")]
     pub junctions: Vec<Junction>,
     #[serde(default = "default_interval", rename = "SyncIntervalMinutes")]
@@ -43,12 +46,22 @@ pub struct Config {
     pub unread: bool,
 }
 
+/// The format of everything in the backup folder: the folder list and the backups.
+///
+/// It is not the version of the app. Raise it only when an older app could misread or damage what
+/// this app writes. Every app from 1.8.0 on then stops, changes nothing and asks for an update.
+/// The other direction must ALWAYS work: this app reads and restores every format from 1 up to
+/// this number. Never remove the code that reads an older one.
+pub const LIST_FORMAT: u64 = 1;
+
+fn default_format() -> u64 { 1 }
 fn default_interval() -> i32 { 1440 }
 fn default_max_versions() -> i32 { 2 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
+            format: LIST_FORMAT,
             junctions: vec![],
             sync_interval_minutes: 1440,
             excluded_names: vec![],
@@ -61,6 +74,40 @@ impl Default for Config {
 /// Shared customer-facing message when `junction-config.json` cannot be read.
 pub const UNREAD_CONFIG_MSG: &str =
     "Your folder list can't be read right now. Nothing was changed, and your backups are not deleted.";
+
+/// The same, when the reason is an older app than the one that wrote the list.
+pub const NEWER_LIST_MSG: &str =
+    "This backup folder was made by a newer version of LRGEX Restore. Please update LRGEX Restore on this PC. Nothing was changed, and your backups are not deleted.";
+
+/// The number is read alone, because the rest of a newer list can look completely different.
+pub fn is_newer_format(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|list| list.get("Format")?.as_u64())
+        .is_some_and(|format| format > LIST_FORMAT)
+}
+
+/// True when the folder list, or its copy, was written by a newer app.
+pub fn list_is_newer() -> bool {
+    let path = config_path();
+    [path.with_file_name("junction-config.json.bak"), path]
+        .iter()
+        .any(|p| std::fs::read_to_string(p).is_ok_and(|raw| is_newer_format(raw.trim_start_matches('\u{feff}'))))
+}
+
+/// Why the folder list cannot be used, for the customer.
+pub fn unread_msg() -> &'static str {
+    if list_is_newer() { NEWER_LIST_MSG } else { UNREAD_CONFIG_MSG }
+}
+
+/// The same for the health bar of the window.
+pub fn unread_label() -> &'static str {
+    if list_is_newer() {
+        "⚠ Backup folder is from a newer version — please update"
+    } else {
+        "⚠ Folder list can't be read — nothing changed"
+    }
+}
 
 static HOME_OVERRIDE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
@@ -252,8 +299,8 @@ pub fn update_list_copy() {
         return;
     };
     let bak = path.with_file_name("junction-config.json.bak");
-    // An empty list never replaces a copy with folders in it
-    if !cfg.junctions.is_empty() && std::fs::read(&bak).ok().as_deref() != Some(clean.as_bytes()) {
+    // An empty list never replaces a copy with folders in it, and an older one never a newer copy
+    if !cfg.junctions.is_empty() && !list_is_newer() && std::fs::read(&bak).ok().as_deref() != Some(clean.as_bytes()) {
         write_copy(&bak, clean.as_bytes());
     }
 }
@@ -261,6 +308,9 @@ pub fn update_list_copy() {
 fn parse_config_file(path: &Path) -> Option<(Config, String)> {
     let raw = std::fs::read_to_string(path).ok()?;
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+    if is_newer_format(&clean) {
+        return None;
+    }
     let cfg: Config = serde_json::from_str(&clean).ok()?;
     Some((cfg, clean))
 }
@@ -348,8 +398,10 @@ fn note_config_read_state(unread: bool, detail: &str) {
 /// - `Damaged`: file was opened and read, but contains invalid JSON
 /// - `LockedOrUnopenable`: file exists (or metadata failed for non-NotFound reason)
 ///   and could not be opened/read (e.g. cloud drive lock or offline placeholder).
+/// - `Newer`: written by a newer app, so its copy is not used either (see `LIST_FORMAT`)
 enum PrimaryReadState {
     Ok(Config, String),
+    Newer,
     Missing,
     Damaged,
     LockedOrUnopenable,
@@ -360,6 +412,9 @@ fn read_primary_config(path: &Path) -> PrimaryReadState {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(raw) => {
                 let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw).to_string();
+                if is_newer_format(&clean) {
+                    return PrimaryReadState::Newer;
+                }
                 match serde_json::from_str::<Config>(&clean) {
                     Ok(cfg) => PrimaryReadState::Ok(cfg, clean),
                     Err(_) => PrimaryReadState::Damaged,
@@ -472,6 +527,9 @@ pub fn peek_config_state() -> (bool, u64) {
     if let PrimaryReadState::Ok(cfg, _) = primary_state {
         return (false, config_state_fingerprint(&cfg));
     }
+    if matches!(primary_state, PrimaryReadState::Newer) {
+        return (true, 0);
+    }
     let bak = path.with_file_name("junction-config.json.bak");
     if let Some((cfg, _)) = parse_config_file(&bak) {
         return (false, config_state_fingerprint(&cfg));
@@ -498,6 +556,9 @@ pub fn peek_config_for_init(home_dir: &Path) -> Result<(usize, i32), String> {
     let primary_state = read_primary_config(&path);
     if let PrimaryReadState::Ok(cfg, _) = primary_state {
         return Ok((cfg.junctions.len(), cfg.sync_interval_minutes));
+    }
+    if matches!(primary_state, PrimaryReadState::Newer) {
+        return Err(NEWER_LIST_MSG.to_string());
     }
     if let Some((cfg, _)) = parse_config_file(&bak) {
         return Ok((cfg.junctions.len(), cfg.sync_interval_minutes));
@@ -538,6 +599,10 @@ impl ArchivedConfigFiles {
 /// confirmation to start a new list). If archiving fails partway through, rolls
 /// back any already-archived file so nothing on disk changed.
 pub fn archive_unreadable_config() -> Result<ArchivedConfigFiles, String> {
+    // It is not damaged, so nothing may take its place
+    if list_is_newer() {
+        return Err(NEWER_LIST_MSG.to_string());
+    }
     let path = config_path();
     let bak = path.with_file_name("junction-config.json.bak");
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -609,7 +674,13 @@ pub fn save_config(cfg: &Config) -> bool {
         );
         return false;
     }
+    // Another PC with a newer app may have written it since this app has read it
+    if list_is_newer() {
+        crate::synclog::write("[CONFIG-REFUSE] the folder list is from a newer version — existing file untouched");
+        return false;
+    }
     let mut cfg = cfg.clone();
+    cfg.format = LIST_FORMAT;
     let now = now_unix_secs();
     for j in &mut cfg.junctions {
         // While a folder is waiting for a locked backup move (short-path or
@@ -702,7 +773,7 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                         return Err(format!(
                             "Could not read or parse '{}' (and backup recovery failed). {}",
                             path.display(),
-                            UNREAD_CONFIG_MSG
+                            unread_msg()
                         ));
                     }
                     let home_dir = path
@@ -717,13 +788,17 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                         return Err(format!(
                             "Folder list '{}' is missing while backups exist in this home (cloud drive may still be syncing). {}",
                             path.display(),
-                            UNREAD_CONFIG_MSG
+                            unread_msg()
                         ));
                     }
                     note_config_read_state(false, "");
                     return Ok(Config::default());
                 }
             }
+        }
+        PrimaryReadState::Newer => {
+            note_config_read_state(true, "the folder list is from a newer version — nothing changed");
+            return Err(NEWER_LIST_MSG.to_string());
         }
         PrimaryReadState::LockedOrUnopenable => {
             // Primary file exists but cannot be opened (e.g. short cloud drive lock / offline).
@@ -741,7 +816,7 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                     return Err(format!(
                         "Could not open '{}' (and backup recovery failed). {}",
                         path.display(),
-                        UNREAD_CONFIG_MSG
+                        unread_msg()
                     ));
                 }
             }
