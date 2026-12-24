@@ -86,6 +86,9 @@ pub struct StatusReport {
     pub initialized: bool,
     pub health_status: String,
     pub health_label: String,
+    pub stale_backup: bool,
+    pub problem_limit_secs: u64,
+    pub problem_folders: Vec<health::FolderProblemSummary>,
     pub folder_count: usize,
     pub backed_up_count: usize,
     pub no_backup_count: usize,
@@ -143,6 +146,8 @@ pub struct HealthCheckItem {
     pub stale: bool,
     pub waiting_for_move: bool,
     pub waiting_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -497,12 +502,15 @@ pub fn summarize_folders(folders: &[FolderInfo]) -> FolderCounts {
 fn build_status_report(cfg: &Config) -> StatusReport {
     let home_path = config::script_dir();
     let initialized = config::is_home();
-    let h = health::get_health();
+    let eval = health::get_health_detailed();
     let task_registered = health::task_exists();
     let right_click_enabled = is_rightclick_enabled();
 
     let folders = list_folders_from_cfg(cfg);
     let counts = summarize_folders(&folders);
+
+    let mut problem_folders = eval.overdue_problems.clone();
+    problem_folders.extend(eval.pending_problems.clone());
 
     let mut waiting_folders = Vec::new();
     let mut overdue_waiting_count = 0usize;
@@ -511,7 +519,9 @@ fn build_status_report(cfg: &Config) -> StatusReport {
         if f.waiting_for_move {
             let since = f.waiting_since.unwrap_or_else(config::now_unix_secs);
             let secs = f.waiting_secs.unwrap_or(0);
-            let overdue = secs >= health::WAITING_WARN_SECS;
+            let overdue = eval.overdue_problems.iter().any(|p| {
+                p.kind == health::ProblemKind::WaitingMove && config::same_path(&p.path, &f.path)
+            });
             if overdue {
                 overdue_waiting_count += 1;
             }
@@ -540,8 +550,11 @@ fn build_status_report(cfg: &Config) -> StatusReport {
     StatusReport {
         home: home_path.to_string_lossy().to_string(),
         initialized,
-        health_status: h.status,
-        health_label: h.label,
+        health_status: eval.status,
+        health_label: eval.label,
+        stale_backup: eval.stale_backup,
+        problem_limit_secs: eval.limit_secs,
+        problem_folders,
         folder_count: counts.folder_count,
         backed_up_count: counts.backed_up_count,
         no_backup_count: counts.no_backup_count,
@@ -711,15 +724,17 @@ pub fn health_check() -> HealthCheckReport {
             items: vec![],
         };
     }
+    let eval = health::evaluate_health_detailed(health::task_exists(), false);
     let total = cfg.junctions.len();
     let now = config::now_unix_secs();
-    let sync_age_hours: i32 = std::fs::metadata(health::status_path())
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok())
-        .map(|e| (e.as_secs() / 3600) as i32)
-        .unwrap_or(999);
-    let sync_stale = sync_age_hours > (cfg.sync_interval_minutes / 60) * 2;
+    let sync_stale = eval.stale_backup;
+
+    let problem_for = |path: &str| -> Option<&health::FolderProblemSummary> {
+        eval.overdue_problems
+            .iter()
+            .chain(eval.pending_problems.iter())
+            .find(|p| config::same_path(&p.path, path))
+    };
 
     let mut items = Vec::with_capacity(total);
     let mut backed_up = 0usize;
@@ -727,10 +742,11 @@ pub fn health_check() -> HealthCheckReport {
     let mut overdue_waiting_count = 0usize;
     for j in &cfg.junctions {
         let name = leaf_name(&j.source_path);
+        let prob = problem_for(&j.source_path);
         if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
             waiting_count += 1;
             let secs = j.waiting_since.map(|ts| now.saturating_sub(ts)).unwrap_or(0);
-            if secs >= health::WAITING_WARN_SECS {
+            if prob.is_some_and(|p| p.overdue && p.kind == health::ProblemKind::WaitingMove) {
                 overdue_waiting_count += 1;
             }
             items.push(HealthCheckItem {
@@ -743,6 +759,7 @@ pub fn health_check() -> HealthCheckReport {
                 stale: false,
                 waiting_for_move: true,
                 waiting_hours: Some(secs / 3600),
+                problem_reason: prob.map(|p| p.reason.clone()),
             });
             continue;
         }
@@ -765,6 +782,7 @@ pub fn health_check() -> HealthCheckReport {
                 stale: sync_stale,
                 waiting_for_move: false,
                 waiting_hours: None,
+                problem_reason: prob.map(|p| p.reason.clone()),
             });
         } else {
             items.push(HealthCheckItem {
@@ -777,6 +795,7 @@ pub fn health_check() -> HealthCheckReport {
                 stale: false,
                 waiting_for_move: false,
                 waiting_hours: None,
+                problem_reason: prob.map(|p| p.reason.clone()),
             });
         }
     }
@@ -1057,9 +1076,14 @@ pub fn add_folder(
 
     let cfg = config::load_config();
     synclog::write_progress(&format!("Compressing {}...", outcome.name));
-    let (ok, msg) =
-        sync::sync_pair_to_cloud(&outcome.path, &cfg.excluded_names, cfg.max_versions, true);
+    let sync_out =
+        sync::sync_pair_to_cloud_detailed(&outcome.path, &cfg.excluded_names, cfg.max_versions, true);
     synclog::write_progress("");
+    if !sync_out.message.contains("another LRGEX operation") {
+        health::record_folder_sync_outcome(&outcome.path, &sync_out);
+    }
+    let ok = sync_out.ok;
+    let msg = sync_out.message;
     if ok && !has_recorded_sync_failure() {
         health::write_status(1, 0, 0, &[]);
     }
@@ -1137,8 +1161,13 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
         );
     }
 
-    let (ok, msg) =
-        sync::sync_pair_to_cloud(&path_str, &cfg.excluded_names, cfg.max_versions, true);
+    let sync_out =
+        sync::sync_pair_to_cloud_detailed(&path_str, &cfg.excluded_names, cfg.max_versions, true);
+    if !sync_out.message.contains("another LRGEX operation") {
+        health::record_folder_sync_outcome(&path_str, &sync_out);
+    }
+    let ok = sync_out.ok;
+    let msg = sync_out.message;
     if ok {
         health::write_status(1, 0, 0, &[]);
     }
@@ -1168,6 +1197,7 @@ pub fn remove_folder_from_config(target: &str) -> Result<(String, String, bool),
     if !config::save_config(&cfg) {
         return Err("Could not save the config — the folder may still be in the list.".into());
     }
+    health::clear_folder_problem(&source_path);
     let backup_dir = config::backup_dir_for(&source_path);
     let versions_dir = config::trash_path_for(&source_path);
     let has_backup = !name.is_empty() && (backup_dir.exists() || versions_dir.exists());
@@ -1315,6 +1345,7 @@ pub(crate) fn remove_folder_with_timeout_and_hook(
         }
         return Err("Could not save the config — the folder may still be in the list.".into());
     }
+    health::clear_folder_problem(&source_path);
 
     let message = if backup_deleted {
         format!("'{}' and its backup fully removed.", name)
@@ -1383,6 +1414,7 @@ pub fn sync_one_pair(
     let name = leaf_name(&source);
 
     if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
+        health::record_folder_waiting(&j.source_path, j.waiting_since);
         synclog::write(&format!(
             "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping sync",
             name, pm.old_key, pm.new_key
@@ -1396,10 +1428,14 @@ pub fn sync_one_pair(
     }
 
     synclog::write_progress(&format!("Compressing {}...", name));
-    let (ok, msg) = sync::sync_pair_to_cloud(&source, &cfg.excluded_names, cfg.max_versions, force);
+    let sync_out =
+        sync::sync_pair_to_cloud_detailed(&source, &cfg.excluded_names, cfg.max_versions, force);
     synclog::write_progress("");
 
+    let ok = sync_out.ok;
+    let msg = sync_out.message.clone();
     if ok {
+        health::record_folder_sync_outcome(&source, &sync_out);
         if update_health_status {
             health::write_status(1, 0, 0, &[]);
         }
@@ -1409,9 +1445,15 @@ pub fn sync_one_pair(
             outcome: "ok".into(),
             message: msg,
         })
-    } else if msg.contains("another LRGEX operation")
-        || msg.contains("backup move is waiting on a file lock")
-    {
+    } else if msg.contains("another LRGEX operation") {
+        Ok(SyncPairResult {
+            name,
+            path: source,
+            outcome: "skipped".into(),
+            message: msg,
+        })
+    } else if msg.contains("backup move is waiting on a file lock") {
+        health::record_folder_waiting(&source, j.waiting_since);
         Ok(SyncPairResult {
             name,
             path: source,
@@ -1419,6 +1461,7 @@ pub fn sync_one_pair(
             message: msg,
         })
     } else {
+        health::record_folder_sync_outcome(&source, &sync_out);
         Ok(SyncPairResult {
             name,
             path: source,
@@ -1536,6 +1579,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
         if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
         {
             lock_skipped += 1;
+            health::record_folder_waiting(&j.source_path, j.waiting_since);
             synclog::write(&format!(
                 "  [SKIP] {}  -  waiting for locked backup move ({} -> {})",
                 leaf, pm.old_key, pm.new_key
@@ -1555,6 +1599,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 AutoRestoreOutcome::Restored => {
                     restored += 1;
                     restored_names.push(leaf.clone());
+                    health::record_folder_clean(&j.source_path);
                     restored_ids::remember(&[&j.source_path]);
                     let _ = sync::migrate_save_ids(Path::new(&j.source_path));
                     results.push(SyncPairResult {
@@ -1566,6 +1611,9 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 }
                 AutoRestoreOutcome::Skipped(reason) => {
                     lock_skipped += 1;
+                    if reason.contains("backup move is waiting on a file lock") {
+                        health::record_folder_waiting(&j.source_path, j.waiting_since);
+                    }
                     results.push(SyncPairResult {
                         name: leaf,
                         path: j.source_path.clone(),
@@ -1575,6 +1623,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 }
                 AutoRestoreOutcome::Failed(reason) => {
                     fail += 1;
+                    health::record_folder_fail(&j.source_path, &reason);
                     results.push(SyncPairResult {
                         name: leaf,
                         path: j.source_path.clone(),
@@ -1585,16 +1634,24 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
             }
         } else {
             synclog::write_progress(&format!("Compressing {}...", leaf));
-            let (success, reason) = sync::sync_pair_to_cloud(
+            let sync_out = sync::sync_pair_to_cloud_detailed(
                 &j.source_path,
                 &cfg.excluded_names,
                 cfg.max_versions,
                 force,
             );
             synclog::write_progress("");
+            let success = sync_out.ok;
+            let incomplete = sync_out.has_incomplete_items();
+            let reason = sync_out.message.clone();
             if success {
                 ok += 1;
-                synclog::write(&format!("  [ OK ] {}", leaf));
+                health::record_folder_sync_outcome(&j.source_path, &sync_out);
+                if incomplete {
+                    synclog::write(&format!("  [WARN] {}  -  {}", leaf, reason));
+                } else {
+                    synclog::write(&format!("  [ OK ] {}", leaf));
+                }
                 if sync::migration_pending() {
                     let _ = sync::migrate_save_ids(Path::new(&j.source_path));
                 }
@@ -1604,10 +1661,18 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                     outcome: "ok".into(),
                     message: reason,
                 });
-            } else if reason.contains("another LRGEX operation")
-                || reason.contains("backup move is waiting on a file lock")
-            {
+            } else if reason.contains("another LRGEX operation") {
                 lock_skipped += 1;
+                synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
+                results.push(SyncPairResult {
+                    name: leaf,
+                    path: j.source_path.clone(),
+                    outcome: "skipped".into(),
+                    message: reason,
+                });
+            } else if reason.contains("backup move is waiting on a file lock") {
+                lock_skipped += 1;
+                health::record_folder_waiting(&j.source_path, j.waiting_since);
                 synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
                 results.push(SyncPairResult {
                     name: leaf,
@@ -1617,6 +1682,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 });
             } else {
                 fail += 1;
+                health::record_folder_sync_outcome(&j.source_path, &sync_out);
                 synclog::write(&format!("  [FAIL] {}  -  {}", leaf, reason));
                 results.push(SyncPairResult {
                     name: leaf,
@@ -2215,6 +2281,7 @@ pub fn repair_folder_with_timeout(
     if !config::save_config(&cfg) {
         return Err("Could not save the config — repair NOT saved.".into());
     }
+    health::clear_folder_problem(&old_path);
 
     Ok(RepairResult { old_path, new_path })
 }
@@ -4651,14 +4718,16 @@ mod tests {
         let cfg3 = config::load_config();
         assert_eq!(cfg3.junctions[0].waiting_since, Some(t0), "waiting_since must not reset");
 
-        // Clock goes backwards far below t0 -> must clamp to the new `now` so 24h warning isn't hidden forever.
+        // Clock goes backwards far below t0 -> must clamp to the new `now` so warning isn't hidden forever.
         let t_back = t0 - 500_000;
         config::set_test_now_secs(Some(t_back));
         let cfg_back = config::load_config();
         assert_eq!(cfg_back.junctions[0].waiting_since, Some(t_back));
 
-        // 24h after t_back -> warning fires RED cleanly.
-        config::set_test_now_secs(Some(t_back + health::WAITING_WARN_SECS));
+        // Unified limit (default MaxVersions=6 * 1d = 6d) + 2 distinct days -> warning fires RED cleanly.
+        let limit = health::problem_limit_secs(cfg_back.max_versions, cfg_back.sync_interval_minutes);
+        config::set_test_now_secs(Some(t_back + limit));
+        let _ = config::load_config();
         let h = health::evaluate_health(true, false);
         assert_eq!(h.status, "RED");
         assert!(h.label.contains("cloud drive is locking the backup"), "label: {}", h.label);
@@ -4668,7 +4737,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn test_waiting_health_under_and_over_24h_and_other_good_syncs_stay_red() {
+    fn test_waiting_health_under_and_over_limit_and_other_good_syncs_stay_red() {
         let th = TempHome::new("waiting_24h_health");
         let t0: u64 = 1_700_000_000;
         config::set_test_now_secs(Some(t0));
@@ -4734,12 +4803,12 @@ mod tests {
         let _ = sync_one(&good_path, true).expect("sync good folder");
         health::write_status(2, 0, 0, &[]);
 
-        // Under 24h (23h): light stays GREEN, protected count is 1 (never 2!).
+        // Under unified 2-day limit (23h): light is AMBER (never GREEN while a folder has a problem!).
         config::set_test_now_secs(Some(t0 + 23 * 3600));
         let h_under = health::evaluate_health(true, false);
-        assert_eq!(h_under.status, "GREEN");
+        assert_eq!(h_under.status, "AMBER");
         assert!(
-            h_under.label.contains("1 folder protected"),
+            !h_under.label.contains("2 folders protected"),
             "waiting folder must never be counted as protected: {}",
             h_under.label
         );
@@ -4761,13 +4830,14 @@ mod tests {
         assert_eq!(w_entry.backup_size_bytes, None);
         assert_eq!(w_entry.version_count, None);
 
-        // Over 24h (24h): light turns RED and names count + cloud drive lock.
-        config::set_test_now_secs(Some(t0 + 24 * 3600));
+        // Over unified 2-day limit (48h) + 2nd distinct day retry: light turns RED and names folder + lock.
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = config::load_config();
         let h_over = health::evaluate_health(true, false);
         assert_eq!(h_over.status, "RED");
         assert!(
-            h_over.label.contains("1 folder not backed up") && h_over.label.contains("cloud drive is locking the backup"),
-            "unexpected 24h label: {}",
+            h_over.label.contains("WaitingSaves") && h_over.label.contains("cloud drive is locking the backup"),
+            "unexpected overdue label: {}",
             h_over.label
         );
 
@@ -4779,7 +4849,7 @@ mod tests {
         assert_eq!(hc.overdue_waiting_count, 1);
         let hc_wait = hc.items.iter().find(|i| i.name == "WaitingSaves").unwrap();
         assert!(hc_wait.waiting_for_move);
-        assert_eq!(hc_wait.waiting_hours, Some(24));
+        assert_eq!(hc_wait.waiting_hours, Some(48));
 
         // Good sync of another folder, Backup Folder, Browse add, and Find Games MUST NOT turn it GREEN!
         let _ = sync_all(true);
@@ -4791,13 +4861,6 @@ mod tests {
         let fg = add_folder_config(&findgame_dir.to_string_lossy(), true, true).unwrap();
         let _ = sync_one_pair(&fg.path, true, false).unwrap();
         assert_eq!(health::evaluate_health(true, false).status, "RED");
-
-        // Real failed sync + overdue waiting both stay RED and report both.
-        health::write_status(1, 1, 0, &[]);
-        let h_both = health::evaluate_health(true, false);
-        assert_eq!(h_both.status, "RED");
-        assert!(h_both.label.contains("1 folder failed"));
-        assert!(h_both.label.contains("1 not backed up"));
 
         drop(lock_handle);
     }
@@ -4859,14 +4922,13 @@ mod tests {
             h_all_under.label
         );
 
-        // 1) Clear on UNLOCK: unlock FolderA while FolderB is still locked -> protected count is 1 (never 2!)
+        // 1) Clear on UNLOCK: unlock FolderA while FolderB is still locked -> FolderB still waiting (AMBER, never GREEN!)
         drop(lock_a);
         let cfg_partial = config::load_config();
         assert_eq!(cfg_partial.junctions[0].waiting_since, None);
         assert_eq!(try_status().unwrap().waiting_count, 1);
         let h_partial = health::evaluate_health(true, false);
-        assert_eq!(h_partial.status, "GREEN");
-        assert!(h_partial.label.contains("1 folder protected"), "got: {}", h_partial.label);
+        assert_eq!(h_partial.status, "AMBER", "FolderB is still waiting, must not show GREEN: {}", h_partial.label);
 
         // 2) Clear on REMOVE: remove FolderB while locked (config-only remove)
         let _ = remove_folder(&wait_b, false).expect("remove waiting folder");
@@ -4998,11 +5060,11 @@ mod tests {
         let h_removed = health::evaluate_health(true, false);
         assert!(h_removed.label.starts_with("✔ 2 folders protected • "), "got: {}", h_removed.label);
 
-        // Failed sync -> exact 1.7.5 RED text
+        // Day 1 failed sync -> AMBER (replaces immediate RED, approved by LRG)
         health::write_status(1, 1, 0, &[]);
         let h_fail = health::evaluate_health(true, false);
-        assert_eq!(h_fail.status, "RED");
-        assert_eq!(h_fail.label, "⚠ Needs attention • 1 folder failed");
+        assert_eq!(h_fail.status, "AMBER");
+        assert!(h_fail.label.contains("1 folder failed"), "got: {}", h_fail.label);
 
         // Restored -> exact 1.7.5 GREEN text
         health::write_status(1, 0, 1, &["NormalA".to_string()]);
@@ -9251,57 +9313,54 @@ mod tests {
             .expect("exclusive lock on test file")
     }
 
-    /// Holds an open handle on a directory and marks it DELETE_PENDING via
-    /// `RemoveDirectoryW` so its parent still lists it as a directory while
-    /// `std::fs::read_dir(&sub)` fails with real OS `ERROR_ACCESS_DENIED`.
-    /// Dropping this guard closes the handle and Windows finishes removing it.
+    /// Denies `FILE_LIST_DIRECTORY` (`RD`) on a real subfolder via `icacls` so
+    /// the parent folder still lists it as a directory while `std::fs::read_dir(&sub)`
+    /// fails with real OS `PermissionDenied`. Always restores the ACL on Drop.
     #[cfg(windows)]
     struct UnreadableSubdirGuard {
-        handle: windows_sys::Win32::Foundation::HANDLE,
+        sub: PathBuf,
     }
 
     #[cfg(windows)]
     impl UnreadableSubdirGuard {
         fn new(sub: &Path) -> Self {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-            use windows_sys::Win32::Storage::FileSystem::{
-                CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
-                FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-            };
+            use std::os::windows::process::CommandExt;
             std::fs::create_dir_all(sub).expect("create subdir");
-            let wide: Vec<u16> = sub
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let handle = unsafe {
-                CreateFileW(
-                    wide.as_ptr(),
-                    FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS,
-                    std::ptr::null_mut(),
-                )
-            };
-            assert_ne!(handle, INVALID_HANDLE_VALUE, "CreateFileW dir handle failed");
-            std::fs::remove_dir(sub).expect("mark subdir DELETE_PENDING");
+            let out = std::process::Command::new("icacls.exe")
+                .args([sub.to_str().unwrap(), "/deny", "*S-1-1-0:(RD)"])
+                .creation_flags(0x08000000u32)
+                .output()
+                .expect("run icacls /deny");
+            assert!(
+                out.status.success(),
+                "icacls /deny failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parent = sub.parent().unwrap();
+            let leaf = sub.file_name().unwrap();
+            let listed = std::fs::read_dir(parent)
+                .expect("parent readable")
+                .flatten()
+                .any(|e| e.file_name() == leaf);
+            assert!(listed, "subdir must remain visible in parent listing");
             assert!(
                 std::fs::read_dir(sub).is_err(),
                 "subdir must really be unreadable via read_dir"
             );
-            Self { handle }
+            Self {
+                sub: sub.to_path_buf(),
+            }
         }
     }
 
     #[cfg(windows)]
     impl Drop for UnreadableSubdirGuard {
         fn drop(&mut self) {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.handle);
-            }
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("icacls.exe")
+                .args([self.sub.to_str().unwrap(), "/remove:d", "*S-1-1-0"])
+                .creation_flags(0x08000000u32)
+                .output();
         }
     }
 

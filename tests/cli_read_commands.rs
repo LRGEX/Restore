@@ -757,7 +757,7 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let overdue_since = now_secs.saturating_sub(25 * 3600);
+    let overdue_since = now_secs.saturating_sub(49 * 3600);
 
     env.write_config(&serde_json::json!({
         "Junctions": [
@@ -837,7 +837,7 @@ fn test_waiting_folder_and_failed_sync_in_status_and_list() {
     assert_eq!(wf.len(), 1);
     assert_eq!(wf[0]["name"], "LockedGame");
     assert_eq!(wf[0]["overdue"], true);
-    assert!(wf[0]["waiting_secs"].as_u64().unwrap() >= 25 * 3600);
+    assert!(wf[0]["waiting_secs"].as_u64().unwrap() >= 49 * 3600);
 
     // list (text & JSON): exact same counts + null for unchecked fields on waiting folder
     let out = env.run(&["list"]);

@@ -5,6 +5,7 @@ mod sync;
 mod restored_ids;
 mod synclog;
 mod health;
+mod notify;
 mod gui;
 mod update;
 mod gameplaces;
@@ -100,6 +101,7 @@ fn main() {
         if report.aborted {
             std::process::exit(1);
         }
+        health::maybe_notify_after_background_sync();
         return;
     }
     if auto_restore {
@@ -167,6 +169,18 @@ fn main() {
         if GetLastError() == 183 { // ERROR_ALREADY_EXISTS
             if !handle.is_null() {
                 CloseHandle(handle);
+            }
+            // If launched via notification click while the window is already open,
+            // bring the existing window forward instead of doing nothing.
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+            };
+            let title_w: Vec<u16> = std::ffi::OsStr::new("LRGEX Restore")
+                .encode_wide().chain(std::iter::once(0)).collect();
+            let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
             }
             return; // Another GUI instance is running — exit silently
         }
