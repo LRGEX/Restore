@@ -248,3 +248,20 @@ pub(crate) fn evaluate_health(task_registered: bool, task_is_running: bool) -> H
         reason: String::new(),
     }
 }
+
+#[cfg(test)]
+pub(crate) fn set_test_pc_state_dir(_dir: Option<PathBuf>) {}
+
+#[cfg(test)]
+pub(crate) fn set_test_window_open(_open: Option<bool>) {}
+
+#[cfg(test)]
+pub(crate) fn take_test_notifications() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+#[cfg(test)]
+pub(crate) fn run_background_sync_for_test() -> crate::ops::SyncReport {
+    // On 687dbb7, background -sync simply runs sync_all(false) with no notification logic.
+    crate::ops::sync_all(false)
+}
