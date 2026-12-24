@@ -158,17 +158,30 @@ fn main() {
 
     // Single instance — only for GUI mode (not -sync, -link, -autorestore)
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use std::os::windows::ffi::OsStrExt;
     let mutex_name: Vec<u16> = std::ffi::OsStr::new("LRGEXRestoreSingleInstance")
         .encode_wide().chain(std::iter::once(0)).collect();
-    unsafe {
+    let handle = unsafe {
         let handle = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
         if GetLastError() == 183 { // ERROR_ALREADY_EXISTS
+            if !handle.is_null() {
+                CloseHandle(handle);
+            }
             return; // Another GUI instance is running — exit silently
         }
-        let _ = handle; // keep mutex alive
-    }
+        handle
+    };
 
-    gui::run();
+    let launch_after = gui::run();
+    // Release the single-instance mutex before spawning the home exe after first-run
+    // setup so the newly launched app never hits ERROR_ALREADY_EXISTS and exits silently.
+    unsafe {
+        if !handle.is_null() {
+            CloseHandle(handle);
+        }
+    }
+    if let Some(dest) = launch_after {
+        let _ = std::process::Command::new(&dest).spawn();
+    }
 }
