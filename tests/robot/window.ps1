@@ -236,17 +236,27 @@ function Answer([string]$title, [string]$button, [string]$expected = '*') {
     Press-DialogButton $question $found
 }
 
+function Press-Part($part) {
+    $place = [Win+Rect]::new()
+    [Win]::GetWindowRect($part.Handle, [ref]$place) | Out-Null
+    Press-Mouse (($place.Left + $place.Right) / 2) (($place.Top + $place.Bottom) / 2)
+}
+
 # Chooses a file or folder in the normal window of Windows.
 function Choose-Path([string]$title, [string]$path) {
     $question = Wait-ForDialog $title
     Start-Sleep 2    # Windows fills the window and writes its own proposal first
     # The only box for a name. The search box and the address are of another kind
     $box = Wait-For { [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Edit' -and $_.Id -in 1001, 1148, 1152 } | Select-Object -First 1 } "'$title' has no box for the name, only: $(([Win]::Parts($question.Handle) | ForEach-Object { "$($_.Kind) $($_.Id)" }) -join ', ')"
-    $place = [Win+Rect]::new()
-    [Win]::GetWindowRect($box.Handle, [ref]$place) | Out-Null
-    Press-Mouse (($place.Left + $place.Right) / 2) (($place.Top + $place.Bottom) / 2)
+    Press-Part $box
     Write-Keys $path
-    Press-DialogButton $question ([Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Button' -and $_.Id -eq 1 } | Select-Object -First 1)
+    $button = [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Button' -and $_.Id -eq 1 } | Select-Object -First 1
+    if ($box.Id -ne 1152) { Press-DialogButton $question $button; return }
+    # In the window for a folder, Enter only opens the folder, then the button chooses it
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Start-Sleep 2
+    Press-Part $button
+    Wait-For { -not [Win]::IsWindow($question.Handle) } "'$title' stays open" | Out-Null
 }
 
 # ==================== PICTURES ====================
