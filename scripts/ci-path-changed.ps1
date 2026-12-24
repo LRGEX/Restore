@@ -54,7 +54,7 @@ if ($diffRc -ne 0 -or -not $changed -or $changed.Count -eq 0) {
 }
 
 # Build-relevant paths: Rust code, Slint UI, assets, Inno installer, Cargo/build, CI build workflow itself
-$buildPattern = '^(src/|ui/|assets/|installer/|\.cargo/|Cargo\.toml$|Cargo\.lock$|build\.rs$|signing\.pub$|\.github/workflows/ci\.yml$|scripts/ci-path-changed\.ps1$)'
+$buildPattern = '^(src/|tests/|ui/|assets/|installer/|\.cargo/|Cargo\.toml$|Cargo\.lock$|build\.rs$|signing\.pub$|\.github/workflows/ci\.yml$|scripts/ci-path-changed\.ps1$)'
 
 $hit = $changed | Where-Object { $_ -match $buildPattern }
 if ($hit) {

@@ -1352,6 +1352,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
             aborted: true,
         };
     }
+    config::update_list_copy();
     let mut results: Vec<SyncPairResult> = Vec::with_capacity(cfg.junctions.len());
     let mut ok = 0i32;
     let mut fail = 0i32;
@@ -4892,8 +4893,10 @@ mod tests {
         let cfg_path = config::config_path();
         let good_raw = std::fs::read_to_string(&cfg_path).unwrap();
 
-        // Corrupt primary (no .bak) -> enters unread state
-        std::fs::write(&cfg_path, "{ temporarily broken").unwrap();
+        // Corrupt primary and its copy -> enters unread state
+        for file in [&cfg_path, &cfg_path.with_file_name("junction-config.json.bak")] {
+            std::fs::write(file, "{ temporarily broken").unwrap();
+        }
         assert_eq!(config::peek_config_state(), (true, 0));
 
         // Simulate 10 repeated health-timer ticks while unreadable
@@ -4937,7 +4940,9 @@ mod tests {
 
         // List was temporarily unreadable when the dialog opened, then cloud drive finished
         // downloading the good list BEFORE the user clicked Yes.
-        std::fs::write(&cfg_path, "{ temporarily unreadable").unwrap();
+        for file in [&cfg_path, &cfg_path.with_file_name("junction-config.json.bak")] {
+            std::fs::write(file, "{ temporarily unreadable").unwrap();
+        }
         assert!(config::load_config().unread);
         std::fs::write(&cfg_path, &good_raw).unwrap();
 
@@ -4970,13 +4975,14 @@ mod tests {
         std::fs::write(f_a.join("a.txt"), b"alpha").unwrap();
         std::fs::write(f_b.join("b.txt"), b"beta").unwrap();
 
-        // Save 1: [FolderA] -> primary has FolderA
-        let _ = add_folder_config(&f_a.to_string_lossy(), true, false).unwrap();
-        // Save 2: [FolderA, FolderB] -> .bak has OLDER [FolderA], primary has NEWER [FolderA, FolderB]
-        let _ = add_folder_config(&f_b.to_string_lossy(), true, false).unwrap();
-
         let cfg_path = config::config_path();
         let bak_path = cfg_path.with_file_name("junction-config.json.bak");
+        let _ = add_folder_config(&f_a.to_string_lossy(), true, false).unwrap();
+        let older = std::fs::read(&cfg_path).unwrap();
+        let _ = add_folder_config(&f_b.to_string_lossy(), true, false).unwrap();
+        // A copy from 1.7.5: .bak has OLDER [FolderA], primary has NEWER [FolderA, FolderB]
+        std::fs::write(&bak_path, older).unwrap();
+
         let newer_primary = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(newer_primary.contains("FolderA") && newer_primary.contains("FolderB"));
         assert!(bak_path.exists());
@@ -5016,6 +5022,36 @@ mod tests {
             newer_primary,
             "locked primary must never be overwritten by older .bak or healing save"
         );
+        // 5. The next sync brings the old copy up to date.
+        assert!(!sync_all(true).aborted);
+        assert_eq!(std::fs::read(&bak_path).unwrap(), std::fs::read(&cfg_path).unwrap());
+    }
+
+    #[test]
+    fn test_damaged_list_does_not_lose_the_newest_folder() {
+        let th = TempHome::new("newest_folder");
+        let cfg_path = config::config_path();
+        for name in ["Minecraft", "GTA", "Sekiro"] {
+            let folder = th.sources.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+            std::fs::write(&cfg_path, "{ damaged").unwrap();
+            let folders = config::load_config().junctions;
+            assert!(folders.last().unwrap().source_path.ends_with(name), "{name} is lost");
+        }
+        assert_eq!(config::load_config().junctions.len(), 3);
+    }
+
+    #[test]
+    fn test_empty_list_does_not_replace_a_copy_with_folders() {
+        let th = TempHome::new("empty_list_copy");
+        let folder = th.sources.join("Saves");
+        std::fs::create_dir_all(&folder).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+        std::fs::write(config::config_path(), r#"{"Junctions":[]}"#).unwrap();
+        config::update_list_copy();
+        let copy = config::config_path().with_file_name("junction-config.json.bak");
+        assert!(std::fs::read_to_string(copy).unwrap().contains("Saves"));
     }
 
     #[test]
@@ -5032,14 +5068,14 @@ mod tests {
         let _ = add_folder_config(&f2.to_string_lossy(), true, false).unwrap();
         let cfg_path = config::config_path();
         let bak_path = cfg_path.with_file_name("junction-config.json.bak");
-        let _ = std::fs::remove_file(&bak_path);
         let _ = std::fs::remove_file(health::status_path());
         let _ = std::fs::remove_file(config::last_sync_marker_path());
 
         let rep = sync_all_with_hook(true, |idx| {
             if idx == 0 {
-                // Corrupt config right after the first folder finishes
+                // Corrupt config and its copy right after the first folder finishes
                 std::fs::write(&cfg_path, "{ unreadable mid-cycle").unwrap();
+                std::fs::write(&bak_path, "{ unreadable mid-cycle").unwrap();
             }
         });
 

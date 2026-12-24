@@ -1,0 +1,563 @@
+<#
+The robot test: uses the finished installer like a customer, on a clean Windows computer of GitHub.
+
+It installs the public version, makes backups with it, updates to the new version and then checks
+everything a customer relies on. A failed test does not stop the others.
+
+Started by .github/workflows/ci.yml. It changes the registry, PATH, the Task Scheduler and the
+installed programs, so it refuses to run anywhere else.
+#>
+param(
+    [Parameter(Mandatory)][string]$NewSetup,
+    [Parameter(Mandatory)][string]$Results
+)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'STOP: this test only runs on a computer of GitHub. Nothing was changed.'
+}
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+
+# ==================== WHAT IS TESTED ====================
+
+$publicSetup = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/LRGEXRestore-Setup.exe"
+$appName = 'LRGEX Restore'
+$exeName = 'LRGEXRestore.exe'
+$userApp = "$env:LOCALAPPDATA\Programs\$appName"
+$allUsersApp = "$env:ProgramFiles\$appName"
+$homeKey = 'HKCU:\SOFTWARE\LRGEX\Restore'
+$menuKey = 'HKCU:\Software\Classes\Directory\shell\LRGEXRestore'
+$taskName = 'LRGEX-Restore-Rust'
+
+$work = 'C:\Robot'
+$data = "$work\Data"
+$cloud = "$work\Cloud\LRGEX-Restore"          # the backup folder
+$list = "$cloud\.lrgex\junction-config.json"
+$lastRun = "$cloud\.lrgex\last-sync-complete"
+$normal = "$data\Saves"
+$plain = "$data\R"
+$special = "$data\R&D"
+$game = "$data\Game"
+$protected = $normal, $plain, $special, "$data\حفظ الألعاب", $game
+$withoutAutoRestore = @($plain)
+
+New-Item -ItemType Directory $work, $data, $cloud, $Results -Force | Out-Null
+
+# ==================== TOOLS ====================
+
+$script:tests = [Collections.Generic.List[object]]::new()
+
+function Test([string]$name, [scriptblock]$body) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try { $proof = "$(& $body)"; $ok = $true } catch { $proof = "$($_.Exception.Message)"; $ok = $false }
+    $script:tests.Add([pscustomobject]@{ Test = $name; Passed = $ok; Seconds = [int]$clock.Elapsed.TotalSeconds; Proof = $proof.Trim() })
+    Write-Host ('{0}  {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name) -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
+    Write-Host "      $($proof.Trim())"
+}
+
+function Need($ok, [string]$message) { if (-not $ok) { throw $message } }
+
+# Runs `lr` like a customer who has just opened a new terminal.
+function Lr-Run {
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+    $errors = "$work\stderr.txt"
+    $out = (& lr.cmd @args 2>$errors) -join "`n"
+    $code = $LASTEXITCODE
+    $text = ("$out`n$(Get-Content $errors -Raw)" -replace '\s+', ' ').Trim()
+    [pscustomobject]@{ Code = $code; Out = $out; Text = $text; Short = "'lr $args' -> exit code ${code}: " + $text.Substring(0, [Math]::Min(300, $text.Length)) }
+}
+
+function Good { $r = Lr-Run @args; Need ($r.Code -eq 0) $r.Short; $r }
+function Json { (Good @args '--json').Out | ConvertFrom-Json }
+
+function Get-Protected {
+    @((Json list).folders | Sort-Object path | ForEach-Object { "$($_.path)|$([bool]$_.auto_restore)" }) -join "`n"
+}
+
+# Every file below a folder with its content, as "relative path|hash".
+function Get-Files([string]$folder) {
+    @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force | ForEach-Object {
+        "$($_.FullName.Substring($folder.Length))|$((Get-FileHash -LiteralPath $_.FullName).Hash)"
+    } | Sort-Object)
+}
+
+function Need-Same($expected, $actual, [string]$what) {
+    $different = @(Compare-Object @($expected) @($actual) | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" })
+    Need (@($expected).Count -gt 0) "Nothing to compare: $what"
+    Need ($different.Count -eq 0) "$($different.Count) differences in ${what}: $(($different | Select-Object -First 3) -join ' / ')"
+}
+
+function Clear-Folder([string]$folder) { Get-ChildItem -LiteralPath $folder -Force | Remove-Item -Recurse -Force }
+function Get-Backups { @(Get-Files "$cloud\backup") + @(Get-Files "$cloud\_versions") }
+
+function New-RandomFile([string]$path, [long]$size) {
+    New-Item -ItemType Directory (Split-Path $path) -Force | Out-Null
+    $bytes = [byte[]]::new($size)
+    [Random]::Shared.NextBytes($bytes)
+    [IO.File]::WriteAllBytes($path, $bytes)
+}
+
+function Install([string]$setup, [string]$forWhom) {
+    $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES', $forWhom -Wait -PassThru
+    Need ($p.ExitCode -eq 0) "The installer ended with exit code $($p.ExitCode)"
+}
+
+function Uninstall([string]$folder) {
+    Start-Process "$folder\unins000.exe" -ArgumentList '/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES' -Wait
+    # The uninstaller continues for a moment in a copy of itself
+    for ($i = 0; $i -lt 30 -and (Test-Path $folder); $i++) { Start-Sleep 1 }
+    Need (-not (Test-Path $folder)) "$folder is still there"
+}
+
+# One home, one schedule, one right-click entry and one `lr`, all for the same backup folder.
+function Need-OneOfEverything {
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+    $commands = @(Get-Command lr.cmd -All -ErrorAction SilentlyContinue)
+    Need ($commands.Count -eq 1) "$($commands.Count) times lr.cmd in PATH: $($commands.Source -join ', ')"
+    $registered = (Get-ItemProperty $homeKey).HomePath
+    Need ($registered -eq $cloud) "The backup folder is '$registered'"
+    $tasks = @(Get-ScheduledTask | Where-Object { "$($_.Actions.Execute)" -like "*$exeName*" })
+    Need ($tasks.Count -eq 1 -and $tasks[0].TaskName -eq $taskName) "$($tasks.Count) scheduled tasks: $($tasks.TaskName -join ', ')"
+    Need ("$($tasks[0].Actions.Execute)".Trim('"') -eq "$cloud\$exeName") "The schedule starts $($tasks[0].Actions.Execute)"
+    $menu = (Get-ItemProperty -LiteralPath "$menuKey\command").'(default)'
+    Need ("$menu" -like "*$cloud\$exeName*") "The right-click menu starts '$menu'"
+    "one lr ($($commands[0].Source)), one backup folder, one schedule, one right-click entry"
+}
+
+Add-Type -AssemblyName System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Win {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+[Win]::SetProcessDPIAware() | Out-Null
+
+# Opens the window from the backup folder, looks at it, and leaves it open.
+function Open-Window([string]$picture) {
+    $p = Start-Process "$cloud\$exeName" -PassThru
+    for ($i = 0; $i -lt 60 -and -not $p.HasExited -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep 1; $p.Refresh() }
+    Need (-not $p.HasExited) "The app closed by itself, exit code $($p.ExitCode)"
+    Need ($p.MainWindowHandle -ne 0) 'No window appeared within 60 seconds'
+    Start-Sleep 12
+    $p.Refresh()
+    Need (-not $p.HasExited) 'The window closed by itself after some seconds'
+    Need $p.Responding 'The window does not answer'
+    [Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+    Start-Sleep 1
+    $rect = [Win+Rect]::new()
+    [Win]::GetWindowRect($p.MainWindowHandle, [ref]$rect) | Out-Null
+    $width = $rect.Right - $rect.Left; $height = $rect.Bottom - $rect.Top
+    Need ($width -gt 200 -and $height -gt 200) "The window is only $width x $height"
+    $image = [Drawing.Bitmap]::new($width, $height)
+    $graphics = [Drawing.Graphics]::FromImage($image)
+    $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $image.Size)
+    $image.Save("$Results\$picture.png", [Drawing.Imaging.ImageFormat]::Png)
+    $colors = [Collections.Generic.HashSet[int]]::new()
+    for ($x = 0; $x -lt $width; $x += 3) { for ($y = 0; $y -lt $height; $y += 3) { $colors.Add($image.GetPixel($x, $y).ToArgb()) | Out-Null } }
+    $graphics.Dispose(); $image.Dispose()
+    Need ($colors.Count -gt 30) "The window is empty, only $($colors.Count) colors"
+    $p
+}
+
+# ==================== THE PUBLIC VERSION, AS THE CUSTOMER HAS IT TODAY ====================
+
+Write-Host "`n== The public version" -ForegroundColor Cyan
+Invoke-WebRequest $publicSetup -OutFile "$work\public.exe"
+Install "$work\public.exe" '/CURRENTUSER'
+$oldVersion = (Get-Item "$userApp\$exeName").VersionInfo.ProductVersion.Trim()
+
+foreach ($folder in $normal, $plain, $special, "$data\حفظ الألعاب", "$game\111\savedata") {
+    New-RandomFile "$folder\small.txt" 1KB
+    New-RandomFile "$folder\sub folder\middle.dat" 200KB
+    New-RandomFile "$folder\big.dat" 3MB
+}
+# 1.7.5 has no commands and its first setup needs clicks. So this writes the same files that its
+# setup writes. The backups are made by the public version itself.
+Copy-Item "$userApp\$exeName" $cloud
+New-Item -ItemType Directory "$cloud\.lrgex" -Force | Out-Null
+Set-Content "$cloud\.lrgex\home" 'LRGEX Restore Home' -NoNewline
+New-Item $homeKey -Force | Out-Null
+Set-ItemProperty $homeKey HomePath $cloud
+@{
+    Junctions = @($protected | ForEach-Object {
+        @{ SourcePath = $_; AutoRestore = $_ -notin $withoutAutoRestore; Created = '2026-01-01 12:00:00 PM'; IsGame = $false }
+    })
+    SyncIntervalMinutes = 1440; ExcludedNames = @(); MaxVersions = 2
+} | ConvertTo-Json -Depth 4 | Set-Content $list -Encoding utf8NoBOM
+
+function Backup-WithPublicVersion {
+    Remove-Item $lastRun -ErrorAction SilentlyContinue
+    Start-Process "$cloud\$exeName" -ArgumentList '-sync' -Wait
+    if (-not (Test-Path $lastRun)) { throw "The public version made no backup.`n$(Get-Content "$cloud\.lrgex\sync.log" -Tail 20 | Out-String)" }
+}
+Backup-WithPublicVersion
+$first = @{}; foreach ($folder in $protected) { $first[$folder] = Get-Files $folder }
+Start-Sleep 2
+foreach ($folder in $protected) { New-RandomFile "$folder\small.txt" 2KB; New-RandomFile "$folder\new.txt" 1KB }
+Backup-WithPublicVersion
+$second = @{}; foreach ($folder in $protected) { $second[$folder] = Get-Files $folder }
+$allFiles = Get-Files $data
+$oldBackups = Get-Backups
+$oldList = @($protected | Sort-Object | ForEach-Object { "$_|$($_ -notin $withoutAutoRestore)" }) -join "`n"
+Write-Host "Version $oldVersion made $($oldBackups.Count) backup files of $($protected.Count) folders."
+
+# ==================== UPDATE ====================
+
+Write-Host "`n== The update" -ForegroundColor Cyan
+
+Test 'Update with the installer' {
+    Install $NewSetup '/CURRENTUSER'
+    $version = (Json version).version
+    Need ((Get-Item "$userApp\$exeName").VersionInfo.ProductVersion.Trim() -eq $version) "lr says $version"
+    Need-Same $allFiles (Get-Files $data) 'the files of the customer'
+    Need-Same $oldBackups (Get-Backups) 'the backups'
+    Need ((Get-Protected) -eq $oldList) "The list changed: $(Get-Protected)"
+    "$oldVersion -> $version, no file, backup or setting changed"
+}
+
+Test 'Connect the existing backup folder, twice' {
+    foreach ($i in 1, 2) { $r = Good init $cloud --direct --yes }
+    Need ((Get-Protected) -eq $oldList) "The list changed: $(Get-Protected)"
+    Need-Same $oldBackups (Get-Backups) 'the backups'
+    Need-OneOfEverything
+}
+
+Test 'Restore the backups of the public version' {
+    foreach ($folder in $protected) { Clear-Folder $folder }
+    Good restore --all --yes | Out-Null
+    foreach ($folder in $protected) { Need-Same $second[$folder] (Get-Files $folder) $folder }
+    "$($allFiles.Count) files are the same"
+}
+
+Test 'Restore the older versions of the public version' {
+    foreach ($folder in $protected) {
+        $id = @((Json versions $folder).versions.id | Sort-Object)[0]
+        Need $id "No older version of $folder"
+        Good versions restore $folder $id --yes | Out-Null
+        Need-Same $first[$folder] (Get-Files $folder) $folder
+    }
+    "$($protected.Count) folders are as they were in the first backup"
+}
+
+# ==================== EVERY DAY ====================
+
+Write-Host "`n== Every day" -ForegroundColor Cyan
+
+Test 'Back up, lose the files, restore' {
+    foreach ($folder in $protected) { New-RandomFile "$folder\today.txt" 5KB }
+    $now = Get-Files $data
+    Good sync | Out-Null
+    foreach ($folder in $protected) { Remove-Item -LiteralPath $folder -Recurse -Force }
+    Good restore --all --yes | Out-Null
+    Need-Same $now (Get-Files $data) 'the files'
+    "$($now.Count) files are the same"
+}
+
+Test 'Auto-restore brings a missing folder back, and only when it is on' {
+    $before = Get-Files $normal
+    Remove-Item -LiteralPath $normal, $plain -Recurse -Force
+    Lr-Run sync | Out-Null
+    Need-Same $before (Get-Files $normal) $normal
+    Need (-not (Test-Path -LiteralPath $plain)) "$plain came back, but auto-restore is off for it"
+    Good restore $plain --yes | Out-Null
+    'the folder with auto-restore came back, the other one waited'
+}
+
+Test 'The Windows schedule makes a backup' {
+    New-RandomFile "$normal\scheduled.txt" 5KB
+    Remove-Item $lastRun -ErrorAction SilentlyContinue
+    Start-ScheduledTask $taskName
+    for ($i = 0; $i -lt 90 -and -not (Test-Path $lastRun); $i++) { Start-Sleep 1 }
+    Need (Test-Path $lastRun) "No backup after 90 seconds. Task result: $((Get-ScheduledTaskInfo $taskName).LastTaskResult)"
+    $now = Get-Files $normal
+    Clear-Folder $normal
+    Good restore $normal --yes | Out-Null
+    Need-Same $now (Get-Files $normal) $normal
+    'the new file is in the backup'
+}
+
+Test 'Difficult files: 2,000 files, long paths, strange names, hidden, read-only and empty' {
+    $folder = "$data\Difficult"
+    $long = $folder; foreach ($i in 1..12) { $long += "\a folder with a long name number $i" }
+    foreach ($i in 1..2000) {
+        $dir = "$folder\many\$($i % 40)"
+        [IO.Directory]::CreateDirectory($dir) | Out-Null
+        [IO.File]::WriteAllText("$dir\file $i.txt", "content $i")
+    }
+    [IO.Directory]::CreateDirectory($long) | Out-Null
+    [IO.File]::WriteAllText("$long\deep.txt", 'deep')
+    foreach ($name in 'اسم عربي.txt', '日本語.txt', 'émoji 🎮.txt', "it's 100% & [1] {2} ^ !.txt", '.dotfile') { [IO.File]::WriteAllText("$folder\$name", $name) }
+    [IO.File]::WriteAllText("$folder\empty.txt", '')
+    foreach ($attribute in 'Hidden', 'ReadOnly') {
+        [IO.File]::WriteAllText("$folder\$attribute.txt", $attribute)
+        [IO.File]::SetAttributes("$folder\$attribute.txt", $attribute)
+    }
+    $now = Get-Files $folder
+    Good add $folder | Out-Null
+    Remove-Item -LiteralPath $folder -Recurse -Force
+    Good restore $folder --yes | Out-Null
+    Need-Same $now (Get-Files $folder) $folder
+    Good remove $folder --delete-backup --yes | Out-Null
+    "$($now.Count) files are the same, the longest path has $($long.Length + 9) letters"
+}
+
+Test 'Every command, in text and in JSON' {
+    $before = Get-Protected
+    $export = "$work\list.json"
+    $commands = @('status'), @('list'), @('versions', $normal), @('log'), @('config', 'show'), @('scan'), @('help'), @('version'),
+        @('config', 'set', 'interval', '1440'), @('config', 'set', 'max-versions', '2'), @('config', 'set', 'exclusions', 'node_modules,*.tmp'),
+        @('config', 'set', 'exclusions', ' '), @('config', 'set', 'auto-restore', $plain, 'on'), @('config', 'set', 'auto-restore', $plain, 'off'),
+        @('config', 'export', $export), @('config', 'import', $export, '--yes'), @('sync', $normal)
+    foreach ($command in $commands) {
+        Good @command | Out-Null
+        Need (Json @command) "No JSON: $command"
+    }
+    Good --help | Out-Null
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    Need-OneOfEverything | Out-Null
+    "$($commands.Count) commands"
+}
+
+Test 'R and R&D are never mixed up' {
+    $before = Get-Protected
+    $files = Get-Files $data
+    Good remove $special | Out-Null
+    $now = Get-Protected
+    Need ($now -notlike "*$special|*") "$special is still in the list"
+    Need ($now -like "*$plain|*") "$plain left the list"
+    Good add $special | Out-Null
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    # CMD cuts this at the &, so `lr` must stop
+    $cut = cmd /d /c "(lr remove $special) 2>&1"
+    Need ("$cut" -like '*Did you mean*') "It did not stop: $cut"
+    Need ((Get-Protected) -eq $before) 'The list changed'
+    Need-Same $files (Get-Files $data) 'the files'
+    'only the exact folder was removed and added, the cut path stopped'
+}
+
+Test 'Find Game Saves finds games and no programs' {
+    New-RandomFile "$env:LOCALAPPDATA\RobotGame\Saved\SaveGames\slot1.sav" 1KB
+    New-RandomFile "$env:APPDATA\Sekiro\76561190000000001\S0000.sl2" 1KB
+    New-RandomFile "$env:APPDATA\RobotProgram\settings.json" 1KB
+    $found = (Json scan).found
+    foreach ($path in "$env:LOCALAPPDATA\RobotGame\Saved\SaveGames", "$env:APPDATA\Sekiro") {
+        $hit = @($found | Where-Object protect_path -eq $path)
+        Need ($hit.Count -eq 1 -and $hit[0].sure -and $hit[0].size_bytes -eq 1KB) "$path was not found once, with its size: $($hit | ConvertTo-Json -Compress)"
+    }
+    Need (@($found | Where-Object name -like 'Sekiro: Shadows Die Twice').Count -eq 1) 'The real name of the game is missing'
+    Need (-not ($found.protect_path -like '*RobotProgram*')) 'It offered a program'
+    foreach ($place in $env:USERPROFILE, $env:LOCALAPPDATA, $env:APPDATA, [Environment]::GetFolderPath('MyDocuments')) {
+        Need ($found.protect_path -notcontains $place) "It offered all of $place"
+    }
+    "$($found.Count) found: $($found.name -join ', ')"
+}
+
+Test 'After a restore the save moves to the new player ID' {
+    $sekiro = "$env:APPDATA\Sekiro"
+    foreach ($folder in $sekiro) { Good add $folder | Out-Null; Remove-Item $folder -Recurse -Force }
+    Remove-Item -LiteralPath $game -Recurse -Force
+    Good restore --all --yes | Out-Null
+    $oldGame = Get-Files "$game\111"; $oldSekiro = Get-Files "$sekiro\76561190000000001"
+    # The customer starts one game today and the other one later
+    New-Item -ItemType Directory "$game\222" | Out-Null
+    Good sync | Out-Null
+    Need-Same $oldGame (Get-Files "$game\222") 'the first game'
+    New-Item -ItemType Directory "$sekiro\76561190000000002" | Out-Null
+    Good sync | Out-Null
+    Need-Same $oldSekiro (Get-Files "$sekiro\76561190000000002") 'the second game'
+    Need-Same $oldGame (Get-Files "$game\111") 'the old ID of the first game'
+    Remove-Item "$game\222" -Recurse -Force
+    Good remove $sekiro --delete-backup --yes | Out-Null
+    'both games found their save, the old IDs are unchanged'
+}
+
+# ==================== WHEN SOMETHING GOES WRONG ====================
+
+Write-Host "`n== When something goes wrong" -ForegroundColor Cyan
+
+Test 'Wrong command, missing folder, question without a person' {
+    foreach ($case in @(2, 'nonsense'), @(1, 'add', "$data\does not exist"), @(1, 'restore', "$data\does not exist", '--yes'), @(2, 'restore', $normal)) {
+        $command = @($case | Select-Object -Skip 1)
+        $r = Lr-Run @command
+        Need ($r.Code -eq $case[0]) "Expected exit code $($case[0]): $($r.Short)"
+    }
+    'exit codes 2, 1, 1 and 2, nothing was done'
+}
+
+Test 'The backup file is locked by the cloud drive' {
+    $archive = @(Get-ChildItem "$cloud\backup" -Recurse -File | Where-Object Name -like 'Saves*')[0].FullName
+    Need $archive 'No backup of Saves found'
+    $hash = (Get-FileHash $archive).Hash
+    New-RandomFile "$normal\locked.txt" 5KB
+    $lock = [IO.File]::Open($archive, 'Open', 'Read', 'None')
+    try { $r = Lr-Run sync $normal } finally { $lock.Close() }
+    Need ($r.Code -eq 1) "It said that everything is fine: $($r.Short)"
+    Need ((Get-FileHash $archive).Hash -eq $hash) 'The last good backup was changed'
+    Good sync $normal | Out-Null
+    'it told the truth, kept the last good backup, and worked again afterwards'
+}
+
+Test 'Restore while a game keeps a file open' {
+    New-RandomFile "$normal\not backed up.txt" 5KB
+    $before = Get-Files $normal
+    $lock = [IO.File]::Open("$normal\not backed up.txt", 'Open', 'Read', 'None')
+    try { $r = Lr-Run restore $normal --yes } finally { $lock.Close() }
+    Need ($r.Code -eq 1) "It said that everything is fine: $($r.Short)"
+    Need-Same $before (Get-Files $normal) $normal
+    'it failed with a message and the folder is exactly as before'
+}
+
+Test 'The folder list is damaged' {
+    $good = [IO.File]::ReadAllBytes($list); $goodCopy = [IO.File]::ReadAllBytes("$list.bak")
+    $before = Get-Protected; $backups = Get-Backups
+    try {
+        foreach ($file in $list, "$list.bak") { [IO.File]::WriteAllText($file, 'damaged') }
+        $r = Lr-Run sync
+        Need ($r.Code -eq 1) "It said that everything is fine: $($r.Short)"
+        foreach ($file in $list, "$list.bak") { Need ([IO.File]::ReadAllText($file) -eq 'damaged') "It wrote over $file" }
+        Need-Same $backups (Get-Backups) 'the backups'
+        [IO.File]::WriteAllBytes("$list.bak", $goodCopy)
+        $now = Get-Protected
+        Need ($now -eq $before) "The copy is not up to date, these folders are not protected any more: $((Compare-Object ($before -split "`n") ($now -split "`n")).InputObject -join ', ')"
+    } finally {
+        [IO.File]::WriteAllBytes($list, $good); [IO.File]::WriteAllBytes("$list.bak", $goodCopy)
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    'it stopped, changed nothing, and recovered by itself from the copy'
+}
+
+Test 'The power goes off in the middle of a backup' {
+    $folder = "$data\Large"
+    foreach ($i in 1..4) { New-RandomFile "$folder\$i.dat" 100MB }
+    $one = Get-Files $folder
+    Good add $folder | Out-Null
+    foreach ($i in 1..4) { New-RandomFile "$folder\$i.dat" 100MB }
+    $two = Get-Files $folder
+    $p = Start-Process "$userApp\$exeName" -ArgumentList 'sync', "`"$folder`"" -PassThru -WindowStyle Hidden
+    Start-Sleep -Milliseconds 700
+    $isRunning = -not $p.HasExited
+    if ($isRunning) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
+    Need $isRunning 'The backup was finished before the power went off, so nothing was tested'
+    Clear-Folder $folder
+    Good restore $folder --yes | Out-Null
+    $now = Get-Files $folder
+    if (Compare-Object $one $now) { Need-Same $two $now 'the restored files (neither the old nor the new backup)' }
+    Good sync | Out-Null
+    Good remove $folder --delete-backup --yes | Out-Null
+    Remove-Item $folder -Recurse -Force
+    'the last complete backup could be restored, and the next backup worked'
+}
+
+Test 'The disk of the backup folder is full, and back to the first backup folder' {
+    $disk = "$work\small.vhd"; $mount = "$work\Small"
+    New-Item -ItemType Directory $mount -Force | Out-Null
+    $create = "create vdisk file=`"$disk`" maximum=80`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign mount=`"$mount`""
+    Set-Content "$work\disk.txt" $create
+    diskpart /s "$work\disk.txt" | Out-Null
+    Need ($LASTEXITCODE -eq 0) 'The small disk could not be created'
+    $before = Get-Protected
+    try {
+        Good init "$mount\Full" --direct --yes | Out-Null
+        New-RandomFile "$work\Too big\big.dat" 120MB
+        $files = Get-Files "$work\Too big"
+        $r = Lr-Run add "$work\Too big"
+        Need ($r.Code -eq 1) "It said that everything is fine: $($r.Short)"
+        Need-Same $files (Get-Files "$work\Too big") 'the files of the customer'
+        $r = Lr-Run status
+        Need ($r.Text -notmatch 'All (folders )?(are )?protected') "Status says it is protected: $($r.Short)"
+    } finally {
+        Good init $cloud --direct --yes | Out-Null
+        Set-Content "$work\disk.txt" "select vdisk file=`"$disk`"`ndetach vdisk"
+        diskpart /s "$work\disk.txt" | Out-Null
+    }
+    Need ((Get-Protected) -eq $before) 'The first list is different afterwards'
+    Need-OneOfEverything | Out-Null
+    'it told the truth, and the first backup folder works as before'
+}
+
+# ==================== THE WINDOW ====================
+
+Write-Host "`n== The window" -ForegroundColor Cyan
+
+Test 'The window opens and stays open' {
+    $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $p = Open-Window 'window'
+    try {
+        $extra = "$data\Added while open"
+        New-RandomFile "$extra\a.txt" 1KB
+        Good add $extra | Out-Null
+        Start-Process "$cloud\$exeName" -Wait:$false
+        Start-Sleep 5
+        $open = @(Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) -ErrorAction SilentlyContinue)
+        Need ($open.Count -eq 1) "$($open.Count) windows after a second start"
+        Good remove $extra --delete-backup --yes | Out-Null
+        Need ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $path) 'PATH changed'
+        Need-OneOfEverything
+    } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() } }
+}
+
+# ==================== REMOVE AND INSTALL AGAIN ====================
+
+Write-Host "`n== Remove and install again" -ForegroundColor Cyan
+
+Test 'Uninstall keeps every file and backup' {
+    $files = Get-Files $data; $backups = Get-Backups
+    Uninstall $userApp
+    Need-Same $files (Get-Files $data) 'the files'
+    Need-Same $backups (Get-Backups) 'the backups'
+    Need (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -notcontains $userApp) 'The old PATH entry is still there'
+    'the program is gone, everything of the customer is still there'
+}
+
+Test 'Without the installer: the window adds lr by itself' {
+    $path = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ })
+    $p = Open-Window 'window-portable'
+    try {
+        $proof = Need-OneOfEverything
+        Need-Same (@($path) + $cloud) @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ }) 'PATH'
+        Good status | Out-Null
+        $proof
+    } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() } }
+}
+
+Test 'A new PC: install for all users and connect the backup folder' {
+    # Everything of the old PC is gone, only the cloud drive with the backups came along
+    Get-ChildItem $data -Force | Where-Object FullName -notin $protected | Remove-Item -Recurse -Force
+    Good sync | Out-Null
+    $files = Get-Files $data
+    Remove-Item $homeKey, $menuKey -Recurse -Force
+    Unregister-ScheduledTask $taskName -Confirm:$false
+    $path = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ -and $_ -ne $cloud }) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $path, 'User')
+    Remove-Item $data -Recurse -Force
+    Install $NewSetup '/ALLUSERS'
+    $r = Lr-Run status
+    Need ($r.Code -eq 3) "It is not set up yet, but: $($r.Short)"
+    Good init $cloud --direct --yes | Out-Null
+    Good restore --all --yes | Out-Null
+    Need-Same $files (Get-Files $data) 'the files'
+    $proof = Need-OneOfEverything
+    "$($files.Count) files came back, $proof"
+}
+
+Test 'Uninstall for all users' {
+    $backups = Get-Backups
+    Uninstall $allUsersApp
+    Need-Same $backups (Get-Backups) 'the backups'
+    Need (([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';') -notcontains $allUsersApp) 'The PATH entry is still there'
+    'the program is gone, the backups are still there'
+}
+
+# ==================== REPORT ====================
+
+Copy-Item "$cloud\.lrgex\*.log" $Results -ErrorAction SilentlyContinue
+$script:tests | ConvertTo-Json | Set-Content "$Results\results.json" -Encoding utf8
+$failed = @($script:tests | Where-Object { -not $_.Passed })
+$table = @("## Robot test: $($script:tests.Count - $failed.Count) of $($script:tests.Count) passed", '', "$oldVersion -> new version, commit $env:GITHUB_SHA", '', '| | Test | Seconds |', '|---|---|---|')
+$table += $script:tests | ForEach-Object { "| $(if ($_.Passed) { '✅' } else { '❌' }) | $($_.Test) | $($_.Seconds) |" }
+$table | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
+Write-Host "`n$($script:tests.Count) tests, $($failed.Count) failed."
+if ($failed) { exit 1 }

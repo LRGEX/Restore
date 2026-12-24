@@ -178,8 +178,8 @@ pub fn config_path() -> PathBuf {
 }
 
 /// Write `data` atomically via PID+sequence-suffixed temp file + rename.
-/// When `keep_bak` is true and `path` already exists, snapshots the previous
-/// file to `<filename>.bak` before replacing.
+/// When `keep_bak` is true, `<filename>.bak` gets the same data afterwards. It is written
+/// second, so at every moment at least one of the two files is complete.
 pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>, keep_bak: bool) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -191,7 +191,6 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>, keep_bak: bool) -> std:
     let fname = path.file_name().unwrap_or_default().to_string_lossy();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
-    let bak = parent.join(format!("{}.bak", fname));
 
     // Write + flush to temp file first
     {
@@ -201,11 +200,6 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>, keep_bak: bool) -> std:
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
-    }
-
-    // Snapshot previous valid file as `.bak` before replacing
-    if keep_bak && path.exists() {
-        let _ = std::fs::copy(path, &bak);
     }
 
     #[cfg(windows)]
@@ -236,7 +230,32 @@ pub fn write_atomic(path: &Path, data: impl AsRef<[u8]>, keep_bak: bool) -> std:
             return Err(e);
         }
     }
+    if keep_bak {
+        write_copy(&parent.join(format!("{}.bak", fname)), data.as_ref());
+    }
     Ok(())
+}
+
+/// The file itself is saved already, so a locked copy is no error for the customer. The next
+/// sync tries again (`update_list_copy`).
+fn write_copy(bak: &Path, data: &[u8]) {
+    if let Err(e) = write_atomic(bak, data, false) {
+        crate::synclog::write(&format!("[CONFIG-COPY] '{}' is not up to date: {}", bak.display(), e));
+    }
+}
+
+/// Make the copy of the folder list the same as the list. Up to 1.7.5 the copy was always one
+/// change behind, so after a damaged list the newest folder was not protected any more.
+pub fn update_list_copy() {
+    let path = config_path();
+    let PrimaryReadState::Ok(cfg, clean) = read_primary_config(&path) else {
+        return;
+    };
+    let bak = path.with_file_name("junction-config.json.bak");
+    // An empty list never replaces a copy with folders in it
+    if !cfg.junctions.is_empty() && std::fs::read(&bak).ok().as_deref() != Some(clean.as_bytes()) {
+        write_copy(&bak, clean.as_bytes());
+    }
 }
 
 fn parse_config_file(path: &Path) -> Option<(Config, String)> {
@@ -1869,14 +1888,14 @@ mod tests {
             "ExcludedNames": []
         });
 
-        // First write creates primary; second write snapshots v1 into .bak and writes v2
-        write_atomic(&cfg_path, &v1.to_string(), true).unwrap();
-        assert!(cfg_path.exists());
-        write_atomic(&cfg_path, &v2.to_string(), true).unwrap();
-        assert!(bak_path.exists());
+        // Every write also updates the copy, so the newest folder is never lost
+        for v in [&v1, &v2] {
+            write_atomic(&cfg_path, v.to_string(), true).unwrap();
+            assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), v.to_string());
+            assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), v.to_string());
+        }
 
-        // Now write v2 again so .bak also holds v2, then simulate mid-write corruption on primary
-        write_atomic(&cfg_path, &v2.to_string(), true).unwrap();
+        // Simulate mid-write corruption on primary
         std::fs::write(&cfg_path, "{truncated corrupt json").unwrap();
 
         let recovered = load_config_from(&cfg_path);

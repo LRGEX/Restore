@@ -129,9 +129,18 @@ count_private_tracked() {
   echo "$n"
 }
 
+# 5. The workflow that builds, tests and runs the robot test must never get a secret.
+#    The word itself is forbidden, so there is no way to write it that this misses
+count_ci_secret() {
+  local file="$ROOT_DIR/.github/workflows/ci.yml"
+  [ -f "$file" ] || { echo 0; return; }
+  grep -ciw 'secrets' "$file" || true
+}
+
 c_taskkill="$(count_taskkill_im)"
 c_unpinned="$(count_unpinned_action)"
 c_ignore="$(count_raw_ignore)"
+c_secret="$(count_ci_secret)"
 if ! c_private="$(count_private_tracked)"; then
   echo "FAIL: private_tracked check crashed (fail closed)"
   exit 1
@@ -143,8 +152,9 @@ taskkill_im=$c_taskkill
 unpinned_action=$c_unpinned
 raw_ignore=$c_ignore
 private_tracked=$c_private
+ci_secret=$c_secret
 EOF
-  echo "Baseline updated: taskkill_im=$c_taskkill unpinned_action=$c_unpinned raw_ignore=$c_ignore private_tracked=$c_private"
+  echo "Baseline updated: taskkill_im=$c_taskkill unpinned_action=$c_unpinned raw_ignore=$c_ignore private_tracked=$c_private ci_secret=$c_secret"
   exit 0
 fi
 
@@ -156,6 +166,11 @@ check_metric() {
   local msg="$3"
   local base
   base="$(read_baseline "$name")"
+  if ! [[ "$current" =~ ^[0-9]+$ ]]; then
+    echo "FAIL [$name]: the check itself crashed (fail closed)"
+    FAILED=1
+    return
+  fi
   if [ "$current" -gt "$base" ]; then
     echo "FAIL [$name]: $current violations (baseline: $base) — $msg"
     FAILED=1
@@ -168,6 +183,7 @@ check_metric "taskkill_im" "$c_taskkill" "do not use taskkill /IM (kills running
 check_metric "unpinned_action" "$c_unpinned" "pin every GitHub Action uses: to a 40-char commit SHA"
 check_metric "raw_ignore" "$c_ignore" "do not silently skip tests with #[ignore]"
 check_metric "private_tracked" "$c_private" "private scripts, keys, or .nupkg must not be tracked in git"
+check_metric "ci_secret" "$c_secret" "ci.yml runs the robot test and must not use any secret"
 
 if [ "$FAILED" -ne 0 ]; then
   exit 1
