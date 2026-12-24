@@ -249,7 +249,7 @@ fn test_restore_missing_empty_changed_extra_and_arabic_with_spaces_text_and_json
     assert_eq!(out.status.code(), Some(2));
     let err = stderr_utf8(&out);
     assert!(err.contains(&folder_long), "prompt must include full path:\n{}", err);
-    assert!(err.contains("permanently lost") || err.contains("not in the backup"));
+    assert!(err.contains("Before restore") || err.contains("overwrite"));
     assert!(err.contains("--yes"));
     assert_eq!(snapshot_tree(&folder), dirty_before, "exit 2 must touch nothing");
 
@@ -260,12 +260,19 @@ fn test_restore_missing_empty_changed_extra_and_arabic_with_spaces_text_and_json
     assert!(j["error"].as_str().unwrap().contains(&folder_long));
     assert_eq!(snapshot_tree(&folder), dirty_before, "JSON exit 2 must touch nothing");
 
-    //    - With --yes -> replaces entire folder: changed file restored, extra file GONE!
+    //    - With --yes -> normal folder: backup v1 restored, PC-only extra_unbacked.txt STAYS,
+    //      and the replaced slot1.sav is kept in "Before restore"!
     let out = env.run(&["restore", "ملفات الحفظ 2026", "--yes", "--json"]);
     assert_eq!(out.status.code(), Some(0), "stdout={}", stdout_utf8(&out));
-    assert_eq!(parse_single_json(&out)["ok_count"], 1);
-    assert_eq!(snapshot_tree(&folder), expected_v1);
-    assert!(!folder.join("extra_unbacked.txt").exists());
+    let rj = parse_single_json(&out);
+    assert_eq!(rj["ok_count"], 1);
+    assert_eq!(rj["total_kept_files"], 1);
+    let mut expected_merged = expected_v1.clone();
+    expected_merged.insert("extra_unbacked.txt".into(), b"extra-file".to_vec());
+    assert_eq!(snapshot_tree(&folder), expected_merged);
+    assert_eq!(std::fs::read(folder.join("extra_unbacked.txt")).unwrap(), b"extra-file");
+    // Remove extra_unbacked.txt before step 4 so v2 snapshot compares cleanly against expected_v1.
+    std::fs::remove_file(folder.join("extra_unbacked.txt")).unwrap();
 
     // 4. Older version by exact ID (v2 sync creates snapshot of v1, then restore v1 by ID)
     std::fs::write(folder.join("slot1.sav"), b"newer-save-v2-longer").unwrap();
@@ -274,8 +281,14 @@ fn test_restore_missing_empty_changed_extra_and_arabic_with_spaces_text_and_json
     assert_eq!(env.run(&["sync", "ملفات الحفظ 2026", "--force", "--quiet"]).status.code(), Some(0));
 
     let vers_j = parse_single_json(&env.run(&["versions", "ملفات الحفظ 2026", "--json"]));
-    let v1_id = vers_j["versions"][0]["id"].as_str().unwrap().to_string();
-    let v1_display = vers_j["versions"][0]["display"].as_str().unwrap().to_string();
+    let normal_v1 = vers_j["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| !v["is_before_restore"].as_bool().unwrap_or(false))
+        .expect("normal v1 snapshot");
+    let v1_id = normal_v1["id"].as_str().unwrap().to_string();
+    let v1_display = normal_v1["display"].as_str().unwrap().to_string();
 
     // Wrong version ID AND display-only timestamp exit 1 BEFORE asking and touch nothing
     for bad_id in ["99999999_999999", v1_display.as_str()] {
@@ -765,4 +778,98 @@ fn test_restored_save_moves_to_the_new_player_id() {
     assert_eq!(std::fs::read(new.join("S0000.sl2")).unwrap(), b"my save");
     assert_eq!(std::fs::read(new.join("GraphicsConfig.xml")).unwrap(), b"new");
     assert_eq!(std::fs::read(old.join("S0000.sl2")).unwrap(), b"my save");
+}
+
+#[test]
+fn test_cli_restore_keeps_new_files_before_restore_list_and_delete() {
+    let _shared = GLOBAL_LOCK_COORD.read().unwrap_or_else(|e| e.into_inner());
+    let env = TempCliEnv::new("cli_keep_new", true);
+
+    let folder = env.sources.join("MyProgramData");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("old.txt"), b"from-backup").unwrap();
+    std::fs::write(folder.join("shared.txt"), b"backup-v1").unwrap();
+    let folder_s = folder.to_string_lossy().to_string();
+
+    assert_eq!(env.run(&["add", &folder_s, "--quiet"]).status.code(), Some(0));
+
+    // Create a normal version too so we can verify `versions delete` refuses it.
+    std::fs::write(folder.join("shared.txt"), b"backup-v2").unwrap();
+    assert_eq!(env.run(&["sync", "MyProgramData", "--force", "--quiet"]).status.code(), Some(0));
+
+    // Customer adds a brand-new file and edits shared.txt on the new PC.
+    std::fs::write(folder.join("new_customer.txt"), b"keep-me-forever").unwrap();
+    std::fs::write(folder.join("shared.txt"), b"edited-on-new-pc").unwrap();
+
+    // Restore via CLI: new_customer.txt stays, shared.txt goes to "Before restore".
+    let out = env.run(&["restore", "MyProgramData", "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "err={}", stderr_utf8(&out));
+    let rj = parse_single_json(&out);
+    assert_eq!(rj["ok_count"], 1);
+    assert_eq!(rj["total_kept_files"], 1);
+    let br_id = rj["results"][0]["before_restore_id"]
+        .as_str()
+        .expect("before_restore_id in restore JSON")
+        .to_string();
+    assert!(br_id.starts_with("before_restore_"));
+
+    assert_eq!(std::fs::read(folder.join("old.txt")).unwrap(), b"from-backup");
+    assert_eq!(std::fs::read(folder.join("shared.txt")).unwrap(), b"backup-v2");
+    assert_eq!(
+        std::fs::read(folder.join("new_customer.txt")).unwrap(),
+        b"keep-me-forever",
+        "PC-only file must stay after lr restore"
+    );
+
+    // `lr list` shows kept files in both text and JSON.
+    let list_text = stdout_utf8(&env.run(&["list"]));
+    assert!(list_text.contains("Before restore: 1 file kept"), "list={}", list_text);
+    let list_j = parse_single_json(&env.run(&["list", "--json"]));
+    assert_eq!(list_j["folders"][0]["before_restore_count"], 1);
+    assert_eq!(list_j["folders"][0]["before_restore_files"], 1);
+
+    // `lr versions` lists "Before restore" first alongside the normal version.
+    let vers_j = parse_single_json(&env.run(&["versions", "MyProgramData", "--json"]));
+    let versions = vers_j["versions"].as_array().unwrap();
+    assert_eq!(versions[0]["id"], br_id);
+    assert_eq!(versions[0]["is_before_restore"], true);
+    assert_eq!(versions[0]["file_count"], 1);
+    let normal_id = versions
+        .iter()
+        .find(|v| v["is_before_restore"] == false)
+        .expect("normal version")
+        ["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // `lr versions restore <target> <before_restore_id>` returns ONLY its files without touching others.
+    let vr_out = env.run(&["versions", "restore", "MyProgramData", &br_id, "--yes", "--json"]);
+    assert_eq!(vr_out.status.code(), Some(0), "err={}", stderr_utf8(&vr_out));
+    let vrj = parse_single_json(&vr_out);
+    assert_eq!(vrj["kept_count"], 1);
+    let br_id_2 = vrj["before_restore_id"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read(folder.join("shared.txt")).unwrap(), b"edited-on-new-pc");
+    assert_eq!(std::fs::read(folder.join("old.txt")).unwrap(), b"from-backup");
+    assert_eq!(std::fs::read(folder.join("new_customer.txt")).unwrap(), b"keep-me-forever");
+
+    // `lr versions delete` refuses a normal version (exit 1).
+    let bad_del = env.run(&["versions", "delete", "MyProgramData", &normal_id, "--yes"]);
+    assert_eq!(bad_del.status.code(), Some(1));
+    assert!(stderr_utf8(&bad_del).contains("Before restore"));
+
+    // `lr versions delete` without --yes in non-TTY exits 2 and deletes nothing.
+    let no_yes = env.run(&["versions", "delete", "MyProgramData", &br_id]);
+    assert_eq!(no_yes.status.code(), Some(2));
+
+    // `lr versions delete` with --yes deletes both "Before restore" entries cleanly.
+    let del1 = env.run(&["versions", "delete", "MyProgramData", &br_id, "--yes", "--json"]);
+    assert_eq!(del1.status.code(), Some(0), "err={}", stderr_utf8(&del1));
+    assert_eq!(parse_single_json(&del1)["exit_code"], 0);
+    let del2 = env.run(&["versions", "delete", "MyProgramData", &br_id_2, "--yes"]);
+    assert_eq!(del2.status.code(), Some(0), "err={}", stderr_utf8(&del2));
+
+    let list_after = parse_single_json(&env.run(&["list", "--json"]));
+    assert_eq!(list_after["folders"][0]["before_restore_count"], 0);
+    assert_eq!(list_after["folders"][0]["before_restore_files"], 0);
 }

@@ -439,11 +439,24 @@ struct JsonRestore {
     ok_count: usize,
     skipped_count: usize,
     fail_count: usize,
+    total_kept_files: usize,
     exit_code: i32,
 }
 
 #[derive(Serialize)]
 struct JsonVersionRestore {
+    name: String,
+    path: String,
+    version_id: String,
+    message: String,
+    kept_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    before_restore_id: Option<String>,
+    exit_code: i32,
+}
+
+#[derive(Serialize)]
+struct JsonVersionDelete {
     name: String,
     path: String,
     version_id: String,
@@ -734,7 +747,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             },
         ],
         warning: Some(
-            "Restoring replaces the entire folder. Any local files not in the\nbackup will be permanently lost. When a folder has files, lr lists its\nfull path and asks first; --yes skips this prompt.",
+            "Restoring overwrites files from the backup. New files on this PC stay in\nnormal folders, and replaced files are kept in Versions \"Before restore\".\nGame folders are replaced after keeping the current save. When a folder\nhas files, lr lists its full path and asks first; --yes skips this prompt.",
         ),
         good_to_know: None,
         uses_target: true,
@@ -744,22 +757,22 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         name: "versions",
         group: "Restore",
         short_usage: "versions <target>",
-        usage: "lr versions <target> | lr versions restore <target> <id>",
+        usage: "lr versions <target> | versions restore | versions delete",
         summary: "List older saved versions of a folder",
-        description: "List older saved versions kept for a folder (showing each version's ID,\ndate, and size), or restore one older version using its exact ID.\nIf a folder is named 'restore', 'lr versions restore' lists it and\n'lr versions restore restore <id>' restores one version.\nRun 'lr help versions restore' for restore details.",
+        description: "List older saved versions and any 'Before restore' copies kept for a\nfolder, restore one using its exact ID, or delete a 'Before restore'\nentry. Run 'lr help versions restore' or 'lr help versions delete'.",
         options: &[HelpOption {
             flag: "--yes, -y",
-            description: "Skip the overwrite prompt when the folder has files",
+            description: "Skip the confirmation prompt for restore or delete",
         }],
         warning: Some(
-            "'versions restore' replaces the entire folder. Any local files not in\nthat saved version will be permanently lost. Passing --yes skips the\nconfirmation prompt.",
+            "'versions restore' replaces the folder after keeping replaced or removed\nfiles in 'Before restore'. 'versions delete' permanently deletes a\n'Before restore' entry. Passing --yes skips the confirmation prompt.",
         ),
         good_to_know: None,
         uses_target: true,
         examples: &[
             r#"lr versions "Saves""#,
             r#"lr versions restore "Saves" 20261222_143000"#,
-            r#"lr versions restore "Saves" 20261222_143000 --yes"#,
+            r#"lr versions delete "Saves" before_restore_20261224_150000 --yes"#,
         ],
     },
     HelpSpec {
@@ -891,13 +904,34 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
             description: "Skip the overwrite prompt when the folder has files",
         }],
         warning: Some(
-            "Restoring an older version replaces the entire folder. Any local files\nnot in that saved version will be permanently lost. Passing --yes skips\nthe confirmation prompt.",
+            "Restoring an older version makes the folder match that version; any\nreplaced or removed files are kept in Versions -> \"Before restore\".\nPassing --yes skips the confirmation prompt.",
         ),
         good_to_know: None,
         uses_target: true,
         examples: &[
             r#"lr versions restore "Saves" 20261222_143000"#,
             r#"lr versions restore "Saves" 20261222_143000 --yes"#,
+        ],
+    },
+    HelpSpec {
+        name: "versions delete",
+        group: "Restore",
+        short_usage: "versions delete <target> <id>",
+        usage: "lr versions delete <target> <id>",
+        summary: "Delete a 'Before restore' entry",
+        description: "Permanently delete one 'Before restore' copy shown by 'lr versions\n<target>'. Works only on 'Before restore' entries, never on normal\nolder versions.",
+        options: &[HelpOption {
+            flag: "--yes, -y",
+            description: "Skip the confirmation prompt before deleting",
+        }],
+        warning: Some(
+            "Permanently deletes the kept files in that 'Before restore' entry.\nOnly 'Before restore' entries can be deleted here. Passing --yes skips\nthe confirmation prompt.",
+        ),
+        good_to_know: None,
+        uses_target: true,
+        examples: &[
+            r#"lr versions delete "Saves" before_restore_20261224_150000"#,
+            r#"lr versions delete "Saves" before_restore_20261224_150000 --yes"#,
         ],
     },
     HelpSpec {
@@ -1114,6 +1148,12 @@ enum ParsedCommand {
         json: bool,
     },
     VersionsRestore {
+        target: String,
+        version_id: String,
+        yes: bool,
+        json: bool,
+    },
+    VersionsDelete {
         target: String,
         version_id: String,
         yes: bool,
@@ -1410,6 +1450,21 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCommand, (String, i32, bool)>
                     ));
                 }
                 return Ok(ParsedCommand::VersionsRestore {
+                    target: pos[1].0.to_string(),
+                    version_id: pos[2].0.to_string(),
+                    yes,
+                    json,
+                });
+            }
+            if pos.len() >= 2 && pos[0].0 == "delete" && !pos[0].1 {
+                if pos.len() != 3 {
+                    return Err((
+                        format!("Usage: {}", usage_for("versions delete")),
+                        EXIT_USAGE,
+                        json,
+                    ));
+                }
+                return Ok(ParsedCommand::VersionsDelete {
                     target: pos[1].0.to_string(),
                     version_id: pos[2].0.to_string(),
                     yes,
@@ -1964,6 +2019,7 @@ impl ParsedCommand {
             Self::Remove { target, .. }
             | Self::Versions { target, .. }
             | Self::VersionsRestore { target, .. }
+            | Self::VersionsDelete { target, .. }
             | Self::ConfigSetAutoRestore { target, .. } => (vec![target], false),
             Self::Sync { target, .. } | Self::Restore { target, .. } => {
                 (target.as_deref().into_iter().collect(), false)
@@ -1990,6 +2046,7 @@ impl ParsedCommand {
             self,
             Self::Restore { yes: true, .. }
                 | Self::VersionsRestore { yes: true, .. }
+                | Self::VersionsDelete { yes: true, .. }
                 | Self::Remove { .. }
                 | Self::Repair { .. }
                 | Self::ConfigExport { .. }
@@ -2101,6 +2158,17 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
                 return code;
             }
             cmd_versions_restore(&target, &version_id, yes, json)
+        }
+        ParsedCommand::VersionsDelete {
+            target,
+            version_id,
+            yes,
+            json,
+        } => {
+            if let Err(code) = require_home(json) {
+                return code;
+            }
+            cmd_versions_delete(&target, &version_id, yes, json)
         }
         ParsedCommand::Log { tail, json, quiet } => {
             if let Err(code) = require_home(json) {
@@ -2595,9 +2663,17 @@ fn cmd_list(json: bool, quiet: bool) -> i32 {
                 Some(false) => "source MISSING",
                 None => "source unchecked",
             };
+            let kept_tag = match (f.before_restore_count.unwrap_or(0), f.before_restore_files.unwrap_or(0)) {
+                (0, _) => String::new(),
+                (_, files) => format!(
+                    "  [Before restore: {} {} kept]",
+                    files,
+                    if files == 1 { "file" } else { "files" }
+                ),
+            };
             out.push_str(&format!(
-                "  {}  [{} | {}]  auto-restore:{}{}\n    {}\n",
-                f.name, backup_info, src, ar, game, f.path
+                "  {}  [{} | {}]  auto-restore:{}{}{}\n    {}\n",
+                f.name, backup_info, src, ar, game, kept_tag, f.path
             ));
         }
     }
@@ -3232,7 +3308,7 @@ fn confirm_restore_overwrite(non_empty: &[String], yes: bool, json: bool) -> Res
         .collect::<Vec<_>>()
         .join("\n");
     let warning = format!(
-        "Restore replaces the entire folder — any files not in the backup will be permanently lost:\n{}",
+        "Restore will overwrite files from the backup in:\n{}\nReplaced files are kept in Versions -> \"Before restore\" (new files in normal folders stay).",
         folder_list
     );
     if json || !is_stdin_tty() {
@@ -3304,6 +3380,7 @@ fn cmd_restore(target: Option<&str>, all: bool, yes: bool, json: bool, quiet: bo
             ok_count: report.ok_count,
             skipped_count,
             fail_count: report.fail_count,
+            total_kept_files: report.total_kept_files,
             exit_code,
         });
         return exit_code;
@@ -3323,7 +3400,17 @@ fn cmd_restore(target: Option<&str>, all: bool, yes: bool, json: bool, quiet: bo
             } else {
                 format!(" — {}", r.message)
             };
-            out.push_str(&format!("  [OK]       {}{} ({})\n", r.name, detail, r.path));
+            let kept = if r.kept_count > 0 {
+                format!(
+                    " ({} {} kept in Before restore: {})",
+                    r.kept_count,
+                    if r.kept_count == 1 { "file" } else { "files" },
+                    r.before_restore_id.as_deref().unwrap_or("")
+                )
+            } else {
+                String::new()
+            };
+            out.push_str(&format!("  [OK]       {}{}{} ({})\n", r.name, detail, kept, r.path));
         } else {
             let detail = if r.message.is_empty() {
                 "restore failed".to_string()
@@ -3346,6 +3433,14 @@ fn cmd_restore(target: Option<&str>, all: bool, yes: bool, json: bool, quiet: bo
             "Restore finished: {} restored, {} skipped, {} failed.\n",
             report.ok_count, skipped_count, report.fail_count
         ));
+        if report.total_kept_files > 0 {
+            out.push_str(&format!(
+                "{} {} from this PC {} kept in Versions -> \"Before restore\".\n",
+                report.total_kept_files,
+                if report.total_kept_files == 1 { "file" } else { "files" },
+                if report.total_kept_files == 1 { "was" } else { "were" }
+            ));
+        }
     }
     write_stdout(&out);
     exit_code
@@ -3386,10 +3481,87 @@ fn cmd_versions_restore(target: &str, version_id: &str, yes: bool, json: bool) -
         return code;
     }
 
-    match ops::restore_version(&source, needle) {
-        Ok(message) => {
+    match ops::restore_version_detailed(&source, needle) {
+        Ok(outcome) => {
             if json {
                 emit_json(&JsonVersionRestore {
+                    name,
+                    path: source,
+                    version_id: needle.to_string(),
+                    message: outcome.message,
+                    kept_count: outcome.kept_count,
+                    before_restore_id: outcome.before_restore_id,
+                    exit_code: EXIT_OK,
+                });
+            } else {
+                write_stdout(&format!("{} ({})\n", outcome.message, source));
+            }
+            EXIT_OK
+        }
+        Err(msg) => emit_error(&msg, EXIT_ERR, json),
+    }
+}
+
+fn cmd_versions_delete(target: &str, version_id: &str, yes: bool, json: bool) -> i32 {
+    // Validate list readability, target, and exact Before-restore ID BEFORE prompting.
+    let (source, versions) = match ops::list_versions(target) {
+        Ok(v) => v,
+        Err(msg) => return emit_error(&msg, EXIT_ERR, json),
+    };
+    let name = ops::leaf_name(&source);
+    let needle = version_id.trim();
+    let Some(snap) = versions.iter().find(|v| v.id == needle) else {
+        let available: Vec<&str> = versions
+            .iter()
+            .filter(|v| v.is_before_restore)
+            .map(|v| v.id.as_str())
+            .collect();
+        let msg = if available.is_empty() {
+            format!("No 'Before restore' entries found for '{}'.", name)
+        } else {
+            format!(
+                "'Before restore' entry '{}' not found for '{}'. Available: {}",
+                version_id,
+                name,
+                available.join(", ")
+            )
+        };
+        return emit_error(&msg, EXIT_ERR, json);
+    };
+    if !snap.is_before_restore {
+        return emit_error(
+            "Delete works only on 'Before restore' entries — normal saved versions cannot be deleted here.",
+            EXIT_ERR,
+            json,
+        );
+    }
+
+    if !yes {
+        let prompt = format!(
+            "Permanently delete 'Before restore' entry '{}' ({}) for '{}' ({})?",
+            snap.id, snap.display, name, source
+        );
+        if json || !is_stdin_tty() {
+            return emit_error(
+                &format!("{} Re-run with --yes to confirm.", prompt),
+                EXIT_USAGE,
+                json,
+            );
+        }
+        write_stderr_raw(&format!("{} [y/N]: ", prompt));
+        let mut line = String::new();
+        let read_ok = std::io::stdin().lock().read_line(&mut line).is_ok();
+        let ans = line.trim().to_ascii_lowercase();
+        if !read_ok || (ans != "y" && ans != "yes") {
+            write_stderr_line("Cancelled — nothing changed.");
+            return EXIT_ERR;
+        }
+    }
+
+    match ops::delete_before_restore(&source, needle) {
+        Ok(message) => {
+            if json {
+                emit_json(&JsonVersionDelete {
                     name,
                     path: source,
                     version_id: needle.to_string(),
@@ -3969,6 +4141,7 @@ mod tests {
             "restore",
             "versions",
             "versions restore",
+            "versions delete",
             "remove",
             "config",
             "config import",
@@ -4058,6 +4231,7 @@ mod tests {
             (&["restore"], "restore"),
             (&["versions"], "versions"),
             (&["versions", "restore", "Saves"], "versions restore"),
+            (&["versions", "delete", "Saves"], "versions delete"),
             (&["repair", "onlyone"], "repair"),
             (&["config"], "config"),
             (&["config", "show", "extra"], "config show"),

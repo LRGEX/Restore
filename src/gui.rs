@@ -8,6 +8,8 @@ slint::slint! {
         name: string,
         auto_restore: string,
         is_game: bool,
+        before_restore_count: int,
+        before_restore_files: int,
     }
 
     export struct GameSaveEntry {
@@ -19,6 +21,7 @@ slint::slint! {
 
     export struct VersionEntry {
         display: string,
+        is_before_restore: bool,
     }
 
     component MenuItem inherits Rectangle {
@@ -56,6 +59,7 @@ slint::slint! {
         in-out property <bool> menu-open: false;
         in-out property <int> selected-index: -1;
         in-out property <bool> versions-visible: false;
+        in-out property <bool> versions-has-before-restore: false;
         in-out property <[VersionEntry]> versions-list: [];
 
         // v1.7.2: Find Game Saves — checkbox selection panel
@@ -98,6 +102,7 @@ slint::slint! {
         callback uninstall-clicked();
         callback versions-clicked(int);
         callback restore-version();
+        callback delete-version();
         callback find-games-clicked();
         callback repair-paths-clicked();
         callback preview-version();
@@ -261,7 +266,32 @@ slint::slint! {
                                 background: vbtn.has-hover ? #3a3a3a : #2d2d2d;
                                 border-radius: 3px;
                                 Text { text: "Versions"; color: #cb803c; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+                                if entry.before_restore_count > 0 : Rectangle {
+                                    x: parent.width - 7px;
+                                    y: 2px;
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #ff9800;
+                                }
                                 vbtn := TouchArea { clicked => { root.versions-clicked(i); } }
+                                if vbtn.has-hover && entry.before_restore_count > 0 : Rectangle {
+                                    x: -170px;
+                                    y: -26px;
+                                    width: 238px;
+                                    height: 22px;
+                                    background: #111;
+                                    border-radius: 3px;
+                                    border-width: 1px;
+                                    border-color: #ff9800;
+                                    Text {
+                                        text: "Before restore: " + entry.before_restore_files + (entry.before_restore_files == 1 ? " file kept" : " files kept");
+                                        color: #ffcc80;
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
                             }
                         }
                     }
@@ -444,14 +474,15 @@ slint::slint! {
                                 vta := TouchArea { clicked => { root.selected-version = i; } }
                                 Text {
                                     text: entry.display;
-                                    color: i == root.selected-version ? white : #f0f0f0;
+                                    color: i == root.selected-version ? white : (entry.is_before_restore ? #ffb74d : #f0f0f0);
                                     vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
                         }
                     }
 
-                    HorizontalLayout {
+                    if !root.versions-has-before-restore : HorizontalLayout {
                         spacing: 12px;
                         alignment: center;
                         Rectangle {
@@ -474,6 +505,38 @@ slint::slint! {
                             border-radius: 4px;
                             Text { text: "Close"; color: #f0f0f0; horizontal-alignment: center; vertical-alignment: center; }
                             cbtn := TouchArea { clicked => { root.close-versions(); } }
+                        }
+                    }
+                    if root.versions-has-before-restore : HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: pbtn2.has-hover ? #3a3a3a : #2d2d2d;
+                            border-radius: 4px;
+                            Text { text: "Preview"; color: #cb803c; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; }
+                            pbtn2 := TouchArea { clicked => { root.preview-version(); } }
+                        }
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: rbtn2.has-hover ? #d89554 : #cb803c;
+                            border-radius: 4px;
+                            Text { text: "Restore"; color: white; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; }
+                            rbtn2 := TouchArea { clicked => { root.restore-version(); } }
+                        }
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: dbtn.has-hover ? #5a2626 : #3a2222;
+                            border-radius: 4px;
+                            Text { text: "Delete"; color: #ff8a80; horizontal-alignment: center; vertical-alignment: center; font-weight: 700; }
+                            dbtn := TouchArea { clicked => { root.delete-version(); } }
+                        }
+                        Rectangle {
+                            width: 76px; height: 30px;
+                            background: cbtn2.has-hover ? #3a3a3a : #2d2d2d;
+                            border-radius: 4px;
+                            Text { text: "Close"; color: #f0f0f0; horizontal-alignment: center; vertical-alignment: center; }
+                            cbtn2 := TouchArea { clicked => { root.close-versions(); } }
                         }
                     }
                 }
@@ -868,14 +931,7 @@ fn prompt_and_add_folder(
 use crate::{config, sync, health, synclog, ops};
 
 pub fn run() -> Option<std::path::PathBuf> {
-    // Startup sweep: clean up orphaned temp files from killed compressions
-    // (skipped when the folder list cannot be read — Step 4a).
     config::migrate_to_data_dir();
-    let startup_cfg = config::load_config();
-    if !startup_cfg.unread {
-        sync::sweep_orphaned_temps();
-        sync::sweep_orphaned_restore_dirs(&startup_cfg); // M-5: killed-restore staging dirs
-    }
 
     // First-run: relocate to home folder if needed
     if !config::is_home() {
@@ -981,6 +1037,25 @@ pub fn run() -> Option<std::path::PathBuf> {
 
     // Initial state
     refresh_folders(&app);
+    // Startup sweep on a worker thread so a large leftover `bak` after a crash
+    // never blocks opening the window. Serialized by the pair lock so it cannot
+    // race with a user-triggered sync/restore or a scheduled `-sync`.
+    if !cfg0.unread {
+        let sweep_w = app.as_weak();
+        std::thread::spawn(move || {
+            sync::sweep_orphaned_temps();
+            if let Some(_lock) = sync::acquire_pair_lock(0) {
+                let cfg = config::load_config();
+                if !cfg.unread {
+                    sync::sweep_orphaned_restore_dirs(&cfg);
+                    let paths: Vec<String> =
+                        cfg.junctions.iter().map(|j| j.source_path.clone()).collect();
+                    drop(_lock);
+                    spawn_refresh_before_restore_dots(sweep_w, paths);
+                }
+            }
+        });
+    }
     // Check still-grey folders once against the games list on a worker thread.
     // Any newly detected IsGame flag is persisted to config and picked up by the
     // 500ms config-fingerprint timer automatically.
@@ -1188,7 +1263,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                 });
                 stop_hb.store(true, std::sync::atomic::Ordering::Relaxed);
 
-                let (msg, failed) = if report.aborted {
+                let (mut msg, failed) = if report.aborted {
                     let m = format!(
                         "RESTORE ABORTED — all {} folder(s) failed pre-check:\n\n{}",
                         report.precheck_skipped.len(),
@@ -1219,7 +1294,16 @@ pub fn run() -> Option<std::path::PathBuf> {
                     }
                     (m, report.fail_count > 0)
                 };
+                if report.total_kept_files > 0 {
+                    msg.push_str(&format!(
+                        "\n\n{} {} from this PC {} kept in Versions -> \"Before restore\".",
+                        report.total_kept_files,
+                        if report.total_kept_files == 1 { "file" } else { "files" },
+                        if report.total_kept_files == 1 { "was" } else { "were" }
+                    ));
+                }
                 w2.upgrade_in_event_loop(move |a| {
+                    refresh_folders(&a);
                     a.set_restore_msg(msg.into());
                     a.set_restore_failed(failed);
                     a.set_restore_done(true);
@@ -1825,12 +1909,17 @@ pub fn run() -> Option<std::path::PathBuf> {
             }
 
             // Populate Slint model
+            let has_before_restore = snapshots.iter().any(|v| v.is_before_restore);
             let model = slint::VecModel::from_iter(
-                snapshots.iter().map(|v| VersionEntry { display: v.display.clone().into() })
+                snapshots.iter().map(|v| VersionEntry {
+                    display: v.display.clone().into(),
+                    is_before_restore: v.is_before_restore,
+                })
             );
             *vs.borrow_mut() = (snapshots, source);
 
             a.set_versions_title(format!("Versions ({})", leaf).into());
+            a.set_versions_has_before_restore(has_before_restore);
             a.set_versions_list(slint::ModelRc::new(model));
             a.set_selected_version(-1);
             a.set_versions_visible(true);
@@ -1856,20 +1945,36 @@ pub fn run() -> Option<std::path::PathBuf> {
             let i = idx as usize;
             if i >= versions.len() { return; }
 
+            let confirm_desc = if versions[i].is_before_restore {
+                "Restore the kept files from this 'Before restore' copy?\nAny replaced files will also be kept in Versions -> \"Before restore\"."
+            } else {
+                "Restore entire folder from this version?\nReplaced or removed files will be kept in Versions -> \"Before restore\"."
+            };
             let confirm = rfd::MessageDialog::new()
                 .set_title("Confirm Restore")
-                .set_description("Restore entire folder from this version?\nThis will overwrite current files.")
+                .set_description(confirm_desc)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show() == rfd::MessageDialogResult::Yes;
             if !confirm { return; }
 
-            let res = ops::restore_version(&source, &versions[i].id);
+            let res = ops::restore_version_detailed(&source, &versions[i].id);
             a.set_versions_visible(false);
+            refresh_folders(&a);
             match res {
-                Ok(_) => {
+                Ok(outcome) => {
+                    let desc = if outcome.kept_count > 0 {
+                        format!(
+                            "Folder restored successfully.\n\n{} {} from this PC {} kept in Versions -> \"Before restore\".",
+                            outcome.kept_count,
+                            if outcome.kept_count == 1 { "file" } else { "files" },
+                            if outcome.kept_count == 1 { "was" } else { "were" }
+                        )
+                    } else {
+                        "Folder restored successfully.".to_string()
+                    };
                     rfd::MessageDialog::new()
                         .set_title("Restored")
-                        .set_description("Folder restored successfully.")
+                        .set_description(&desc)
                         .set_buttons(rfd::MessageButtons::Ok)
                         .show();
                 }
@@ -1877,6 +1982,80 @@ pub fn run() -> Option<std::path::PathBuf> {
                     rfd::MessageDialog::new()
                         .set_title("Restore Failed")
                         .set_description(&format!("Error: {}", msg))
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                }
+            }
+        });
+    }
+
+    // --- Delete selected "Before restore" entry (asks once; refuses normal versions) ---
+    {
+        let w = app.as_weak();
+        let vs = version_state.clone();
+        app.on_delete_version(move || {
+            let a = match w.upgrade() { Some(a) => a, None => return };
+            let idx = a.get_selected_version();
+            if idx < 0 {
+                rfd::MessageDialog::new()
+                    .set_title("Delete")
+                    .set_description("Select a 'Before restore' entry first.")
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                return;
+            }
+            let (versions, source) = vs.borrow().clone();
+            let i = idx as usize;
+            if i >= versions.len() { return; }
+            if !versions[i].is_before_restore {
+                rfd::MessageDialog::new()
+                    .set_title("Delete")
+                    .set_description("Delete works only on 'Before restore' entries. Normal saved versions cannot be deleted here.")
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                return;
+            }
+            let confirm = rfd::MessageDialog::new()
+                .set_title("Delete Kept Files")
+                .set_description(&format!(
+                    "Delete this 'Before restore' copy?\n\n{}\n\nThese kept files will be permanently deleted.",
+                    versions[i].display
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show() == rfd::MessageDialogResult::Yes;
+            if !confirm { return; }
+
+            match ops::delete_before_restore(&source, &versions[i].id) {
+                Ok(_) => {
+                    let updated = ops::list_versions_for_source(&source);
+                    let has_br = updated.iter().any(|v| v.is_before_restore);
+                    let model = slint::VecModel::from_iter(
+                        updated.iter().map(|v| VersionEntry {
+                            display: v.display.clone().into(),
+                            is_before_restore: v.is_before_restore,
+                        })
+                    );
+                    let is_empty = updated.is_empty();
+                    let br_count = updated.iter().filter(|v| v.is_before_restore).count() as i32;
+                    let br_files: i32 = updated
+                        .iter()
+                        .filter(|v| v.is_before_restore)
+                        .map(|v| v.file_count.unwrap_or(0) as i32)
+                        .sum();
+                    set_cached_before_restore_dot(&source, br_count, br_files);
+                    *vs.borrow_mut() = (updated, source);
+                    a.set_versions_has_before_restore(has_br);
+                    a.set_versions_list(slint::ModelRc::new(model));
+                    a.set_selected_version(-1);
+                    if is_empty {
+                        a.set_versions_visible(false);
+                    }
+                    refresh_folders(&a);
+                }
+                Err(msg) => {
+                    rfd::MessageDialog::new()
+                        .set_title("Error")
+                        .set_description(&msg)
                         .set_buttons(rfd::MessageButtons::Ok)
                         .show();
                 }
@@ -2682,15 +2861,142 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
     None
 }
 
+fn before_restore_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (i32, i32)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (i32, i32)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn dot_cache_key(path: &str) -> String {
+    crate::pathutil::expand(path).to_lowercase()
+}
+
+fn set_cached_before_restore_dot(path: &str, count: i32, files: i32) {
+    if let Ok(mut map) = before_restore_cache().lock() {
+        map.insert(dot_cache_key(path), (count, files));
+    }
+}
+
+struct PendingRefreshQueue<T> {
+    running: bool,
+    pending: Option<T>,
+}
+
+impl<T> PendingRefreshQueue<T> {
+    fn new() -> Self {
+        Self {
+            running: false,
+            pending: None,
+        }
+    }
+
+    fn request(&mut self, item: T) -> Option<T> {
+        if self.running {
+            self.pending = Some(item);
+            None
+        } else {
+            self.running = true;
+            Some(item)
+        }
+    }
+
+    fn take_next_or_finish(&mut self) -> Option<T> {
+        if let Some(next) = self.pending.take() {
+            Some(next)
+        } else {
+            self.running = false;
+            None
+        }
+    }
+}
+
+fn dot_refresh_queue() -> &'static std::sync::Mutex<PendingRefreshQueue<(slint::Weak<App>, Vec<String>)>> {
+    static QUEUE: std::sync::OnceLock<
+        std::sync::Mutex<PendingRefreshQueue<(slint::Weak<App>, Vec<String>)>>,
+    > = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| std::sync::Mutex::new(PendingRefreshQueue::new()))
+}
+
+/// Refresh the orange `"Before restore"` dots on a background worker thread so
+/// the GUI thread never blocks waiting on the cloud drive's `_versions` folder.
+/// If another refresh is requested while one is running, remember the latest
+/// request and run once more as soon as the active pass finishes.
+fn spawn_refresh_before_restore_dots(w: slint::Weak<App>, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let first = {
+        let Ok(mut q) = dot_refresh_queue().lock() else {
+            return;
+        };
+        q.request((w, paths))
+    };
+    let Some((mut cur_w, mut cur_paths)) = first else {
+        return;
+    };
+    std::thread::spawn(move || {
+        loop {
+            let summaries = ops::before_restore_summaries(&cur_paths);
+            if let Ok(mut map) = before_restore_cache().lock() {
+                for (p, count, files) in &summaries {
+                    map.insert(dot_cache_key(p), (*count as i32, *files as i32));
+                }
+            }
+            let updates: std::collections::HashMap<String, (i32, i32)> = summaries
+                .into_iter()
+                .map(|(p, c, f)| (dot_cache_key(&p), (c as i32, f as i32)))
+                .collect();
+            let _ = cur_w.upgrade_in_event_loop(move |a| {
+                let model = a.get_folders();
+                for i in 0..model.row_count() {
+                    if let Some(mut entry) = model.row_data(i) {
+                        let k = dot_cache_key(&entry.path.to_string());
+                        if let Some(&(c, f)) = updates.get(&k) {
+                            if entry.before_restore_count != c || entry.before_restore_files != f {
+                                entry.before_restore_count = c;
+                                entry.before_restore_files = f;
+                                model.set_row_data(i, entry);
+                            }
+                        }
+                    }
+                }
+            });
+
+            match dot_refresh_queue().lock() {
+                Ok(mut q) => match q.take_next_or_finish() {
+                    Some((next_w, next_paths)) => {
+                        cur_w = next_w;
+                        cur_paths = next_paths;
+                    }
+                    None => break,
+                },
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 fn refresh_folders(app: &App) {
     let folders = ops::list_folders_basic();
-    let model = VecModel::from_iter(folders.into_iter().map(|f| FolderEntry {
-        path: f.path.into(),
-        name: f.name.into(),
-        auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
-        is_game: f.is_game,
+    let paths: Vec<String> = folders.iter().map(|f| f.path.clone()).collect();
+    let cached = before_restore_cache()
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let model = VecModel::from_iter(folders.into_iter().map(|f| {
+        let (c, files) = cached.get(&dot_cache_key(&f.path)).copied().unwrap_or((0, 0));
+        FolderEntry {
+            path: f.path.into(),
+            name: f.name.into(),
+            auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
+            is_game: f.is_game,
+            before_restore_count: c,
+            before_restore_files: files,
+        }
     }));
     app.set_folders(slint::ModelRc::new(model));
+    spawn_refresh_before_restore_dots(app.as_weak(), paths);
 }
 
 fn update_rc_label(app: &App) {
@@ -2708,4 +3014,24 @@ fn is_rightclick_enabled() -> bool {
 
 fn toggle_rightclick(enable: bool) {
     let _ = ops::set_rightclick_enabled(enable, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PendingRefreshQueue;
+
+    #[test]
+    fn test_pending_refresh_queue_never_drops_in_flight_request() {
+        let mut q: PendingRefreshQueue<Vec<&str>> = PendingRefreshQueue::new();
+        assert_eq!(q.request(vec!["a"]), Some(vec!["a"]));
+        // Requests arriving while running are remembered, never dropped;
+        // multiple overlapping requests coalesce to the newest list.
+        assert_eq!(q.request(vec!["a", "b"]), None);
+        assert_eq!(q.request(vec!["a", "b", "c"]), None);
+        assert_eq!(q.take_next_or_finish(), Some(vec!["a", "b", "c"]));
+        // Once the queued rerun finishes, the queue goes idle again.
+        assert_eq!(q.take_next_or_finish(), None);
+        assert_eq!(q.request(vec!["d"]), Some(vec!["d"]));
+        assert_eq!(q.take_next_or_finish(), None);
+    }
 }
