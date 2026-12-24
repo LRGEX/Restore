@@ -455,6 +455,76 @@ Test 'The disk of the backup folder is full, and back to the first backup folder
     'it told the truth, and the first backup folder works as before'
 }
 
+Test 'A Windows-drive folder stays on C: even when the old Windows disk is plugged in' {
+    $used = @((Get-PSDrive -PSProvider FileSystem).Name)
+    $letter = @('G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z') |
+        Where-Object { $_ -notin $used } | Select-Object -First 1
+    Need ($null -ne $letter) 'No free drive letter for the old disk'
+    $disk = "$work\old-windows.vhd"
+    $script = "$work\old-disk.txt"
+    $sysDrive = $env:SystemDrive
+    $sysFolder = "$env:APPDATA\LRGEXOldDiskStory"
+    $rel = $sysFolder.Substring(3)
+    $oldFolder = "${letter}:\$rel"
+    $before = Get-Protected
+
+    $create = "create vdisk file=`"$disk`" maximum=30`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
+    Set-Content $script $create
+    diskpart /s $script | Out-Null
+    Need ($LASTEXITCODE -eq 0) 'The old disk VHD could not be created'
+
+    try {
+        $volId = $null
+        for ($i = 0; $i -lt 5 -and -not $volId; $i++) {
+            $volId = (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue).UniqueId
+            if (-not $volId) { Start-Sleep 1 }
+        }
+        Need ($volId -match '(\{[^}]+\})') "Could not read volume GUID of ${letter}: ($volId)"
+        $vhdGuid = $Matches[1]
+
+        New-Item -ItemType Directory $sysFolder, $oldFolder -Force | Out-Null
+        Set-Content "$sysFolder\save.txt" 'new-pc-v1' -NoNewline
+        Set-Content "$oldFolder\save.txt" 'old-disk-v0' -NoNewline
+        $oldBefore = Get-Files $oldFolder
+
+        Good add $sysFolder | Out-Null
+
+        foreach ($cfgFile in @($list, "$list.bak")) {
+            if (Test-Path $cfgFile) {
+                $doc = Get-Content $cfgFile -Raw | ConvertFrom-Json
+                $hit = @($doc.Junctions | Where-Object { $_.SourcePath -like '*\LRGEXOldDiskStory' })
+                Need ($hit.Count -eq 1) "Expected 1 matching folder in $cfgFile, found $($hit.Count)"
+                $hit[0] | Add-Member -NotePropertyName VolumeId -NotePropertyValue $vhdGuid -Force
+                [IO.File]::WriteAllText($cfgFile, ($doc | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+            }
+        }
+
+        $listed = @((Json list).folders | Where-Object { $_.name -eq 'LRGEXOldDiskStory' })
+        Need ($listed.Count -eq 1) "Folder missing from lr list: $($listed.Count)"
+        Need ($listed[0].path -eq $sysFolder) "Folder moved off $sysDrive to '$($listed[0].path)'"
+        Need (-not $listed[0].waiting_for_move) 'Folder was marked waiting for move'
+
+        Set-Content "$sysFolder\save.txt" 'new-pc-v2' -NoNewline
+        $newFiles = Get-Files $sysFolder
+        Good sync $sysFolder | Out-Null
+
+        Clear-Folder $sysFolder
+        Good restore $sysFolder --yes | Out-Null
+        Need-Same $newFiles (Get-Files $sysFolder) "restored files on $sysDrive"
+        Need-Same $oldBefore (Get-Files $oldFolder) 'the old disk'
+    } finally {
+        $rm = Lr-Run remove $sysFolder --delete-backup --yes
+        if ($rm.Code -ne 0) { Lr-Run remove $oldFolder --delete-backup --yes | Out-Null }
+        Remove-Item -LiteralPath $sysFolder -Recurse -Force -ErrorAction SilentlyContinue
+        Set-Content $script "select vdisk file=`"$disk`"`ndetach vdisk"
+        diskpart /s $script | Out-Null
+        Remove-Item -LiteralPath $disk, $script -Force -ErrorAction SilentlyContinue
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    Need-OneOfEverything | Out-Null
+    "stayed on $sysDrive, ignored old disk ${letter}: ($vhdGuid), backup and restore used $sysDrive"
+}
+
 # ==================== THE WINDOW ====================
 
 Write-Host "`n== The window" -ForegroundColor Cyan

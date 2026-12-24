@@ -3121,6 +3121,7 @@ mod tests {
         fn drop(&mut self) {
             sync::set_test_task_register_result(None);
             config::set_test_now_secs(None);
+            config::set_test_system_drive(None);
             config::set_test_volume_guids(None);
             config::set_test_home_override(None);
             config::reset_test_unread_log_state();
@@ -4090,20 +4091,18 @@ mod tests {
     #[cfg(windows)]
     fn test_locked_drive_heal_with_other_disk_keeps_guid_across_settings_save_and_heals_on_unlock() {
         let th = TempHome::new("heal_other_disk_guid");
-        let wrong_disk_dir = th.sources.join("OtherDiskOnOldLetter").join("Saves");
-        std::fs::create_dir_all(&wrong_disk_dir).unwrap();
-        let old_path = pathutil::expand_short_path(&wrong_disk_dir.to_string_lossy());
-        let old_letter = old_path[..2].to_ascii_uppercase();
-        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
-        let expected_healed = format!("{}{}", new_letter, &old_path[2..]);
+        // Use non-system data drive letters (Windows drive never heals to another drive).
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        let old_letter = if sys == "X:" { "M:" } else { "X:" };
+        let new_letter = if sys == "Y:" { "N:" } else { "Y:" };
 
         // Simulate another disk now holding `old_letter`, while our original disk moved to `new_letter`.
         let mut guids = std::collections::HashMap::new();
-        guids.insert(old_letter.clone(), "{WRONG-OTHER-DISK-GUID}".to_string());
+        guids.insert(old_letter.to_string(), "{WRONG-OTHER-DISK-GUID}".to_string());
         guids.insert(new_letter.to_string(), "{ORIGINAL-RIGHT-DISK-GUID}".to_string());
         config::set_test_volume_guids(Some(guids));
 
-        // Use a non-contractable path on the old letter so save_config records VolumeId cleanly.
+        // Use a non-contractable path on the old data drive so save_config records VolumeId cleanly.
         let non_contractable_old = format!("{}\\LRGEX-OtherDiskTest\\Saves", old_letter);
         let non_contractable_new = format!("{}\\LRGEX-OtherDiskTest\\Saves", new_letter);
         let old_key = config::pair_key(&non_contractable_old);
@@ -4157,7 +4156,6 @@ mod tests {
         assert!(th.home.join("backup").join(&new_key).join(format!("{}.tar.zst", new_key)).exists());
         assert!(th.home.join("_versions").join(&new_key).join("20260105_100000").exists());
         assert!(!old_bdir.exists());
-        let _ = expected_healed;
     }
 
     #[test]
@@ -4175,6 +4173,10 @@ mod tests {
         let old_letter = wrong_path[..2].to_ascii_uppercase();
         let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
         let new_path = format!("{}{}", new_letter, &wrong_path[2..]);
+
+        // Treat `old_letter` (temp dir's drive) as a data drive, not the Windows system drive.
+        let fake_sys = if old_letter == "W:" { "V:" } else { "W:" };
+        config::set_test_system_drive(Some(fake_sys));
 
         // Put wrong disk GUID on `old_letter` (where `wrong_dir` lives) and original GUID on `new_letter`.
         let mut guids = std::collections::HashMap::new();
@@ -4432,13 +4434,17 @@ mod tests {
         std::fs::write(findgame_dir.join("slot.sav"), b"game").unwrap();
 
         let good_path = pathutil::expand_short_path(&good_dir.to_string_lossy());
-        let old_letter = good_path[..2].to_ascii_uppercase();
-        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+        let good_letter = good_path[..2].to_ascii_uppercase();
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        // Waiting folder lives on a non-system data drive (Windows drive never heals to another drive).
+        let old_letter = if sys != "X:" && good_letter != "X:" { "X:" } else { "M:" };
+        let new_letter = if sys != "Y:" && good_letter != "Y:" { "Y:" } else { "N:" };
 
-        // Normal drive has its own GUID; waiting folder's old letter has another disk's GUID,
+        // Normal drive has its own GUID; waiting folder's old data drive has another disk's GUID,
         // while its original disk moved to `new_letter`.
         let mut guids = std::collections::HashMap::new();
-        guids.insert(old_letter.clone(), "{CURRENT-MAIN-DISK}".to_string());
+        guids.insert(good_letter, "{CURRENT-MAIN-DISK}".to_string());
+        guids.insert(old_letter.to_string(), "{OTHER-DATA-DISK}".to_string());
         guids.insert(new_letter.to_string(), "{MOVED-DISK-GUID}".to_string());
         config::set_test_volume_guids(Some(guids));
 
@@ -4554,14 +4560,13 @@ mod tests {
         let t0: u64 = 1_700_100_000;
         config::set_test_now_secs(Some(t0));
 
-        let base_dir = th.sources.join("BaseDriveCheck");
-        std::fs::create_dir_all(&base_dir).unwrap();
-        let base_str = pathutil::expand_short_path(&base_dir.to_string_lossy());
-        let old_letter = base_str[..2].to_ascii_uppercase();
-        let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into()).to_ascii_uppercase();
+        // Use non-system data drive letters (Windows drive never heals to another drive).
+        let old_letter = if sys == "X:" { "M:" } else { "X:" };
+        let new_letter = if sys == "Y:" { "N:" } else { "Y:" };
 
         let mut guids = std::collections::HashMap::new();
-        guids.insert(old_letter.clone(), "{OTHER-DISK}".to_string());
+        guids.insert(old_letter.to_string(), "{OTHER-DISK}".to_string());
         guids.insert(new_letter.to_string(), "{ORIG-DISK}".to_string());
         config::set_test_volume_guids(Some(guids));
 
@@ -4642,7 +4647,7 @@ mod tests {
         std::fs::write(config::config_path(), serde_json::to_string_pretty(&seeded_c).unwrap()).unwrap();
         // Switch GUID map so FolderC is NOT auto-healed on repair_folder's load_config (simulate missing disk)
         let mut guids2 = std::collections::HashMap::new();
-        guids2.insert(old_letter.clone(), "{OTHER-DISK}".to_string());
+        guids2.insert(old_letter.to_string(), "{OTHER-DISK}".to_string());
         config::set_test_volume_guids(Some(guids2));
         let _ = repair_folder("FolderC", &repair_dest.to_string_lossy()).expect("repair waiting folder");
         let cfg_repaired = config::load_config();
@@ -4664,6 +4669,10 @@ mod tests {
         let wrong_path = pathutil::expand_short_path(&wrong_dir.to_string_lossy());
         let old_letter = wrong_path[..2].to_ascii_uppercase();
         let new_letter = if old_letter == "Y:" { "Z:" } else { "Y:" };
+
+        // Treat `old_letter` (temp dir's drive) as a data drive, not the Windows system drive.
+        let fake_sys = if old_letter == "W:" { "V:" } else { "W:" };
+        config::set_test_system_drive(Some(fake_sys));
 
         let mut guids = std::collections::HashMap::new();
         guids.insert(old_letter, "{WRONG-DISK}".to_string());
