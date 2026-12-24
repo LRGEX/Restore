@@ -1353,3 +1353,209 @@ fn test_init_yes_and_json_note_deeper_existing_backup_folder() {
             .contains("MyBackups"));
     }
 }
+
+#[test]
+fn test_direct_exe_commands_on_unconnected_windows_protect_old_backup() {
+    // Helper: build an isolated existing backup home with a copied LRGEXRestore.exe
+    // and one already-backed-up folder (old Windows files).
+    let make_existing_home = |tag: &str| {
+        let env = InitTestEnv::new(tag);
+        let home = env.root.join("CloudHome");
+        let src = env.root.join("AppSaves");
+        std::fs::create_dir_all(home.join(".lrgex")).unwrap();
+        std::fs::write(home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("old.txt"), b"precious-old-windows").unwrap();
+        let home_exe = home.join("LRGEXRestore.exe");
+        std::fs::copy(BIN, &home_exe).unwrap();
+
+        // Seed initial backup as "old Windows" (connected).
+        env.write_os_state(&OsState {
+            home_path: Some(home.to_string_lossy().to_string()),
+            ..OsState::default()
+        });
+        let add_out = Command::new(&home_exe)
+            .args(["add", src.to_str().unwrap(), "--no-ar"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("seed add");
+        assert_eq!(add_out.status.code(), Some(0), "seed failed: {}", stderr_utf8(&add_out));
+
+        // Format Windows: clear OS state (home_path = None), clear local state dir,
+        // and replace folder with a new small file (reinstalled app before restore).
+        let _ = std::fs::remove_dir_all(env.root.join(".lrgex-test-pc-state"));
+        env.write_os_state(&OsState::default());
+        std::fs::remove_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("fresh.ini"), b"new-small").unwrap();
+        (env, home, home_exe, src)
+    };
+
+    // 1. Direct `LRGEXRestore.exe sync` inside backup folder on an unconnected Windows
+    //    must connect via connect_home first and preserve "From before this Windows"!
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_sync");
+        let out = Command::new(&home_exe)
+            .args(["sync", "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run direct sync");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "direct sync must succeed: stdout={} stderr={}",
+            stdout_utf8(&out),
+            stderr_utf8(&out)
+        );
+        assert!(
+            env.read_os_state()
+                .home_path
+                .as_deref()
+                .map(|p| same_path_ci(p, &home.to_string_lossy()))
+                .unwrap_or(false),
+            "direct sync on unconnected Windows must connect HomePath"
+        );
+        let ver_out = Command::new(&home_exe)
+            .args(["versions", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        let vj = parse_single_json(&ver_out);
+        let btw = vj["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "before_this_windows")
+            .count();
+        assert_eq!(btw, 1, "direct sync must preserve From before this Windows: {}", vj);
+    }
+
+    // 2. Direct `LRGEXRestore.exe -sync` on unconnected Windows must connect first and preserve!
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_legacy_sync");
+        let out = Command::new(&home_exe)
+            .arg("-sync")
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run direct -sync");
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_utf8(&out));
+        assert!(
+            env.read_os_state()
+                .home_path
+                .as_deref()
+                .map(|p| same_path_ci(p, &home.to_string_lossy()))
+                .unwrap_or(false),
+            "direct -sync on unconnected Windows must connect HomePath"
+        );
+        let ver_out = Command::new(&home_exe)
+            .args(["versions", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        let vj = parse_single_json(&ver_out);
+        let btw = vj["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "before_this_windows")
+            .count();
+        assert_eq!(btw, 1, "direct -sync must preserve From before this Windows: {}", vj);
+    }
+
+    // 3. Direct `LRGEXRestore.exe add` (re-adding a folder whose backup already exists)
+    //    on unconnected Windows must connect first and preserve!
+    {
+        let (env, _home, home_exe, src) = make_existing_home("direct_add");
+        let out = Command::new(&home_exe)
+            .args(["add", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "stdout={}", stdout_utf8(&out));
+        let ver_out = Command::new(&home_exe)
+            .args(["versions", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        let vj = parse_single_json(&ver_out);
+        let btw = vj["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "before_this_windows")
+            .count();
+        assert_eq!(btw, 1, "direct add on unconnected Windows must preserve From before this Windows: {}", vj);
+    }
+
+    // 4. Direct `LRGEXRestore.exe restore` on unconnected Windows connects, restores old files,
+    //    and clears the key so later sync creates NO entry.
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_restore");
+        let out = Command::new(&home_exe)
+            .args(["restore", src.to_str().unwrap(), "--yes", "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "stdout={}", stdout_utf8(&out));
+        assert!(
+            env.read_os_state()
+                .home_path
+                .as_deref()
+                .map(|p| same_path_ci(p, &home.to_string_lossy()))
+                .unwrap_or(false),
+            "direct restore on unconnected Windows must connect HomePath"
+        );
+        assert_eq!(std::fs::read(src.join("old.txt")).unwrap(), b"precious-old-windows");
+    }
+
+    // 5. Direct `LRGEXRestore.exe sync` and `-sync` when connect_home FAILS (unwritable PC state):
+    //    must fail (exit 1), show the error, and change NOTHING!
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_connect_fail");
+        let blocking_file = env.root.join("blocked_state_dir");
+        std::fs::write(&blocking_file, b"not-a-dir").unwrap();
+        let backup_before = snapshot_tree(&home.join("backup"));
+
+        let out = Command::new(&home_exe)
+            .args(["sync", "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .env("LRGEX_TEST_LOCAL_STATE_DIR", &blocking_file)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "sync must exit 1 when connect fails: stdout={}", stdout_utf8(&out));
+        let j = parse_single_json(&out);
+        assert!(j["error"].as_str().unwrap_or("").contains("list of existing backups"), "json={}", j);
+        assert!(env.read_os_state().home_path.is_none(), "HomePath must remain unset");
+        assert_eq!(snapshot_tree(&home.join("backup")), backup_before, "backup must be untouched");
+
+        let legacy_out = Command::new(&home_exe)
+            .arg("-sync")
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .env("LRGEX_TEST_LOCAL_STATE_DIR", &blocking_file)
+            .output()
+            .unwrap();
+        assert_eq!(legacy_out.status.code(), Some(1), "-sync must exit 1 when connect fails");
+        assert!(env.read_os_state().home_path.is_none());
+        assert_eq!(snapshot_tree(&home.join("backup")), backup_before);
+        let _ = src;
+    }
+}

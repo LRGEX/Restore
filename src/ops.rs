@@ -10889,6 +10889,9 @@ mod tests {
         add_folder_config(&src, false, false).unwrap();
         assert_eq!(sync_all(false).ok_count, 1);
 
+        // Stamp home-id on this connected home first, then really move it.
+        init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+
         // Move the backup folder from env.home() to a new path (old path is now GONE).
         let moved_home = env.root().join("MovedHome");
         std::fs::rename(env.home(), &moved_home).unwrap();
@@ -11019,31 +11022,38 @@ mod tests {
             "after unchanged sync cleared the list, later edit must NOT create From before this Windows"
         );
 
-        // Part B: Simulate a real format that creates ONE entry, then another format/unlink +
-        // edit + reconnect -> NEVER more than ONE 'From before this Windows' entry!
+        // Part B: Two real formats without restoring -> MUST create TWO entries, and
+        // EACH entry restores the exact files of its own Windows!
+        // Windows 1 had "edited-later-same-pc" in live backup.
+        let win1_files = snapshot_dir_files(&folder);
         env.simulate_fresh_windows("format_1");
-        std::fs::write(folder.join("save.bin"), b"format-1-change").unwrap();
+        std::fs::write(folder.join("save.bin"), b"windows-2-files").unwrap();
         init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
         assert_eq!(sync_all(false).ok_count, 1);
         let kept1 = from_before_windows_entries(&src);
         assert_eq!(kept1.len(), 1, "first real format must create 1 entry");
         let first_id = kept1[0].id.clone();
 
+        // Windows 2 now has "windows-2-files" in live backup. Format a SECOND time!
+        let win2_files = snapshot_dir_files(&folder);
         env.simulate_fresh_windows("format_2");
-        std::fs::write(folder.join("save.bin"), b"format-2-change").unwrap();
+        std::fs::write(folder.join("save.bin"), b"windows-3-files").unwrap();
         init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
         assert_eq!(sync_all(false).ok_count, 1);
         let kept2 = from_before_windows_entries(&src);
         assert_eq!(
             kept2.len(),
-            1,
-            "never more than one 'From before this Windows' entry per folder, got {:?}",
+            2,
+            "second format without restore must preserve BOTH Windows 1 and Windows 2 backups, got {:?}",
             kept2
         );
-        assert_eq!(
-            kept2[0].id, first_id,
-            "existing From before this Windows entry must be preserved untouched"
-        );
+        let entry_win1 = kept2.iter().find(|v| v.id == first_id).expect("Windows 1 entry");
+        let entry_win2 = kept2.iter().find(|v| v.id != first_id).expect("Windows 2 entry");
+
+        restore_version_detailed(&src, &entry_win1.id).unwrap();
+        assert_eq!(snapshot_dir_files(&folder), win1_files, "entry 1 must restore Windows 1 files");
+        restore_version_detailed(&src, &entry_win2.id).unwrap();
+        assert_eq!(snapshot_dir_files(&folder), win2_files, "entry 2 must restore Windows 2 files");
     }
 
     #[test]
@@ -11086,25 +11096,232 @@ mod tests {
         assert_eq!(ok_rep.ok_count, 1);
         let kept = from_before_windows_entries(&src);
         assert_eq!(kept.len(), 1, "unlocked retry must create From before this Windows");
+        let first_id = kept[0].id.clone();
 
-        // Part B: Simulate a power cut where the entry already exists on disk AND the key
-        // is still in the per-PC list (e.g. crash before clearing list): next changed sync
-        // must NOT make a double entry and must NOT lose the old backup!
-        env.simulate_fresh_windows("crash_recovery");
-        init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+        // Part B: Crash AFTER entry created AND AFTER swap, BEFORE clearing the list!
+        // Re-inject the exact same reserved entry_id into the per-PC list (simulating crash
+        // right before `remove_old_backup_key`). Next changed sync MUST NOT create a double
+        // entry and MUST keep the original entry untouched.
+        let key = config::pair_key(&src);
+        let list_path = config::old_backups_list_path();
+        std::fs::write(
+            &list_path,
+            serde_json::json!({ "entries": { &key: &first_id } }).to_string(),
+        )
+        .unwrap();
         std::fs::write(folder.join("precious.txt"), b"third-change").unwrap();
         assert_eq!(sync_all(false).ok_count, 1);
         let kept_after = from_before_windows_entries(&src);
         assert_eq!(
             kept_after.len(),
             1,
-            "recovery after mid-step crash must NEVER create a double entry"
+            "recovery after post-swap crash must NEVER create a double entry, got {:?}",
+            kept_after
         );
+        assert_eq!(kept_after[0].id, first_id);
         let kept_arch = archive_in_dir(&kept_after[0].path).expect("kept archive");
         let kept_files = list_files_in_archive(&kept_arch);
         assert_eq!(
             kept_files.get("precious.txt").map(|v| v.as_slice()),
             Some(b"before-format-precious".as_slice())
+        );
+
+        // Part C: Crash AFTER reserving an ID in the list, BEFORE creating the entry dir!
+        // Next changed sync MUST create the entry with THAT EXACT reserved ID.
+        let reserved_id = "before_this_windows_20261225_030000_reserved";
+        std::fs::write(
+            &list_path,
+            serde_json::json!({ "entries": { &key: reserved_id } }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(folder.join("precious.txt"), b"fourth-change").unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+        let kept_reserved = from_before_windows_entries(&src);
+        assert!(
+            kept_reserved.iter().any(|v| v.id == reserved_id),
+            "crash after reserving ID must reuse exact reserved ID '{}', got {:?}",
+            reserved_id,
+            kept_reserved
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_old_backup_b_unplugged_or_deleted_old_home_plus_another_folder_is_protected() {
+        let env = OldBackupTestEnv::new("old_bak_b_unplugged_deleted");
+        // Seed Home B (another existing backup folder) with real backups.
+        let home_b = env.root().join("AnotherBackupB");
+        std::fs::create_dir_all(home_b.join(".lrgex")).unwrap();
+        std::fs::write(home_b.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::write(home_b.join("LRGEXRestore.exe"), b"fake-exe").unwrap();
+        let f_b = env.sources().join("FolderB");
+        std::fs::create_dir_all(&f_b).unwrap();
+        std::fs::write(f_b.join("data.txt"), b"original-from-home-b").unwrap();
+        let src_b = f_b.to_string_lossy().to_string();
+        config::set_test_home_override(Some(home_b.clone()));
+        add_folder_config(&src_b, false, false).unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+
+        // Case 1: Old drive is NOT connected (vanished path like Z:\OfflineDrive\OldHome),
+        // and customer connects another existing backup folder Home B.
+        config::set_test_home_override(Some(env.home().to_path_buf()));
+        init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+        config::test_os_seam::save(&config::test_os_seam::TestOsState {
+            home_path: Some(r"Z:\DisconnectedDrive\OldHome".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        init_home(&home_b, &OldBackupTestEnv::connect_opts()).unwrap();
+        std::fs::write(f_b.join("data.txt"), b"overwrite-attempt-b").unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+        assert_eq!(
+            from_before_windows_entries(&src_b).len(),
+            1,
+            "old drive disconnected + connecting another backup folder MUST protect its old backups"
+        );
+
+        // Case 2: Old home was DELETED on disk, and customer connects another existing folder Home C.
+        let home_c = env.root().join("AnotherBackupC");
+        std::fs::create_dir_all(home_c.join(".lrgex")).unwrap();
+        std::fs::write(home_c.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::write(home_c.join("LRGEXRestore.exe"), b"fake-exe").unwrap();
+        let f_c = env.sources().join("FolderC");
+        std::fs::create_dir_all(&f_c).unwrap();
+        std::fs::write(f_c.join("data.txt"), b"original-from-home-c").unwrap();
+        let src_c = f_c.to_string_lossy().to_string();
+        config::set_test_home_override(Some(home_c.clone()));
+        add_folder_config(&src_c, false, false).unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+
+        // Connect Home A, then DELETE Home A from disk, then connect Home C.
+        let doomed_a = env.root().join("DoomedHomeA");
+        std::fs::create_dir_all(doomed_a.join(".lrgex")).unwrap();
+        std::fs::write(doomed_a.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::write(doomed_a.join("LRGEXRestore.exe"), b"fake-exe").unwrap();
+        init_home(&doomed_a, &OldBackupTestEnv::connect_opts()).unwrap();
+        std::fs::remove_dir_all(&doomed_a).unwrap();
+
+        init_home(&home_c, &OldBackupTestEnv::connect_opts()).unwrap();
+        std::fs::write(f_c.join("data.txt"), b"overwrite-attempt-c").unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+        assert_eq!(
+            from_before_windows_entries(&src_c).len(),
+            1,
+            "deleted old home + connecting another backup folder MUST protect its old backups"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_old_backup_b_update_from_175_then_really_moved_makes_no_entry() {
+        let env = OldBackupTestEnv::new("old_bak_b_175_then_move");
+        let folder = env.sources().join("UpgradedApp");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"v1").unwrap();
+        let src = folder.to_string_lossy().to_string();
+        add_folder_config(&src, false, false).unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+
+        // Simulate 1.7.5 state: HomePath already equals env.home(), NO `.lrgex/home-id`, NO `connected-home-id`.
+        let home_id_file = env.home().join(".lrgex").join("home-id");
+        let _ = std::fs::remove_file(&home_id_file);
+        assert!(!home_id_file.exists());
+
+        // First start of 1.8.0 on already-connected 1.7.5 home -> stamps `.lrgex/home-id` WITHOUT creating a list.
+        init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+        assert!(
+            home_id_file.is_file(),
+            "first start of 1.8.0 on already-connected 1.7.5 home must stamp .lrgex/home-id"
+        );
+        assert!(
+            !config::old_backups_list_path().exists(),
+            "update from 1.7.5 must NOT create an old-backups list"
+        );
+
+        // Now REALLY move the backup folder to a new location -> same home-id proves it's a move -> NO list, NO entry!
+        let moved_home = env.root().join("ReallyMoved175Home");
+        std::fs::rename(env.home(), &moved_home).unwrap();
+        config::set_test_home_override(Some(moved_home.clone()));
+        init_home(&moved_home, &OldBackupTestEnv::connect_opts()).unwrap();
+        assert!(
+            !config::old_backups_list_path().exists(),
+            "moving an upgraded 1.7.5 home must NOT create an old-backups list"
+        );
+        std::fs::write(folder.join("a.txt"), b"v2-after-real-move").unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+        assert!(
+            from_before_windows_entries(&src).is_empty(),
+            "moving own backup folder must NOT create From before this Windows"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_old_backup_c_restoring_older_version_or_earlier_entry_keeps_live_backup_protected() {
+        let mut env = OldBackupTestEnv::new("old_bak_c_older_version");
+        let folder = env.sources().join("VersionedApp");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("state.txt"), b"version-1-older").unwrap();
+        let src = folder.to_string_lossy().to_string();
+        add_folder_config(&src, false, false).unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+
+        // Make v2 (now live backup has v2, and Versions has normal snapshot v1).
+        std::fs::write(folder.join("state.txt"), b"version-2-live-newest").unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+        let old_snap_id = list_versions_for_source(&src)
+            .into_iter()
+            .find(|v| !v.is_kept())
+            .expect("normal v1 snapshot")
+            .id;
+
+        // Format Windows 1 -> connect -> restore OLDER normal version v1 (NOT the live backup!).
+        env.simulate_fresh_windows("format_c1");
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+
+        restore_version_detailed(&src, &old_snap_id).unwrap();
+        assert_eq!(std::fs::read(folder.join("state.txt")).unwrap(), b"version-1-older");
+
+        // Now sync: live backup (version-2-live-newest) MUST STILL BE PROTECTED and preserved!
+        assert_eq!(sync_all(false).ok_count, 1);
+        let kept1 = from_before_windows_entries(&src);
+        assert_eq!(
+            kept1.len(),
+            1,
+            "restoring an older normal version must NOT take the key off the list"
+        );
+        let kept1_files = list_files_in_archive(&archive_in_dir(&kept1[0].path).unwrap());
+        assert_eq!(
+            kept1_files.get("state.txt").map(|v| v.as_slice()),
+            Some(b"version-2-live-newest".as_slice())
+        );
+
+        // Format Windows 2 (live backup now has version-1-older; earlier entry has version-2-live-newest).
+        // Let's write version-3-live before format 2 so live != earlier entry!
+        std::fs::write(folder.join("state.txt"), b"version-3-live").unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+
+        env.simulate_fresh_windows("format_c2");
+        init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+
+        // Restore the EARLIER 'From before this Windows' entry (kept1[0]) -> must NOT clear live v3!
+        restore_version_detailed(&src, &kept1[0].id).unwrap();
+        assert_eq!(sync_all(false).ok_count, 1);
+        let kept2 = from_before_windows_entries(&src);
+        assert_eq!(
+            kept2.len(),
+            2,
+            "restoring an earlier From before this Windows entry must NOT unprotect the newer live backup, got {:?}",
+            kept2
+        );
+        let newer_entry = kept2.iter().find(|v| v.id != kept1[0].id).unwrap();
+        let newer_files = list_files_in_archive(&archive_in_dir(&newer_entry.path).unwrap());
+        assert_eq!(
+            newer_files.get("state.txt").map(|v| v.as_slice()),
+            Some(b"version-3-live".as_slice())
         );
     }
 
@@ -11211,12 +11428,14 @@ mod tests {
     #[cfg(windows)]
     fn test_old_backup_random_fuzz_never_loses_old_backup() {
         // Deterministic PRNG — connects, adds/edits/removes files, backs up (normal & forced),
-        // restores, simulates mid-step locks/crashes, unlinks & reconnects.
-        // Invariant after EVERY step: unless the customer explicitly restored the old backup OR
-        // deleted the 'From before this Windows' entry, every file of the old backup is still
-        // recoverable identically from either the live backup or 'From before this Windows', and
-        // there is NEVER more than one 'From before this Windows' entry per folder.
-        let mut seed: u64 = 0x5EED_2026_1225_0001;
+        // restores (live AND older versions), performs MULTIPLE formats per run, simulates
+        // crashes at every step (reserved ID only, pre-swap, post-swap), locked swaps, and
+        // disconnected old drives.
+        // Invariant after EVERY step: every formatted Windows's backup that the customer has
+        // neither restored (live) nor deleted is still recoverable identically from either
+        // the live backup or a 'From before this Windows' entry, and no crash ever creates
+        // a double entry (total entries <= number of formats performed).
+        let mut seed: u64 = 0x5EED_2026_1225_0002;
         let mut next_u64 = || -> u64 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             seed
@@ -11226,32 +11445,30 @@ mod tests {
         let folder = env.sources().join("FuzzApp");
         let src = folder.to_string_lossy().to_string();
 
-        for round in 0..40usize {
-            // Reset home & folder cleanly for this round
+        for round in 0..25usize {
             let _ = std::fs::remove_dir_all(&folder);
             let _ = std::fs::remove_dir_all(env.home().join("backup"));
             let _ = std::fs::remove_dir_all(env.home().join("_versions"));
             let _ = std::fs::remove_file(config::config_path());
             let _ = std::fs::remove_file(config::config_path().with_file_name("junction-config.json.bak"));
+            let _ = std::fs::remove_file(env.home().join(".lrgex").join("home-id"));
             std::fs::create_dir_all(&folder).unwrap();
 
-            // Seed 2..=5 random files as the "old Windows" state.
-            let n_files = 2 + (next_u64() as usize % 4);
+            // Seed 2..=4 random files as Windows 1 state.
+            let n_files = 2 + (next_u64() as usize % 3);
             for i in 0..n_files {
                 let name = if i == 0 {
-                    format!("sub/old_{}_{}.txt", round, i)
+                    format!("sub/w1_{}_{}.txt", round, i)
                 } else {
-                    format!("old_{}_{}.dat", round, i)
+                    format!("w1_{}_{}.dat", round, i)
                 };
                 let p = folder.join(&name);
                 if let Some(par) = p.parent() {
                     std::fs::create_dir_all(par).unwrap();
                 }
-                std::fs::write(&p, format!("round-{}-old-file-{}-{}", round, i, next_u64())).unwrap();
+                std::fs::write(&p, format!("r{}-w1-f{}-{}", round, i, next_u64())).unwrap();
             }
-            let expected_old = snapshot_dir_files(&folder);
 
-            // Old Windows: already connected, protect & back up.
             config::test_os_seam::save(&config::test_os_seam::TestOsState {
                 home_path: Some(env.home().to_string_lossy().to_string()),
                 ..Default::default()
@@ -11260,39 +11477,63 @@ mod tests {
             add_folder_config(&src, false, false).unwrap();
             assert_eq!(sync_all(false).ok_count, 1);
 
-            // Format Windows & connect existing backup folder!
-            env.simulate_fresh_windows(&format!("r{}", round));
-            // Simulate a real format: old files are gone and a reinstalled program created
-            // 1..=2 new small files (customer has NOT restored yet).
-            std::fs::remove_dir_all(&folder).unwrap();
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join("new_app.ini"), format!("fresh-{}", round)).unwrap();
-            if next_u64() % 2 == 0 {
-                std::fs::write(folder.join("fresh_log.txt"), format!("log-{}", round)).unwrap();
-            }
-            init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+            let mut expected_snapshots: Vec<std::collections::BTreeMap<String, Vec<u8>>> = Vec::new();
+            let mut format_count: usize = 0;
 
-            let mut customer_accepted_loss = false;
-            let steps = 6 + (next_u64() as usize % 6);
+            // Helper: simulate formatting to a new Windows (sometimes with old drive missing in registry!)
+            let do_format = |env: &mut OldBackupTestEnv,
+                             expected_snapshots: &mut Vec<std::collections::BTreeMap<String, Vec<u8>>>,
+                             format_count: &mut usize,
+                             tag: &str,
+                             old_drive_missing: bool,
+                             rnd: u64| {
+                let live_snap = list_files_in_archive(&config::backup_file_for(&src));
+                if !live_snap.is_empty() && !expected_snapshots.contains(&live_snap) {
+                    expected_snapshots.push(live_snap);
+                }
+                *format_count += 1;
+                env.simulate_fresh_windows(tag);
+                if old_drive_missing {
+                    // Simulate old drive disconnected (different vanished path in registry).
+                    config::test_os_seam::save(&config::test_os_seam::TestOsState {
+                        home_path: Some(r"Z:\MissingOldDrive\OldHome".into()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                }
+                std::fs::remove_dir_all(&folder).unwrap();
+                std::fs::create_dir_all(&folder).unwrap();
+                std::fs::write(folder.join("new_app.ini"), format!("fresh-{}-{}", tag, rnd)).unwrap();
+                init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+            };
+
+            // Format 1
+            do_format(
+                &mut env,
+                &mut expected_snapshots,
+                &mut format_count,
+                &format!("r{}_f1", round),
+                round % 3 == 0,
+                next_u64(),
+            );
+
+            let steps = 10 + (next_u64() as usize % 6);
             for step in 0..steps {
-                let op = next_u64() % 8;
+                let op = next_u64() % 10;
                 match op {
                     0 => {
-                        // Add or edit a file on the new PC
                         let p = folder.join(format!("new_{}_{}.txt", step, next_u64() % 3));
                         std::fs::write(&p, format!("edit-{}-{}-{}", round, step, next_u64())).unwrap();
                     }
                     1 => {
-                        // Normal sync
                         let _ = sync_all(false);
                     }
                     2 => {
-                        // Forced sync
                         let _ = sync(Some(&src), true);
                     }
                     3 => {
-                        // Locked swap attempt (simulated power cut / cloud lock in the middle)
-                        sync::set_test_rename_timeout_ms(Some(60));
+                        // Locked swap failure
+                        sync::set_test_rename_timeout_ms(Some(50));
                         let b7z = config::backup_file_for(&src);
                         if b7z.exists() {
                             let _l = lock_file_exclusive(&b7z);
@@ -11301,7 +11542,7 @@ mod tests {
                         sync::set_test_rename_timeout_ms(None);
                     }
                     4 => {
-                        // Failed restore attempt (must NOT clear protection)
+                        // Failed restore (must NOT clear protection)
                         sync::set_test_restore_fault(Some(
                             sync::TestRestoreFault::FailBeforeSwapRenameDest,
                         ));
@@ -11309,27 +11550,67 @@ mod tests {
                         sync::set_test_restore_fault(None);
                     }
                     5 => {
-                        // Unlink + reconnect on this PC
-                        config::clear_canonical_home();
-                        health::remove_pc_state_file();
-                        init_home(env.home(), &OldBackupTestEnv::connect_opts()).unwrap();
+                        // Second (or third) format inside the same round!
+                        if format_count < 3 {
+                            // Make sure current Windows has at least one backup before formatting again.
+                            std::fs::write(
+                                folder.join("win_progress.txt"),
+                                format!("r{}-f{}-s{}", round, format_count, step),
+                            )
+                            .unwrap();
+                            let _ = sync_all(false);
+                            let tag = format!("r{}_f{}", round, format_count + 1);
+                            do_format(
+                                &mut env,
+                                &mut expected_snapshots,
+                                &mut format_count,
+                                &tag,
+                                next_u64() % 2 == 0,
+                                next_u64(),
+                            );
+                        }
                     }
                     6 => {
-                        // Complete restore (only occasionally, marks old backup restored)
-                        if next_u64() % 3 == 0 {
+                        // Simulate crash right AFTER creating From before this Windows (before clearing list):
+                        // re-inject the newest entry's exact ID into old-backups list.
+                        let kept = from_before_windows_entries(&src);
+                        if let Some(last) = kept.first() {
+                            let key = config::pair_key(&src);
+                            let _ = std::fs::write(
+                                config::old_backups_list_path(),
+                                serde_json::json!({ "entries": { key: last.id } }).to_string(),
+                            );
+                        }
+                    }
+                    7 => {
+                        // Restore an OLDER normal version (must NOT clear live backup protection!)
+                        if let Some(old_v) = list_versions_for_source(&src)
+                            .into_iter()
+                            .find(|v| !v.is_kept())
+                        {
+                            let _ = restore_version_detailed(&src, &old_v.id);
+                        }
+                    }
+                    8 => {
+                        // Complete live restore -> customer explicitly restored the current live backup.
+                        if next_u64() % 4 == 0 {
+                            let live_snap = list_files_in_archive(&config::backup_file_for(&src));
                             let r = restore(Some(&src), false).unwrap();
                             if r.ok_count == 1 {
-                                customer_accepted_loss = true;
+                                expected_snapshots.retain(|s| s != &live_snap);
                             }
                         }
                     }
                     _ => {
-                        // Customer deletes From before this Windows (only rarely)
-                        if next_u64() % 4 == 0 {
+                        // Customer explicitly deletes one From before this Windows entry.
+                        if next_u64() % 5 == 0 {
                             let kept = from_before_windows_entries(&src);
                             if let Some(first) = kept.first() {
+                                let del_snap = archive_in_dir(&first.path)
+                                    .map(|a| list_files_in_archive(&a))
+                                    .unwrap_or_default();
                                 delete_before_restore(&src, &first.id).unwrap();
-                                customer_accepted_loss = true;
+                                expected_snapshots.retain(|s| s != &del_snap);
                             }
                         }
                     }
@@ -11338,28 +11619,29 @@ mod tests {
                 // INVARIANT CHECK AFTER EVERY STEP:
                 let kept = from_before_windows_entries(&src);
                 assert!(
-                    kept.len() <= 1,
-                    "round {} step {}: never >1 From before this Windows entry, got {:?}",
+                    kept.len() <= format_count,
+                    "round {} step {}: double entry created! kept={} > formats={}",
                     round,
                     step,
-                    kept
+                    kept.len(),
+                    format_count
                 );
 
-                if !customer_accepted_loss {
-                    let live_ok =
-                        list_files_in_archive(&config::backup_file_for(&src)) == expected_old;
-                    let kept_ok = kept
-                        .first()
-                        .and_then(|k| archive_in_dir(&k.path))
-                        .map(|a| list_files_in_archive(&a) == expected_old)
-                        .unwrap_or(false);
+                let live_snap = list_files_in_archive(&config::backup_file_for(&src));
+                let kept_snaps: Vec<_> = kept
+                    .iter()
+                    .filter_map(|k| archive_in_dir(&k.path).map(|a| list_files_in_archive(&a)))
+                    .collect();
+
+                for (idx, exp) in expected_snapshots.iter().enumerate() {
+                    let found = live_snap == *exp || kept_snaps.iter().any(|ks| ks == exp);
                     assert!(
-                        live_ok || kept_ok,
-                        "round {} step {}: OLD BACKUP LOST! live_ok={} kept_ok={} kept={:?}",
+                        found,
+                        "round {} step {}: expected snapshot #{} LOST! formats={} kept={:?}",
                         round,
                         step,
-                        live_ok,
-                        kept_ok,
+                        idx,
+                        format_count,
                         kept
                     );
                 }
