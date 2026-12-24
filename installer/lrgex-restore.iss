@@ -47,7 +47,7 @@ Source: "..\assets\lr.cmd"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 ; Created unconditionally (including /VERYSILENT for WinGet and Chocolatey)
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; AppUserModelID: "LRGEX.Restore"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"
 
 [Code]
 const

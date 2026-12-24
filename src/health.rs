@@ -10,13 +10,30 @@ pub const MAX_PROBLEM_LIMIT_SECS: u64 = 7 * 86_400;
 /// Minimum interval between repeated Windows notifications for an ongoing problem (7 days).
 pub const WEEKLY_REMINDER_SECS: u64 = 7 * 86_400;
 
-/// Compute the ONE unified problem limit: `Max Versions * sync interval`,
+/// Compute the ONE unified problem limit in seconds: `Max Versions * sync interval`,
 /// clamped to `[2 days, 7 days]`. No separate setting, no second clock.
 pub fn problem_limit_secs(max_versions: i32, sync_interval_minutes: i32) -> u64 {
     let mv = max_versions.max(1) as u64;
     let iv_secs = sync_interval_minutes.max(1) as u64 * 60;
     mv.saturating_mul(iv_secs)
         .clamp(MIN_PROBLEM_LIMIT_SECS, MAX_PROBLEM_LIMIT_SECS)
+}
+
+/// Same unified problem limit expressed in whole local calendar days (`2..=7`),
+/// so daily schedule jitter of a few seconds never delays a warning by an extra day.
+pub fn problem_limit_days(max_versions: i32, sync_interval_minutes: i32) -> i64 {
+    (problem_limit_secs(max_versions, sync_interval_minutes) / 86_400) as i64
+}
+
+/// Maximum age of the last good backup before the bar turns AMBER when there are
+/// no failed tries: the larger of the problem limit (2–7 days) and 2× the backup
+/// interval, so weekly/monthly schedules stay green during normal operation.
+pub fn stale_backup_limit_secs(max_versions: i32, sync_interval_minutes: i32) -> u64 {
+    let prob = problem_limit_secs(max_versions, sync_interval_minutes);
+    let twice_interval = (sync_interval_minutes.max(1) as u64)
+        .saturating_mul(60)
+        .saturating_mul(2);
+    prob.max(twice_interval)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,7 +89,6 @@ pub struct HealthEvaluation {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProblemClock {
     pub first_seen_ts: u64,
-    pub last_seen_ts: u64,
     /// Distinct local calendar dates (`"YYYY-MM-DD"`) on which this problem occurred.
     pub days: Vec<String>,
     #[serde(default)]
@@ -83,27 +99,35 @@ impl ProblemClock {
     fn start(now: u64, today: &str, reason: String) -> Self {
         Self {
             first_seen_ts: now,
-            last_seen_ts: now,
             days: vec![today.to_string()],
             last_reason: reason,
         }
     }
 
-    fn record(&mut self, now: u64, today: &str, reason: String) {
+    /// Record an occurrence; returns `true` only if the stored state changed.
+    fn record(&mut self, now: u64, today: &str, reason: String) -> bool {
+        let mut changed = false;
         if now < self.first_seen_ts {
             // Backward clock jump must never hide a warning forever.
             self.first_seen_ts = now;
+            changed = true;
         }
-        self.last_seen_ts = now;
-        self.last_reason = reason;
+        if self.last_reason != reason {
+            self.last_reason = reason;
+            changed = true;
+        }
         if !self.days.iter().any(|d| d == today) {
             self.days.push(today.to_string());
+            changed = true;
         }
+        changed
     }
 
-    fn is_overdue(&self, now: u64, limit_secs: u64) -> bool {
-        let elapsed = now.saturating_sub(self.first_seen_ts);
-        elapsed >= limit_secs && self.days.len() >= 2
+    fn is_overdue(&self, now: u64, limit_days: i64) -> bool {
+        let first_date = crate::config::local_datetime_for_unix(self.first_seen_ts).date_naive();
+        let now_date = crate::config::local_datetime_for_unix(now).date_naive();
+        let days_elapsed = now_date.signed_duration_since(first_date).num_days();
+        days_elapsed >= limit_days && self.days.len() >= 2
     }
 }
 
@@ -255,27 +279,16 @@ fn clear_cooldown_if_all_solved(state: &mut PcHealthState) {
 
 /// Record the outcome of backing up one folder in this PC's local problem state.
 pub fn record_folder_sync_outcome(source_path: &str, outcome: &crate::sync::SyncPairOutcome) {
+    if !outcome.ok {
+        record_folder_fail(source_path, &outcome.message);
+        return;
+    }
+
     let now = crate::config::now_unix_secs();
     let today = crate::config::local_date_string(now);
     let key = folder_state_key(source_path);
     let name = folder_leaf(source_path);
     let mut state = load_pc_state();
-
-    if !outcome.ok {
-        let entry = state.folders.entry(key).or_insert_with(|| FolderProblemState {
-            name: name.clone(),
-            path: source_path.to_string(),
-            ..Default::default()
-        });
-        entry.name = name;
-        entry.path = source_path.to_string();
-        match &mut entry.sync_fail {
-            Some(clk) => clk.record(now, &today, outcome.message.clone()),
-            None => entry.sync_fail = Some(ProblemClock::start(now, &today, outcome.message.clone())),
-        }
-        save_pc_state(&state);
-        return;
-    }
 
     let non_empty_skipped = outcome.non_empty_skipped();
     if non_empty_skipped.is_empty() && outcome.unreadable_entries.is_empty() {
@@ -319,7 +332,7 @@ pub fn record_folder_sync_outcome(source_path: &str, outcome: &crate::sync::Sync
             Some(existing) => {
                 existing.display_path = display_path;
                 existing.is_unreadable_dir = is_dir;
-                existing.clock.record(now, &today, reason);
+                let _ = existing.clock.record(now, &today, reason);
             }
             None => {
                 entry.skipped_items.insert(
@@ -363,13 +376,16 @@ pub fn record_folder_fail(source_path: &str, reason: &str) {
     entry.name = name;
     entry.path = source_path.to_string();
     match &mut entry.sync_fail {
-        Some(clk) => clk.record(now, &today, reason.to_string()),
+        Some(clk) => {
+            let _ = clk.record(now, &today, reason.to_string());
+        }
         None => entry.sync_fail = Some(ProblemClock::start(now, &today, reason.to_string())),
     }
     save_pc_state(&state);
 }
 
 /// Record a failed retry of a locked backup move under the ONE unified problem clock.
+/// Skips writing to disk when nothing changed (e.g. repeated `load_config` calls on the same day).
 pub fn record_folder_waiting(source_path: &str, seed_since: Option<u64>) {
     let now = crate::config::now_unix_secs();
     let today = crate::config::local_date_string(now);
@@ -377,15 +393,29 @@ pub fn record_folder_waiting(source_path: &str, seed_since: Option<u64>) {
     let name = folder_leaf(source_path);
     let reason = "cloud drive is locking the backup".to_string();
     let mut state = load_pc_state();
-    let entry = state.folders.entry(key).or_insert_with(|| FolderProblemState {
-        name: name.clone(),
-        path: source_path.to_string(),
-        ..Default::default()
+    let mut changed = false;
+    let entry = state.folders.entry(key).or_insert_with(|| {
+        changed = true;
+        FolderProblemState {
+            name: name.clone(),
+            path: source_path.to_string(),
+            ..Default::default()
+        }
     });
-    entry.name = name;
-    entry.path = source_path.to_string();
+    if entry.name != name {
+        entry.name = name;
+        changed = true;
+    }
+    if entry.path != source_path {
+        entry.path = source_path.to_string();
+        changed = true;
+    }
     match &mut entry.waiting_move {
-        Some(clk) => clk.record(now, &today, reason),
+        Some(clk) => {
+            if clk.record(now, &today, reason) {
+                changed = true;
+            }
+        }
         None => {
             let mut clk = ProblemClock::start(now, &today, reason);
             if let Some(ts) = seed_since {
@@ -398,9 +428,12 @@ pub fn record_folder_waiting(source_path: &str, seed_since: Option<u64>) {
                 }
             }
             entry.waiting_move = Some(clk);
+            changed = true;
         }
     }
-    save_pc_state(&state);
+    if changed {
+        save_pc_state(&state);
+    }
 }
 
 /// Clear only the locked-move waiting problem when the move succeeds.
@@ -553,14 +586,14 @@ fn summarize_folder_problem(
     path: &str,
     fp: &FolderProblemState,
     now: u64,
-    limit_secs: u64,
+    limit_days: i64,
 ) -> Option<FolderProblemSummary> {
     let mut best_overdue: Option<FolderProblemSummary> = None;
     let mut best_pending: Option<FolderProblemSummary> = None;
 
     // 1. Waiting on a locked backup move
     if let Some(ref clk) = fp.waiting_move {
-        let overdue = clk.is_overdue(now, limit_secs);
+        let overdue = clk.is_overdue(now, limit_days);
         let summary = FolderProblemSummary {
             name: name.to_string(),
             path: path.to_string(),
@@ -581,7 +614,7 @@ fn summarize_folder_problem(
 
     // 2. Whole-folder sync failure
     if let Some(ref clk) = fp.sync_fail {
-        let overdue = clk.is_overdue(now, limit_secs);
+        let overdue = clk.is_overdue(now, limit_days);
         let reason = if clk.last_reason.is_empty() {
             "backup failed".to_string()
         } else {
@@ -616,7 +649,7 @@ fn summarize_folder_problem(
     let mut pending_days = 0usize;
 
     for item in fp.skipped_items.values() {
-        if item.clock.is_overdue(now, limit_secs) {
+        if item.clock.is_overdue(now, limit_days) {
             overdue_first = overdue_first.min(item.clock.first_seen_ts);
             overdue_days = overdue_days.max(item.clock.days.len());
             if item.is_unreadable_dir {
@@ -760,6 +793,8 @@ pub(crate) fn evaluate_health_detailed(
 ) -> HealthEvaluation {
     let cfg = crate::config::load_config();
     let limit_secs = problem_limit_secs(cfg.max_versions, cfg.sync_interval_minutes);
+    let limit_days = problem_limit_days(cfg.max_versions, cfg.sync_interval_minutes);
+    let stale_limit_secs = stale_backup_limit_secs(cfg.max_versions, cfg.sync_interval_minutes);
 
     let mk = |status: &str, label: String| HealthEvaluation {
         status: status.into(),
@@ -828,7 +863,7 @@ pub(crate) fn evaluate_health_detailed(
             ));
         }
 
-        if let Some(summary) = summarize_folder_problem(&name, &j.source_path, &fp, now, limit_secs)
+        if let Some(summary) = summarize_folder_problem(&name, &j.source_path, &fp, now, limit_days)
         {
             if summary.overdue {
                 overdue_problems.push(summary);
@@ -928,7 +963,7 @@ pub(crate) fn evaluate_health_detailed(
         } else {
             let names: Vec<String> = overdue_problems.iter().map(|p| p.name.clone()).collect();
             format!(
-                "⚠ {} folders need attention: {} — check Backup Health Check",
+                "⚠ {} folders need attention: {} — open Tools → Junction Health Check",
                 overdue_problems.len(),
                 format_name_list(&names)
             )
@@ -985,8 +1020,8 @@ pub(crate) fn evaluate_health_detailed(
         };
     };
 
-    // Older than the limit with zero failed tries (e.g., PC was off for 3 weeks) -> NEVER GREEN!
-    if now.saturating_sub(good_ts) > limit_secs {
+    // Older than max(problem_limit, 2 * interval) with zero failed tries -> NEVER GREEN!
+    if now.saturating_sub(good_ts) > stale_limit_secs {
         return HealthEvaluation {
             status: "AMBER".into(),
             label: format!(

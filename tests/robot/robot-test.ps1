@@ -123,6 +123,28 @@ function Need-OneOfEverything {
     "one lr ($($commands[0].Source)), one backup folder, one schedule, one right-click entry"
 }
 
+# Pause the Windows scheduled task while taking approved screenshots so a background
+# sync cannot fire mid-capture and turn the green bar amber. Always re-enables in finally.
+function With-SchedulePaused([scriptblock]$body) {
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $wasEnabled = $task -and ($task.State -ne 'Disabled')
+    if ($wasEnabled) {
+        Disable-ScheduledTask -TaskName $taskName | Out-Null
+        for ($i = 0; $i -lt 60; $i++) {
+            $st = (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State
+            if ($st -ne 'Running') { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    try {
+        & $body
+    } finally {
+        if ($wasEnabled) {
+            Enable-ScheduledTask -TaskName $taskName | Out-Null
+        }
+    }
+}
+
 . "$PSScriptRoot\window.ps1"
 
 # ==================== THE PUBLIC VERSION, AS THE CUSTOMER HAS IT TODAY ====================
@@ -679,40 +701,42 @@ Test 'The window opens, stays open, and closes with the X' {
 }
 
 Test 'Every part of the window looks as approved' {
-    # Remove any Before restore entries left by earlier restore tests so the approved pictures
-    # stay unchanged (no orange dots when nothing is kept).
-    foreach ($f in $protected) {
-        foreach ($v in @((Json versions $f).versions | Where-Object { $_.is_before_restore })) {
-            Good versions delete $f $v.id --yes | Out-Null
+    With-SchedulePaused {
+        # Remove any Before restore entries left by earlier restore tests so the approved pictures
+        # stay unchanged (no orange dots when nothing is kept).
+        foreach ($f in $protected) {
+            foreach ($v in @((Json versions $f).versions | Where-Object { $_.is_before_restore })) {
+                Good versions delete $f $v.id --yes | Out-Null
+            }
         }
+        # Always the same time in the green bar (today at 12:00 PM, so no date is added and it is fresh)
+        $status = "$cloud\.lrgex\sync-status.json"
+        Good sync | Out-Null
+        Remove-Item "$env:LOCALAPPDATA\LRGEX\Restore\problem-state-*.json" -ErrorAction SilentlyContinue
+        $now = Get-Content $status -Raw | ConvertFrom-Json
+        $now.last_sync = "$(Get-Date -Format 'yyyy-MM-dd') 12:00:00 PM"
+        $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
+        try {
+            Open-Window
+            Look 'main'
+            Press 'Tools'; Look 'tools'
+            Press 'Find Game Saves...'
+            Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
+            Look 'games'
+            Press 'Cancel'
+            Press 'About'; Look 'about'; Press 'OK'
+            Press-Tool 'Set Sync Interval...'; Look 'question'; Press 'Cancel'
+            Press 'Versions' -row 'Saves'; Look 'versions' '^v\d+\.\d+\.\d+$|^\d{4}-\d\d-\d\d '; Press 'Close'
+            Press 'Saves'; Look 'selected'; Press 'Saves'
+            # Minimized and back, five times: nothing may stay unpainted
+            foreach ($i in 1..5) {
+                foreach ($how in 6, 9) { [Win]::ShowWindow($script:window, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
+            }
+            Show-InFront
+            Look 'main'
+            Need-Looks 8
+        } finally { Close-Window; $script:looks.Clear() }
     }
-    # Always the same time in the green bar (today at 12:00 PM, so no date is added and it is fresh)
-    $status = "$cloud\.lrgex\sync-status.json"
-    Good sync | Out-Null
-    Remove-Item "$env:LOCALAPPDATA\LRGEX\Restore\problem-state-*.json" -ErrorAction SilentlyContinue
-    $now = Get-Content $status -Raw | ConvertFrom-Json
-    $now.last_sync = "$(Get-Date -Format 'yyyy-MM-dd') 12:00:00 PM"
-    $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
-    try {
-        Open-Window
-        Look 'main'
-        Press 'Tools'; Look 'tools'
-        Press 'Find Game Saves...'
-        Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
-        Look 'games'
-        Press 'Cancel'
-        Press 'About'; Look 'about'; Press 'OK'
-        Press-Tool 'Set Sync Interval...'; Look 'question'; Press 'Cancel'
-        Press 'Versions' -row 'Saves'; Look 'versions' '^v\d+\.\d+\.\d+$|^\d{4}-\d\d-\d\d '; Press 'Close'
-        Press 'Saves'; Look 'selected'; Press 'Saves'
-        # Minimized and back, five times: nothing may stay unpainted
-        foreach ($i in 1..5) {
-            foreach ($how in 6, 9) { [Win]::ShowWindow($script:window, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
-        }
-        Show-InFront
-        Look 'main'
-        Need-Looks 8
-    } finally { Close-Window; $script:looks.Clear() }
 }
 
 Test 'Buttons: protect, switch, restore, stop protecting' {
@@ -804,6 +828,7 @@ Test 'Buttons: the older versions of a folder' {
 }
 
 Test 'Restore keeps new files, shows Before restore with Delete, works for games and SQLite' {
+    With-SchedulePaused {
     $before = Get-Protected
     $appDir = "$data\ProgramNotes"
     $gameDir = "$data\Saved Games\RobotKeepGame"
@@ -948,6 +973,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
     }
     Need ((Get-Protected) -eq $before) 'The list is different afterwards'
     'kept new files, orange dot, Versions Delete, game replace, and SQLite WAL all worked'
+    }
 }
 
 Test 'Tools: every line of the menu' {

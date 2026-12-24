@@ -171,17 +171,9 @@ fn main() {
                 CloseHandle(handle);
             }
             // If launched via notification click while the window is already open,
-            // bring the existing window forward instead of doing nothing.
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
-            };
-            let title_w: Vec<u16> = std::ffi::OsStr::new("LRGEX Restore")
-                .encode_wide().chain(std::iter::once(0)).collect();
-            let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
-            if !hwnd.is_null() {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-            }
+            // bring ONLY a window belonging to our own exe to the front (never an
+            // Explorer window titled "LRGEX Restore").
+            focus_existing_app_window();
             return; // Another GUI instance is running — exit silently
         }
         handle
@@ -197,5 +189,116 @@ fn main() {
     }
     if let Some(dest) = launch_after {
         let _ = std::process::Command::new(&dest).spawn();
+    }
+}
+
+/// True when `image_path` is our own executable (matching file name, never Explorer).
+fn is_our_exe_image_path(image_path: &str, self_exe_name: &str) -> bool {
+    let Some(name) = std::path::Path::new(image_path).file_name() else {
+        return false;
+    };
+    name.to_string_lossy().eq_ignore_ascii_case(self_exe_name)
+}
+
+#[cfg(windows)]
+fn pid_belongs_to_our_exe(pid: u32, self_exe_name: &str) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(h);
+        if ok == 0 {
+            return false;
+        }
+        let img = String::from_utf16_lossy(&buf[..len as usize]);
+        is_our_exe_image_path(&img, self_exe_name)
+    }
+}
+
+#[cfg(windows)]
+fn focus_existing_app_window() {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    struct SearchCtx {
+        self_exe_name: String,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut title = [0u16; 128];
+        let n = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
+        if n <= 0 {
+            return 1;
+        }
+        if String::from_utf16_lossy(&title[..n as usize]) != "LRGEX Restore" {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid_belongs_to_our_exe(pid, &ctx.self_exe_name) {
+            ctx.found = hwnd;
+            return 0; // stop enumeration
+        }
+        1
+    }
+
+    let self_exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "LRGEXRestore.exe".to_string());
+    let mut ctx = SearchCtx {
+        self_exe_name,
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut SearchCtx) as LPARAM);
+        if !ctx.found.is_null() {
+            ShowWindow(ctx.found, SW_RESTORE);
+            SetForegroundWindow(ctx.found);
+        }
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn test_window_owner_check_rejects_explorer_in_lrgex_folder_and_accepts_our_exe() {
+        assert!(!is_our_exe_image_path(
+            r"C:\Windows\explorer.exe",
+            "LRGEXRestore.exe"
+        ));
+        assert!(!is_our_exe_image_path(
+            r"C:\Users\User\AppData\Local\Programs\LRGEX Restore\explorer.exe",
+            "LRGEXRestore.exe"
+        ));
+        assert!(is_our_exe_image_path(
+            r"D:\OneDrive\LRGEX-Restore\LRGEXRestore.exe",
+            "LRGEXRestore.exe"
+        ));
+        assert!(is_our_exe_image_path(
+            r"C:\Users\User\AppData\Local\Programs\LRGEX Restore\lrgexrestore.exe",
+            "LRGEXRestore.exe"
+        ));
     }
 }
