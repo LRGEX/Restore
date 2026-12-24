@@ -231,9 +231,10 @@ pub fn pc_state_path() -> PathBuf {
     ))
 }
 
-/// Remove the active home's per-PC state file (called on Unlink from Windows).
+/// Remove the active home's per-PC state files (called on Unlink from Windows).
 pub fn remove_pc_state_file() {
     let _ = std::fs::remove_file(pc_state_path());
+    crate::config::remove_last_sync_marker();
 }
 
 pub fn load_pc_state() -> PcHealthState {
