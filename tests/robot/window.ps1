@@ -126,7 +126,9 @@ function Use-OpenWindow {
     Show-InFront
 }
 
+# GitHub has a window of its own on the screen, sometimes right above ours.
 function Show-InFront {
+    foreach ($place in -1, -2) { [Win]::SetWindowPos($script:window, $place, 0, 0, 0, 0, 3) | Out-Null }    # above all others, then normal again
     $area = Get-Area
     Press-Mouse ($area.X + 200) ($area.Y - 12)    # the title bar
 }
