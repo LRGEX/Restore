@@ -1041,10 +1041,11 @@ fn test_add_known_game_by_hand_sets_is_game_true_from_games_list() {
     let j = parse_single_json(&list_out);
     let folders = j["folders"].as_array().expect("folders array");
     let flag_for = |target: &std::path::Path| -> bool {
-        let target_lc = target.to_string_lossy().to_lowercase();
+        // By name: the path in the list is the long form, a temp folder can have a short one
+        let name = target.file_name().unwrap().to_str();
         folders
             .iter()
-            .find(|f| f["path"].as_str().unwrap_or("").to_lowercase() == target_lc)
+            .find(|f| f["name"].as_str() == name)
             .and_then(|f| f["is_game"].as_bool())
             .unwrap_or_else(|| panic!("missing folder {} in {:?}", target.display(), folders))
     };
