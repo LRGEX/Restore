@@ -1501,6 +1501,36 @@ fn attempt_auto_restore_and_log(source_path: &str, leaf: &str) -> AutoRestoreOut
     }
 }
 
+#[derive(Debug)]
+pub enum ScheduledSyncOutcome {
+    Aborted,
+    SkippedRecent,
+    Ran(SyncReport),
+}
+
+/// Scheduled `-sync` entry point (in Commit 1: mirrors existing `main.rs` behavior verbatim).
+#[cfg(test)]
+pub(crate) fn run_scheduled_sync_with_hook(
+    after_pair: impl FnMut(usize),
+) -> ScheduledSyncOutcome {
+    config::migrate_to_data_dir();
+    let cfg_guard = config::load_config();
+    if cfg_guard.unread {
+        synclog::write("[SYNC-ABORT] folder list cannot be read — sync skipped, nothing changed");
+        return ScheduledSyncOutcome::Aborted;
+    }
+    config::ensure_versions_setup();
+    if config::sync_completed_recently(cfg_guard.sync_interval_minutes as i64) {
+        return ScheduledSyncOutcome::SkippedRecent;
+    }
+    let report = sync_all_with_hook(false, after_pair);
+    if report.aborted {
+        return ScheduledSyncOutcome::Aborted;
+    }
+    health::maybe_notify_after_background_sync();
+    ScheduledSyncOutcome::Ran(report)
+}
+
 /// Sync all configured pairs — identical logic to scheduled `-sync`, with
 /// optional `force` override and structured `SyncReport` output.
 pub fn sync_all(force: bool) -> SyncReport {
@@ -10167,5 +10197,358 @@ mod tests {
             mtime_before, mtime_after,
             "record_folder_waiting must not rewrite pc_state_path when nothing changed"
         );
+    }
+
+    // ==================== DAILY BACKUP REALLY DAILY (Commit 1: red tests) ====================
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_7_days_with_20min_backup_runs_all_7() {
+        let t0 = local_unix(2026, 6, 1, 12, 0, 0);
+        let env = HealthTestEnv::new("daily_7_days_20m", t0);
+        let folder = env.sources().join("DailyFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("data.txt");
+        std::fs::write(&file, b"day0").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let mut ran = 0usize;
+        for day in 0..7u64 {
+            let start = t0 + day * 86_400;
+            std::fs::write(&file, format!("day-{}", day)).unwrap();
+            config::set_test_now_secs(Some(start));
+            let res = run_scheduled_sync_with_hook(|_| {
+                // Backup takes 20 minutes
+                config::set_test_now_secs(Some(start + 20 * 60));
+            });
+            match res {
+                ScheduledSyncOutcome::Ran(rep) => {
+                    assert_eq!(rep.ok_count, 1, "day {} should succeed", day);
+                    ran += 1;
+                }
+                other => panic!("day {} must run, got {:?}", day, other),
+            }
+        }
+        assert_eq!(ran, 7, "7 daily starts with 20-min backups must give 7 backups");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_hourly_for_6_hours_runs_all_6() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("daily_hourly_6h", t0);
+        let folder = env.sources().join("HourlyFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("data.txt");
+        std::fs::write(&file, b"h0").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+        let mut cfg = config::load_config();
+        cfg.sync_interval_minutes = 60;
+        assert!(config::save_config(&cfg));
+
+        let mut ran = 0usize;
+        for hr in 0..6u64 {
+            let start = t0 + hr * 3600;
+            std::fs::write(&file, format!("hour-{}", hr)).unwrap();
+            config::set_test_now_secs(Some(start));
+            let res = run_scheduled_sync_with_hook(|_| {
+                // Backup takes 20 minutes
+                config::set_test_now_secs(Some(start + 20 * 60));
+            });
+            match res {
+                ScheduledSyncOutcome::Ran(rep) => {
+                    assert_eq!(rep.ok_count, 1, "hour {} should succeed", hr);
+                    ran += 1;
+                }
+                other => panic!("hour {} must run, got {:?}", hr, other),
+            }
+        }
+        assert_eq!(ran, 6, "6 hourly starts must give 6 backups");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_1min_interval_with_4min_backup_does_not_pile_up() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("daily_1m_4m", t0);
+        let folder = env.sources().join("FastSchedule");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("data.txt");
+        std::fs::write(&file, b"v0").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+        let mut cfg = config::load_config();
+        cfg.sync_interval_minutes = 1;
+        assert!(config::save_config(&cfg));
+
+        // 1. Concurrent trigger while a 4-minute backup holds the pair lock must NOT pile up.
+        {
+            let _held_lock = sync::acquire_pair_lock(5_000).expect("hold pair lock");
+            let other_got_lock = std::thread::spawn(|| sync::acquire_pair_lock(50).is_some())
+                .join()
+                .expect("join lock probe thread");
+            assert!(
+                !other_got_lock,
+                "a second -sync thread must not acquire the pair lock while backup is running"
+            );
+        }
+
+        // 2. Run 1 starts at t0 and takes 4 minutes (ends at t0 + 240s); marker records START time t0.
+        config::set_test_now_secs(Some(t0));
+        let r1 = run_scheduled_sync_with_hook(|_| {
+            config::set_test_now_secs(Some(t0 + 4 * 60));
+        });
+        assert!(matches!(r1, ScheduledSyncOutcome::Ran(_)));
+        let stored_ts: u64 = std::fs::read_to_string(config::last_sync_marker_path())
+            .expect("per-PC marker must exist")
+            .trim()
+            .parse()
+            .expect("numeric timestamp");
+        assert_eq!(
+            stored_ts, t0,
+            "marker must store START time ({}) of the 4-minute cycle, not end time",
+            t0
+        );
+
+        // 3. Next scheduled fire at t0 + 5 min runs cleanly (1 min after 4-min backup ended).
+        let t_next = t0 + 5 * 60;
+        config::set_test_now_secs(Some(t_next));
+        let r2 = run_scheduled_sync_with_hook(|_| {
+            config::set_test_now_secs(Some(t_next + 5));
+        });
+        assert!(matches!(r2, ScheduledSyncOutcome::Ran(_)));
+
+        // 4. Rapid duplicate fire 15s later (< half of 1 min = 30s) is skipped & logged.
+        config::set_test_now_secs(Some(t_next + 15));
+        let r3 = run_scheduled_sync_with_hook(|_| {});
+        assert!(
+            matches!(r3, ScheduledSyncOutcome::SkippedRecent),
+            "duplicate fire 15s after start on 1-min interval must be skipped, got {:?}",
+            r3
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_second_start_1h_after_daily_is_skipped_and_logged() {
+        let t0 = local_unix(2026, 6, 1, 12, 0, 0);
+        let env = HealthTestEnv::new("daily_skip_1h", t0);
+        let folder = env.sources().join("DailySkip");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"ok").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // Start 1 at 12:00 (20 min backup)
+        config::set_test_now_secs(Some(t0));
+        let r1 = run_scheduled_sync_with_hook(|_| {
+            config::set_test_now_secs(Some(t0 + 20 * 60));
+        });
+        assert!(matches!(r1, ScheduledSyncOutcome::Ran(_)));
+
+        // Start 2 at 13:00 (1h < 12h) -> skipped AND logged!
+        config::set_test_now_secs(Some(t0 + 3600));
+        let r2 = run_scheduled_sync_with_hook(|_| {});
+        assert!(
+            matches!(r2, ScheduledSyncOutcome::SkippedRecent),
+            "second start 1h after daily backup must be skipped, got {:?}",
+            r2
+        );
+        let log = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(
+            log.contains("[SYNC-SKIP]"),
+            "skipped scheduled sync must write one short log line, got:\n{}",
+            log
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_late_catchup_2000_then_next_day_1156_runs() {
+        let t_catchup = local_unix(2026, 6, 1, 20, 0, 0);
+        let t_next = local_unix(2026, 6, 2, 11, 56, 0);
+        let env = HealthTestEnv::new("daily_catchup_2000", t_catchup);
+        let folder = env.sources().join("CatchupFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.txt");
+        std::fs::write(&file, b"v1").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // Late catch-up at 20:00 (takes 20 min -> finishes 20:20)
+        let r1 = run_scheduled_sync_with_hook(|_| {
+            config::set_test_now_secs(Some(t_catchup + 20 * 60));
+        });
+        assert!(matches!(r1, ScheduledSyncOutcome::Ran(_)));
+
+        // Next day at 11:56 (15h 56m >= 12h half-interval) -> MUST run!
+        std::fs::write(&file, b"v2").unwrap();
+        config::set_test_now_secs(Some(t_next));
+        let r2 = run_scheduled_sync_with_hook(|_| {
+            config::set_test_now_secs(Some(t_next + 20 * 60));
+        });
+        assert!(
+            matches!(r2, ScheduledSyncOutcome::Ran(ref rep) if rep.ok_count == 1),
+            "11:56 next day after 20:00 catch-up must run, got {:?}",
+            r2
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_aborted_cycle_does_not_count() {
+        let t0 = local_unix(2026, 6, 1, 12, 0, 0);
+        let env = HealthTestEnv::new("daily_aborted", t0);
+        let f1 = env.sources().join("AbortA");
+        let f2 = env.sources().join("AbortB");
+        std::fs::create_dir_all(&f1).unwrap();
+        std::fs::create_dir_all(&f2).unwrap();
+        std::fs::write(f1.join("1.txt"), b"1").unwrap();
+        std::fs::write(f2.join("2.txt"), b"2").unwrap();
+        let _ = add_folder_config(&f1.to_string_lossy(), true, false).unwrap();
+        let _ = add_folder_config(&f2.to_string_lossy(), true, false).unwrap();
+
+        let cfg_path = config::config_path();
+        let bak_path = cfg_path.with_file_name("junction-config.json.bak");
+        let good_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        let good_bak = std::fs::read_to_string(&bak_path).unwrap_or_else(|_| good_cfg.clone());
+
+        // Mid-cycle abort at 12:00 must NOT write the marker.
+        let r_abort = run_scheduled_sync_with_hook(|idx| {
+            if idx == 0 {
+                std::fs::write(&cfg_path, "{ unreadable").unwrap();
+                std::fs::write(&bak_path, "{ unreadable").unwrap();
+            }
+        });
+        assert!(matches!(r_abort, ScheduledSyncOutcome::Aborted));
+        assert!(
+            !config::last_sync_marker_path().exists(),
+            "aborted cycle must not write last-sync marker"
+        );
+
+        // List recovers 5 minutes later -> next scheduled start MUST run (not skipped!).
+        std::fs::write(&cfg_path, &good_cfg).unwrap();
+        std::fs::write(&bak_path, &good_bak).unwrap();
+        config::set_test_now_secs(Some(t0 + 5 * 60));
+        let r_ok = run_scheduled_sync_with_hook(|_| {});
+        assert!(
+            matches!(r_ok, ScheduledSyncOutcome::Ran(ref rep) if rep.ok_count == 2),
+            "cycle after aborted run must run immediately, got {:?}",
+            r_ok
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_two_pcs_do_not_stop_each_other_and_old_shared_file_removed() {
+        let t0 = local_unix(2026, 6, 1, 12, 0, 0);
+        let env = HealthTestEnv::new("daily_two_pcs", t0);
+        let pc_a = env.pc_dir.clone();
+        let pc_b = env._th.root.join("pc_local_b");
+        std::fs::create_dir_all(&pc_b).unwrap();
+
+        let folder = env.sources().join("SharedFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("doc.txt"), b"v1").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // Seed legacy shared `.lrgex/last-sync-complete` from 1.7.5.
+        let old_shared = config::data_dir().join("last-sync-complete");
+        std::fs::write(&old_shared, t0.to_string()).unwrap();
+
+        // PC A runs at 12:00 -> removes old shared file and writes PC A's own marker.
+        health::set_test_pc_state_dir(Some(pc_a.clone()));
+        config::set_test_now_secs(Some(t0));
+        let ra = run_scheduled_sync_with_hook(|_| {});
+        assert!(matches!(ra, ScheduledSyncOutcome::Ran(_)));
+        assert!(
+            !old_shared.exists(),
+            "old shared .lrgex/last-sync-complete must be removed"
+        );
+        assert!(
+            config::last_sync_marker_path().starts_with(&pc_a),
+            "marker must live in per-PC dir, got {}",
+            config::last_sync_marker_path().display()
+        );
+
+        // PC B starts 5 minutes later on the SAME shared cloud home -> MUST NOT be skipped!
+        health::set_test_pc_state_dir(Some(pc_b.clone()));
+        config::set_test_now_secs(Some(t0 + 5 * 60));
+        let rb = run_scheduled_sync_with_hook(|_| {});
+        assert!(
+            matches!(rb, ScheduledSyncOutcome::Ran(_)),
+            "PC B must not be stopped by PC A's backup, got {:?}",
+            rb
+        );
+        assert!(config::last_sync_marker_path().starts_with(&pc_b));
+
+        // PC A starts again at 12:10 -> PC A IS still skipped by its own marker.
+        health::set_test_pc_state_dir(Some(pc_a));
+        config::set_test_now_secs(Some(t0 + 10 * 60));
+        let ra2 = run_scheduled_sync_with_hook(|_| {});
+        assert!(matches!(ra2, ScheduledSyncOutcome::SkippedRecent));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_clock_moved_back_never_skips() {
+        let t0 = local_unix(2026, 6, 1, 12, 0, 0);
+        let env = HealthTestEnv::new("daily_clock_back", t0);
+        let folder = env.sources().join("ClockBack");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"v1").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        config::set_test_now_secs(Some(t0));
+        assert!(matches!(run_scheduled_sync_with_hook(|_| {}), ScheduledSyncOutcome::Ran(_)));
+
+        // Clock moves backwards by 1 hour (marker is now in the future) -> NEVER skips!
+        config::set_test_now_secs(Some(t0 - 3600));
+        let r_back = run_scheduled_sync_with_hook(|_| {});
+        assert!(
+            matches!(r_back, ScheduledSyncOutcome::Ran(_)),
+            "future marker (clock moved back) must NEVER skip, got {:?}",
+            r_back
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_daily_sync_2_failed_tries_on_2_days_still_notifies_through_schedule_guard() {
+        let t_d1 = local_unix(2026, 6, 1, 12, 0, 5);
+        let t_d2 = local_unix(2026, 6, 2, 12, 0, 4);
+        let t_d3 = local_unix(2026, 6, 3, 12, 0, 3);
+        let env = HealthTestEnv::new("daily_notif_guard", t_d1);
+        let folder = env.sources().join("GuardedLocked");
+        std::fs::create_dir_all(&folder).unwrap();
+        let locked = folder.join("locked.db");
+        std::fs::write(&locked, vec![b'G'; 1024]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let _lock = lock_file_exclusive(&locked);
+
+        // Day 1 (20 min backup) -> runs, AMBER, 0 notifs
+        config::set_test_now_secs(Some(t_d1));
+        assert!(matches!(
+            run_scheduled_sync_with_hook(|_| config::set_test_now_secs(Some(t_d1 + 20 * 60))),
+            ScheduledSyncOutcome::Ran(_)
+        ));
+        assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 2 (20 min backup) -> MUST run (not skipped!), still AMBER, 0 notifs
+        config::set_test_now_secs(Some(t_d2));
+        assert!(matches!(
+            run_scheduled_sync_with_hook(|_| config::set_test_now_secs(Some(t_d2 + 20 * 60))),
+            ScheduledSyncOutcome::Ran(_)
+        ));
+        assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 3 (2s early, 20 min backup) -> MUST run, RED + 1 notification!
+        config::set_test_now_secs(Some(t_d3));
+        assert!(matches!(
+            run_scheduled_sync_with_hook(|_| config::set_test_now_secs(Some(t_d3 + 20 * 60))),
+            ScheduledSyncOutcome::Ran(_)
+        ));
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert_eq!(health::take_test_notifications().len(), 1);
     }
 }
