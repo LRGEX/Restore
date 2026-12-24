@@ -342,13 +342,13 @@ slint::slint! {
                 x: 8px;
                 y: 40px;
                 width: 240px;
-                height: 308px;
+                height: menu-lines.preferred-height;
                 background: #191919;
                 border-radius: 4px;
                 border-width: 1px;
                 border-color: #3a3a3a;
 
-                VerticalLayout {
+                menu-lines := VerticalLayout {
                     MenuItem {
                         label: "Junction Health Check";
                         clicked => { root.health-clicked(); root.menu-open = false; }
