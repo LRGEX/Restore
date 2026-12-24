@@ -123,44 +123,7 @@ function Need-OneOfEverything {
     "one lr ($($commands[0].Source)), one backup folder, one schedule, one right-click entry"
 }
 
-Add-Type -AssemblyName System.Drawing
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class Win {
-    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
-    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}
-'@
-[Win]::SetProcessDPIAware() | Out-Null
-
-# Opens the window from the backup folder, looks at it, and leaves it open.
-function Open-Window([string]$picture) {
-    $p = Start-Process "$cloud\$exeName" -PassThru
-    for ($i = 0; $i -lt 60 -and -not $p.HasExited -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep 1; $p.Refresh() }
-    Need (-not $p.HasExited) "The app closed by itself, exit code $($p.ExitCode)"
-    Need ($p.MainWindowHandle -ne 0) 'No window appeared within 60 seconds'
-    Start-Sleep 12
-    $p.Refresh()
-    Need (-not $p.HasExited) 'The window closed by itself after some seconds'
-    Need $p.Responding 'The window does not answer'
-    [Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
-    Start-Sleep 1
-    $rect = [Win+Rect]::new()
-    [Win]::GetWindowRect($p.MainWindowHandle, [ref]$rect) | Out-Null
-    $width = $rect.Right - $rect.Left; $height = $rect.Bottom - $rect.Top
-    Need ($width -gt 200 -and $height -gt 200) "The window is only $width x $height"
-    $image = [Drawing.Bitmap]::new($width, $height)
-    $graphics = [Drawing.Graphics]::FromImage($image)
-    $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $image.Size)
-    $image.Save("$Results\$picture.png", [Drawing.Imaging.ImageFormat]::Png)
-    $colors = [Collections.Generic.HashSet[int]]::new()
-    for ($x = 0; $x -lt $width; $x += 3) { for ($y = 0; $y -lt $height; $y += 3) { $colors.Add($image.GetPixel($x, $y).ToArgb()) | Out-Null } }
-    $graphics.Dispose(); $image.Dispose()
-    Need ($colors.Count -gt 30) "The window is empty, only $($colors.Count) colors"
-    $p
-}
+. "$PSScriptRoot\window.ps1"
 
 # ==================== THE PUBLIC VERSION, AS THE CUSTOMER HAS IT TODAY ====================
 
@@ -481,22 +444,218 @@ Test 'The disk of the backup folder is full, and back to the first backup folder
 # ==================== THE WINDOW ====================
 
 Write-Host "`n== The window" -ForegroundColor Cyan
+Set-Screen
 
-Test 'The window opens and stays open' {
+Test 'The window opens, stays open, and closes with the X' {
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')
-    $p = Open-Window 'window'
     try {
+        Open-Window
+        Start-Sleep 12
+        Need (-not $script:app.HasExited) 'The window closed by itself after some seconds'
         $extra = "$data\Added while open"
         New-RandomFile "$extra\a.txt" 1KB
         Good add $extra | Out-Null
+        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder did not appear by itself' | Out-Null
         Start-Process "$cloud\$exeName" -Wait:$false
         Start-Sleep 5
         $open = @(Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) -ErrorAction SilentlyContinue)
         Need ($open.Count -eq 1) "$($open.Count) windows after a second start"
         Good remove $extra --delete-backup --yes | Out-Null
         Need ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $path) 'PATH changed'
+        $script:app.CloseMainWindow() | Out-Null
+        Need ($script:app.WaitForExit(10000)) 'The app still runs 10 seconds after the X'
         Need-OneOfEverything
-    } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() } }
+    } finally { Close-Window }
+}
+
+Test 'Every part of the window looks as approved' {
+    # Always the same time in the green bar
+    $status = "$cloud\.lrgex\sync-status.json"
+    Good sync | Out-Null
+    $now = Get-Content $status -Raw | ConvertFrom-Json
+    $now.last_sync = '2026-01-01 12:00:00 PM'
+    $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
+    try {
+        Open-Window
+        Look 'main'
+        Press 'Tools'; Look 'tools'
+        Press 'Find Game Saves...'
+        Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
+        Look 'games'
+        Press 'Cancel'
+        Press 'About'; Look 'about'; Press 'OK'
+        Press-Tool 'Set Sync Interval...'; Look 'question'; Press 'Cancel'
+        Press 'Versions' -row 'Saves'; Look 'versions' '^v\d+\.\d+\.\d+$|^\d{4}-\d\d-\d\d '; Press 'Close'
+        Press 'Saves'; Look 'selected'; Press 'Saves'
+        # Minimized and back, five times: nothing may stay unpainted
+        foreach ($i in 1..5) {
+            foreach ($how in 6, 9) { [Win]::ShowWindow($script:app.MainWindowHandle, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
+        }
+        Look 'main'
+        Need-Looks 8
+    } finally { Close-Window; $script:looks.Clear() }
+}
+
+Test 'Buttons: protect, switch, restore, stop protecting' {
+    $before = Get-Protected
+    $extra = "$data\Added by hand"
+    New-RandomFile "$extra\a.txt" 1KB
+    try {
+        Open-Window
+        Press 'Toggle Auto-Restore'; Answer 'Toggle' 'OK' '*Select a folder*'
+        Press 'Stop Protecting'; Answer 'Remove' 'OK' '*Select a folder*'
+
+        Write-Box $extra
+        Press 'Protect Folder'; Answer 'Auto-Restore' 'Yes' '*Added by hand*'
+        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder is not in the window' 60 | Out-Null
+        Need ((Get-Protected) -like "*$extra|True*") 'The new folder is not in the list'
+
+        Press 'Saves'
+        Press 'Toggle Auto-Restore'
+        Wait-For { Find-Text 'OFF' 'Saves' } 'Auto-restore did not switch off' | Out-Null
+        Need ((Get-Protected) -like "*$normal|False*") 'Auto-restore is still on in the list'
+        Press 'Toggle Auto-Restore'
+        Wait-For { Find-Text 'ON' 'Saves' } 'Auto-restore did not switch on' | Out-Null
+
+        Good sync | Out-Null
+        $files = Get-Files $data
+        Clear-Folder $normal
+        Press 'Restore Now'
+        Wait-For { Find-Text 'Restore Complete' } 'The restore did not finish' 60 | Out-Null
+        Press 'OK'
+        Need-Same $files (Get-Files $data) 'the files after restoring one folder'
+
+        Press 'Saves'    # no folder is selected any more
+        Clear-Folder $normal; Clear-Folder $plain
+        $empty = @(Get-ChildItem $data -Recurse -File -Force).Count
+        Press 'Restore Now'; Answer 'Restore All' 'No' "*ALL $($protected.Count + 1) folders*"
+        Need (@(Get-ChildItem $data -Recurse -File -Force).Count -eq $empty) 'It restored although the answer was No'
+        Press 'Restore Now'; Answer 'Restore All' 'Yes'
+        Wait-For { Find-Text 'Restore Complete' } 'The restore did not finish' 60 | Out-Null
+        Press 'OK'
+        Need-Same $files (Get-Files $data) 'the files after restoring all folders'
+
+        Scroll-ListDown
+        Press 'Added by hand'
+        Press 'Stop Protecting'
+        Answer 'Confirm Remove' 'Yes' "*'Added by hand'*"
+        Answer 'Delete Backup?' 'Yes'
+        Answer 'Done' 'OK' '*fully removed*'
+        Need ((Get-Protected) -eq $before) "The list is different afterwards: $(Get-Protected)"
+        Need-Same $files (Get-Files $data) 'the files after stop protecting'
+        'every button did what it says'
+    } finally { Close-Window; if (Test-Path $extra) { Remove-Item $extra -Recurse -Force } }
+}
+
+Test 'Buttons: Browse' {
+    $before = Get-Protected
+    $extra = "$data\Added with Browse"
+    New-RandomFile "$extra\a.txt" 1KB
+    try {
+        Open-Window
+        Press 'Browse'; Choose-Path 'Select Folder' $extra
+        Answer 'Add Folder' 'No' "*'Added with Browse'*"
+        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder is not in the window' 60 | Out-Null
+        Need ((Get-Protected) -like "*$extra|False*") 'The new folder is not in the list'
+        Good remove $extra --delete-backup --yes | Out-Null
+        Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+        'the folder was added, without auto-restore'
+    } finally { Close-Window; Remove-Item $extra -Recurse -Force }
+}
+
+Test 'Buttons: the older versions of a folder' {
+    New-RandomFile "$normal\version.txt" 1KB; Good sync $normal | Out-Null
+    $wanted = Get-Files $normal
+    Start-Sleep 2
+    New-RandomFile "$normal\version.txt" 1KB; Good sync $normal | Out-Null
+    $newest = (Json versions $normal).versions[0].display
+    try {
+        Open-Window
+        Press 'Versions' -row 'Saves'
+        Press 'Preview'; Answer 'Preview' 'OK' '*Select a version*'
+        $others = @(Get-Process).Id
+        Press $newest; Press 'Preview'
+        Wait-For { @(Get-Shown).Name -match '^(Opened in archiver|Preview opened in Explorer)\.$' } 'The preview did not open' | Out-Null
+        Start-Sleep 2
+        Get-Process 7zFM -ErrorAction SilentlyContinue | Where-Object Id -notin $others | Stop-Process -Force
+        Press 'Restore'; Answer 'Confirm Restore' 'Yes'; Answer 'Restored' 'OK' '*successfully*'
+        Need-Same $wanted (Get-Files $normal) 'the older version'
+        "version $newest came back"
+    } finally { Close-Window; Good restore $normal --yes | Out-Null }
+}
+
+Test 'Tools: every line of the menu' {
+    $before = Get-Protected
+    $export = "$work\from the window.json"
+    $games = "$env:LOCALAPPDATA\RobotGame\Saved\SaveGames"
+    try {
+        Open-Window
+        Press-Tool 'Junction Health Check'; Answer 'Backup Health Check' 'OK' "*$($protected.Count) of $($protected.Count) folders backed up*"
+        Press-Tool 'View Sync Log'; Answer 'Sync Log (last 50 lines)' 'OK' '*20*'
+        Press-Tool 'Repair Missing Folders...'; Answer 'Repair Paths' 'OK' '*nothing to repair*'
+
+        Press-Tool 'Export Configuration'; Choose-Path 'Save As' $export; Answer 'Export Complete' 'OK'
+        Need (Test-Path $export) 'There is no exported file'
+        Good config set max-versions 9 | Out-Null
+        Press-Tool 'Import Configuration'; Choose-Path 'Open' $export; Answer 'Import Complete' 'OK'
+        Need ((Json config show).max_versions -eq 2) 'The import did not bring the old setting back'
+        Need ((Get-Protected) -eq $before) 'The list is different after the import'
+
+        Press-Tool 'Right-Click Sync: ON   (click to disable)'; Answer 'Right-Click Sync' 'OK' '*removed*'
+        Need (-not (Test-Path $menuKey)) 'The right-click entry is still there'
+        Press-Tool 'Right-Click Sync: OFF   (click to enable)'; Answer 'Right-Click Sync' 'OK' '*ENABLED*'
+        Need-OneOfEverything | Out-Null
+
+        foreach ($case in @(
+            @('Set Sync Interval...', 'abc', 'Invalid', '*whole number*'),
+            @('Set Sync Interval...', '720', 'Sync Interval', '*720 minute*'),
+            @('Set Sync Interval...', '1440', 'Sync Interval', '*1440 minute*'),
+            @('Set Max Versions...', '0', 'Invalid', '*1 or more*'),
+            @('Set Max Versions...', '3', 'Max Versions', '*last 3 version*'),
+            @('Set Max Versions...', '2', 'Max Versions', '*last 2 version*'),
+            @('Manage Exclusions...', 'node_modules, *.tmp', 'Exclusions Updated', '*node_modules, `*.tmp*'),
+            @('Manage Exclusions...', '', 'Exclusions Updated', '*(none)*'),
+            @('Unlink from Windows...', 'no', 'Unlink', '*Cancelled*')
+        )) {
+            Press-Tool $case[0]; Write-Box $case[1]; Press 'OK'; Answer $case[2] 'OK' $case[3]
+        }
+        $config = Json config show
+        Need ($config.sync_interval_minutes -eq 1440 -and $config.max_versions -eq 2 -and @($config.excluded_names).Count -eq 0) "The settings are: $($config | ConvertTo-Json -Compress)"
+
+        Press-Tool 'Find Game Saves...'
+        Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
+        if (Find-Text 'Select All') { Press 'Select All' }
+        Press 'Deselect All'
+        Press 'RobotGame'
+        Press 'Add Selected'
+        Wait-For { Find-Text 'Added 1 folder(s)' } 'The game was not added' 60 | Out-Null
+        Need ((Get-Protected) -like "*RobotGame*") 'The game is not in the list'
+        Good remove $games --delete-backup --yes | Out-Null
+        Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+        'every line did what it says'
+    } finally { Close-Window }
+}
+
+Test 'Unlink from Windows, and the first setup by hand' {
+    $before = Get-Protected; $backups = Get-Backups
+    try {
+        Open-Window
+        Press-Tool 'Unlink from Windows...'; Write-Box 'yes'; Press 'OK'; Answer 'Unlinked' 'OK'
+        Need ($script:app.WaitForExit(10000)) 'The app still runs after the unlink'
+        Wait-For { -not (Test-Path $menuKey) -and -not (Get-ScheduledTask $taskName -ErrorAction SilentlyContinue) } 'The schedule or the right-click entry is still there' 30 | Out-Null
+
+        $script:app = Start-Process "$userApp\$exeName" -PassThru
+        Answer 'First Run Setup' 'OK'
+        Choose-Path 'Select destination folder' $cloud
+        Answer 'How to use this folder?' 'No' "*$cloud*"
+        Answer 'Setup Complete' 'OK' "*$cloud*"
+        $script:app = Wait-For { Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) | Where-Object Path -eq "$cloud\$exeName" } 'The app did not start from the backup folder'
+        Use-OpenWindow
+        Wait-For { Find-Text "✓ $($protected.Count) folders protected" } 'The folders are not in the window' | Out-Null
+        Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+        Need-Same $backups (Get-Backups) 'the backups'
+        Need-OneOfEverything
+    } finally { Close-Window }
 }
 
 # ==================== REMOVE AND INSTALL AGAIN ====================
@@ -514,13 +673,15 @@ Test 'Uninstall keeps every file and backup' {
 
 Test 'Without the installer: the window adds lr by itself' {
     $path = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ })
-    $p = Open-Window 'window-portable'
     try {
+        Open-Window
+        Wait-For { Get-Command "$cloud\lr.cmd" -ErrorAction SilentlyContinue } 'There is no lr after 20 seconds' | Out-Null
+        Start-Sleep 2
         $proof = Need-OneOfEverything
         Need-Same (@($path) + $cloud) @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ }) 'PATH'
         Good status | Out-Null
         $proof
-    } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() } }
+    } finally { Close-Window }
 }
 
 Test 'A new PC: install for all users and connect the backup folder' {

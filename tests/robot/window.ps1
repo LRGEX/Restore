@@ -1,0 +1,266 @@
+<#
+The eyes and hands of the robot test: finds the texts of the window by name, presses the buttons with
+the real mouse, answers the questions of Windows, and compares the window with the approved pictures.
+
+To approve a changed look: download "robot-results" of the run, look at its folder "pictures", and
+copy the new picture to tests/robot/pictures.
+#>
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms, UIAutomationClient, UIAutomationTypes
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Win {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint flags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int how);
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint what, int x, int y, int data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+
+    // Counts the pixels that are clearly different, and paints them red in `b`.
+    public static int Different(byte[] a, byte[] b) {
+        int count = 0;
+        for (int i = 0; i < a.Length; i += 4) {
+            bool same = Math.Abs(a[i] - b[i]) < 48 && Math.Abs(a[i + 1] - b[i + 1]) < 48 && Math.Abs(a[i + 2] - b[i + 2]) < 48;
+            if (same) continue;
+            count++;
+            b[i] = 0; b[i + 1] = 0; b[i + 2] = 255;
+        }
+        return count;
+    }
+}
+'@
+[Win]::SetProcessDPIAware() | Out-Null
+
+$approved = "$PSScriptRoot\pictures"
+$allowedPixels = 8
+$script:app = $null       # the process of the open window
+$script:looks = [Collections.Generic.List[string]]::new()
+
+# The screen of GitHub is smaller than the window, the lowest buttons would be behind the taskbar.
+function Set-Screen {
+    Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null
+    Wait-For { [Windows.Forms.SystemInformation]::PrimaryMonitorSize.Height -ge 1080 } 'The screen is too small for the window'
+}
+
+# Asks again and again until there is an answer.
+function Wait-For([scriptblock]$ask, [string]$problem, [int]$seconds = 20) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try { $answer = & $ask } catch { $answer = $null }
+        if ($answer) { return $answer }
+        Start-Sleep -Milliseconds 200
+    } while ($clock.Elapsed.TotalSeconds -lt $seconds)
+    throw "$problem. $(Get-Situation)"
+}
+
+# What a person would see now, for the message of a failed test.
+function Get-Situation {
+    try {
+        $picture = Get-Picture
+        $picture.Save("$Results\problem-$(Get-Date -Format HHmmss).png")
+        $picture.Dispose()
+        $questions = @(Get-Dialogs | ForEach-Object { "[$($_.Current.Name)] $(Get-DialogText $_)" })
+        "Open questions: $($questions -join ' ; '). The window shows: $((Get-Shown).Name -join ' | ')"
+    } catch { "The window cannot be read: $($_.Exception.Message)" }
+}
+
+# ==================== THE WINDOW ====================
+
+# Opens the window from the backup folder and waits until it can be used.
+function Open-Window {
+    $script:app = Start-Process "$cloud\$exeName" -PassThru
+    Use-OpenWindow
+}
+
+function Use-OpenWindow {
+    Wait-For { $script:app.Refresh(); $script:app.HasExited -or $script:app.MainWindowHandle -ne 0 } 'No window appeared' 60 | Out-Null
+    Need (-not $script:app.HasExited) "The app closed by itself, exit code $($script:app.ExitCode)"
+    [Win]::SetWindowPos($script:app.MainWindowHandle, 0, 60, 20, 0, 0, 5) | Out-Null    # move it, keep its size
+    Wait-For { Find-Text 'Protect Folder' } 'The window does not show its buttons' 30 | Out-Null
+    $area = Get-Area
+    Press-Mouse ($area.X + 200) ($area.Y - 12)    # the title bar, so the window is in front
+}
+
+function Close-Window {
+    if ($script:app -and -not $script:app.HasExited) { Stop-Process -Id $script:app.Id -Force; $script:app.WaitForExit() }
+}
+
+# The place of the window on the screen, without its frame.
+function Get-Area {
+    $size = [Win+Rect]::new(); $corner = [Win+Point]::new()
+    [Win]::GetClientRect($script:app.MainWindowHandle, [ref]$size) | Out-Null
+    [Win]::ClientToScreen($script:app.MainWindowHandle, [ref]$corner) | Out-Null
+    [Drawing.Rectangle]::new($corner.X, $corner.Y, $size.Right, $size.Bottom)
+}
+
+# Every text and box that is inside the window now. What is on top comes last.
+function Get-Shown {
+    $area = Get-Area
+    $root = [Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
+    foreach ($element in $root.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) {
+        $now = $element.Current
+        $box = $now.BoundingRectangle
+        if ($box.IsEmpty -or $box.Width -lt 1) { continue }
+        $x = [int]($box.X + $box.Width / 2); $y = [int]($box.Y + $box.Height / 2)
+        if (-not $area.Contains($x, $y)) { continue }
+        [pscustomobject]@{ Name = $now.Name.Trim(); IsBox = $now.ControlType -eq [Windows.Automation.ControlType]::Edit; X = $x; Y = $y; Place = $box }
+    }
+}
+
+# The topmost text with this name. With -Row: the one in the same line as another text.
+function Find-Text([string]$name, [string]$row) {
+    $shown = @(Get-Shown)
+    $found = @($shown | Where-Object Name -ceq $name)
+    if ($row) {
+        $line = @($shown | Where-Object Name -ceq $row)[-1]
+        if (-not $line) { return }
+        $found = @($found | Where-Object { [Math]::Abs($_.Y - $line.Y) -lt 19 -and $_.X -gt $line.X })
+    }
+    if ($found) { $found[-1] }
+}
+
+# ==================== MOUSE AND KEYBOARD ====================
+
+function Press-Mouse([int]$x, [int]$y) {
+    [Win]::SetCursorPos($x, $y) | Out-Null
+    Start-Sleep -Milliseconds 80
+    [Win]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 50
+    [Win]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 150
+}
+
+function Press([string]$name, [string]$row) {
+    $text = Wait-For { Find-Text $name $row } "'$name' $(if ($row) { "in the line '$row' " })is not in the window"
+    Press-Mouse $text.X $text.Y
+}
+
+function Press-Tool([string]$name) { Press 'Tools'; Press $name }
+
+# Turns the wheel down over the list of folders.
+function Scroll-ListDown {
+    $header = Wait-For { Find-Text 'Folder' } 'The list is not in the window'
+    [Win]::SetCursorPos($header.X, $header.Y + 60) | Out-Null
+    Start-Sleep -Milliseconds 100
+    foreach ($i in 1..10) { [Win]::mouse_event(0x800, 0, 0, -120, [UIntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+    Start-Sleep -Milliseconds 300
+}
+
+# Replaces the text of the topmost box.
+function Write-Box([string]$text) {
+    $box = Wait-For { @(Get-Shown | Where-Object IsBox)[-1] } 'There is no box to write in'
+    Press-Mouse $box.X $box.Y
+    [Windows.Forms.SendKeys]::SendWait('^a{DEL}')
+    [Windows.Forms.SendKeys]::SendWait(($text -replace '[+^%~(){}\[\]]', '{$0}'))
+    Start-Sleep -Milliseconds 200
+}
+
+# ==================== QUESTIONS AND FILE WINDOWS OF WINDOWS ====================
+
+function Get-Dialogs {
+    $ofApp = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $script:app.Id)
+    foreach ($dialog in [Windows.Automation.AutomationElement]::RootElement.FindAll('Children', $ofApp)) {
+        if ($dialog.Current.NativeWindowHandle -ne $script:app.MainWindowHandle -and $dialog.Current.ClassName -eq '#32770') { $dialog }
+    }
+}
+
+function Get-Parts($dialog, [string[]]$kinds) {
+    foreach ($part in $dialog.FindAll('Descendants', [Windows.Automation.Condition]::TrueCondition)) {
+        if (($part.Current.ControlType.ProgrammaticName -replace '^ControlType\.') -in $kinds) { $part }
+    }
+}
+
+function Get-DialogText($dialog) { (Get-Parts $dialog 'Text').Current.Name -join ' ' -replace '\s+', ' ' }
+
+function Press-DialogButton($dialog, $button) {
+    $handle = [IntPtr]$dialog.Current.NativeWindowHandle
+    $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    Wait-For { -not [Win]::IsWindow($handle) } 'The question stays open' | Out-Null
+}
+
+# Waits for a question or message with this title, checks its text and presses a button.
+function Answer([string]$title, [string]$button, [string]$expected = '*') {
+    $dialog = Wait-For { Get-Dialogs | Where-Object { $_.Current.Name -eq $title } | Select-Object -First 1 } "The message '$title' did not come"
+    $text = Get-DialogText $dialog
+    Need ($text -like $expected) "'$title' says: $text"
+    Press-DialogButton $dialog (Wait-For { Get-Parts $dialog 'Button' | Where-Object { $_.Current.Name -eq $button } | Select-Object -First 1 } "'$title' has no button '$button'")
+}
+
+# Chooses a file or folder in the normal window of Windows.
+function Choose-Path([string]$title, [string]$path) {
+    $dialog = Wait-For { Get-Dialogs | Where-Object { $_.Current.Name -eq $title } | Select-Object -First 1 } "The window '$title' did not come"
+    $box = Wait-For { Get-Parts $dialog 'Edit' | Where-Object { $_.Current.AutomationId -in '1001', '1148', '1152' } | Select-Object -First 1 } "'$title' has no box for the name"
+    Start-Sleep 1    # Windows writes its own proposal into the box first
+    $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($path)
+    Press-DialogButton $dialog (Get-Parts $dialog 'Button', 'SplitButton' | Where-Object { $_.Current.AutomationId -eq '1' } | Select-Object -First 1)
+}
+
+# ==================== PICTURES ====================
+
+function Get-Picture {
+    $area = Get-Area
+    $picture = [Drawing.Bitmap]::new($area.Width, $area.Height)
+    $graphics = [Drawing.Graphics]::FromImage($picture)
+    $graphics.CopyFromScreen($area.Location, [Drawing.Point]::Empty, $picture.Size)
+    $graphics.Dispose()
+    $picture
+}
+
+function Get-Pixels([Drawing.Bitmap]$picture, [byte[]]$write) {
+    $all = [Drawing.Rectangle]::new(0, 0, $picture.Width, $picture.Height)
+    $lock = $picture.LockBits($all, $(if ($write) { 'WriteOnly' } else { 'ReadOnly' }), 'Format32bppArgb')
+    try {
+        if ($write) { [Runtime.InteropServices.Marshal]::Copy($write, 0, $lock.Scan0, $write.Length); return }
+        $pixels = [byte[]]::new($lock.Stride * $picture.Height)
+        [Runtime.InteropServices.Marshal]::Copy($lock.Scan0, $pixels, 0, $pixels.Length)
+        , $pixels
+    } finally { $picture.UnlockBits($lock) }
+}
+
+# Compares the window with the approved picture. Texts that are different every day are covered.
+function Look([string]$name, [string]$changing = '^v\d+\.\d+\.\d+$') {
+    $area = Get-Area
+    [Win]::SetCursorPos($area.Right + 100, $area.Top + 100) | Out-Null    # nothing is lit up by the mouse
+    Start-Sleep -Milliseconds 500
+    $picture = Get-Picture
+    # It is ready when nothing moves any more
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 400
+        $next = Get-Picture
+        $moved = [Win]::Different((Get-Pixels $picture), (Get-Pixels $next))
+        $picture.Dispose(); $picture = $next
+        if ($moved -eq 0) { break }
+    }
+    $graphics = [Drawing.Graphics]::FromImage($picture)
+    foreach ($text in Get-Shown | Where-Object Name -match $changing) {
+        $graphics.FillRectangle([Drawing.Brushes]::Black, [int]($text.Place.X - $area.X), [int]($text.Place.Y - $area.Y), [int]$text.Place.Width, [int]$text.Place.Height)
+    }
+    $graphics.Dispose()
+    New-Item -ItemType Directory "$Results\pictures" -Force | Out-Null
+    $picture.Save("$Results\pictures\$name.png")
+
+    if (-not (Test-Path "$approved\$name.png")) { $script:looks.Add("'$name' has no approved picture yet"); $picture.Dispose(); return }
+    $old = [Drawing.Bitmap]::new("$approved\$name.png")
+    if ($old.Size -ne $picture.Size) { $script:looks.Add("'$name' was $($old.Width) x $($old.Height), now $($picture.Width) x $($picture.Height)") }
+    else {
+        $pixels = Get-Pixels $picture
+        $different = [Win]::Different((Get-Pixels $old), $pixels)
+        if ($different -gt $allowedPixels) {
+            Get-Pixels $picture $pixels
+            $picture.Save("$Results\pictures\$name - different in red.png")
+            $script:looks.Add("'$name' looks different ($different pixels)")
+        }
+    }
+    $old.Dispose(); $picture.Dispose()
+}
+
+# At the end of a test, so one run shows every difference.
+function Need-Looks([int]$count) {
+    $problems = $script:looks -join ', '; $script:looks.Clear()
+    Need (-not $problems) "$problems. The pictures are in robot-results. See the top of tests/robot/window.ps1 to approve them"
+    "$count pictures are the same as the approved ones"
+}
