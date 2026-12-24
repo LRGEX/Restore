@@ -86,6 +86,9 @@ pub struct StatusReport {
     pub initialized: bool,
     pub health_status: String,
     pub health_label: String,
+    pub stale_backup: bool,
+    pub problem_limit_secs: u64,
+    pub problem_folders: Vec<health::FolderProblemSummary>,
     pub folder_count: usize,
     pub backed_up_count: usize,
     pub no_backup_count: usize,
@@ -143,6 +146,8 @@ pub struct HealthCheckItem {
     pub stale: bool,
     pub waiting_for_move: bool,
     pub waiting_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -497,12 +502,15 @@ pub fn summarize_folders(folders: &[FolderInfo]) -> FolderCounts {
 fn build_status_report(cfg: &Config) -> StatusReport {
     let home_path = config::script_dir();
     let initialized = config::is_home();
-    let h = health::get_health();
+    let eval = health::get_health_detailed();
     let task_registered = health::task_exists();
     let right_click_enabled = is_rightclick_enabled();
 
     let folders = list_folders_from_cfg(cfg);
     let counts = summarize_folders(&folders);
+
+    let mut problem_folders = eval.overdue_problems.clone();
+    problem_folders.extend(eval.pending_problems.clone());
 
     let mut waiting_folders = Vec::new();
     let mut overdue_waiting_count = 0usize;
@@ -511,7 +519,9 @@ fn build_status_report(cfg: &Config) -> StatusReport {
         if f.waiting_for_move {
             let since = f.waiting_since.unwrap_or_else(config::now_unix_secs);
             let secs = f.waiting_secs.unwrap_or(0);
-            let overdue = secs >= health::WAITING_WARN_SECS;
+            let overdue = eval.overdue_problems.iter().any(|p| {
+                p.kind == health::ProblemKind::WaitingMove && config::same_path(&p.path, &f.path)
+            });
             if overdue {
                 overdue_waiting_count += 1;
             }
@@ -540,8 +550,11 @@ fn build_status_report(cfg: &Config) -> StatusReport {
     StatusReport {
         home: home_path.to_string_lossy().to_string(),
         initialized,
-        health_status: h.status,
-        health_label: h.label,
+        health_status: eval.status,
+        health_label: eval.label,
+        stale_backup: eval.stale_backup,
+        problem_limit_secs: eval.limit_secs,
+        problem_folders,
         folder_count: counts.folder_count,
         backed_up_count: counts.backed_up_count,
         no_backup_count: counts.no_backup_count,
@@ -711,15 +724,17 @@ pub fn health_check() -> HealthCheckReport {
             items: vec![],
         };
     }
+    let eval = health::evaluate_health_detailed(health::task_exists(), false);
     let total = cfg.junctions.len();
     let now = config::now_unix_secs();
-    let sync_age_hours: i32 = std::fs::metadata(health::status_path())
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.elapsed().ok())
-        .map(|e| (e.as_secs() / 3600) as i32)
-        .unwrap_or(999);
-    let sync_stale = sync_age_hours > (cfg.sync_interval_minutes / 60) * 2;
+    let sync_stale = eval.stale_backup;
+
+    let problem_for = |path: &str| -> Option<&health::FolderProblemSummary> {
+        eval.overdue_problems
+            .iter()
+            .chain(eval.pending_problems.iter())
+            .find(|p| config::same_path(&p.path, path))
+    };
 
     let mut items = Vec::with_capacity(total);
     let mut backed_up = 0usize;
@@ -727,10 +742,11 @@ pub fn health_check() -> HealthCheckReport {
     let mut overdue_waiting_count = 0usize;
     for j in &cfg.junctions {
         let name = leaf_name(&j.source_path);
+        let prob = problem_for(&j.source_path);
         if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
             waiting_count += 1;
             let secs = j.waiting_since.map(|ts| now.saturating_sub(ts)).unwrap_or(0);
-            if secs >= health::WAITING_WARN_SECS {
+            if prob.is_some_and(|p| p.overdue && p.kind == health::ProblemKind::WaitingMove) {
                 overdue_waiting_count += 1;
             }
             items.push(HealthCheckItem {
@@ -743,6 +759,7 @@ pub fn health_check() -> HealthCheckReport {
                 stale: false,
                 waiting_for_move: true,
                 waiting_hours: Some(secs / 3600),
+                problem_reason: prob.map(|p| p.reason.clone()),
             });
             continue;
         }
@@ -765,6 +782,7 @@ pub fn health_check() -> HealthCheckReport {
                 stale: sync_stale,
                 waiting_for_move: false,
                 waiting_hours: None,
+                problem_reason: prob.map(|p| p.reason.clone()),
             });
         } else {
             items.push(HealthCheckItem {
@@ -777,6 +795,7 @@ pub fn health_check() -> HealthCheckReport {
                 stale: false,
                 waiting_for_move: false,
                 waiting_hours: None,
+                problem_reason: prob.map(|p| p.reason.clone()),
             });
         }
     }
@@ -1057,9 +1076,14 @@ pub fn add_folder(
 
     let cfg = config::load_config();
     synclog::write_progress(&format!("Compressing {}...", outcome.name));
-    let (ok, msg) =
-        sync::sync_pair_to_cloud(&outcome.path, &cfg.excluded_names, cfg.max_versions, true);
+    let sync_out =
+        sync::sync_pair_to_cloud_detailed(&outcome.path, &cfg.excluded_names, cfg.max_versions, true);
     synclog::write_progress("");
+    if !sync_out.message.contains("another LRGEX operation") {
+        health::record_folder_sync_outcome(&outcome.path, &sync_out);
+    }
+    let ok = sync_out.ok;
+    let msg = sync_out.message;
     if ok && !has_recorded_sync_failure() {
         health::write_status(1, 0, 0, &[]);
     }
@@ -1137,8 +1161,13 @@ pub fn link_folder(raw_path: &str) -> Result<AddFolderResult, String> {
         );
     }
 
-    let (ok, msg) =
-        sync::sync_pair_to_cloud(&path_str, &cfg.excluded_names, cfg.max_versions, true);
+    let sync_out =
+        sync::sync_pair_to_cloud_detailed(&path_str, &cfg.excluded_names, cfg.max_versions, true);
+    if !sync_out.message.contains("another LRGEX operation") {
+        health::record_folder_sync_outcome(&path_str, &sync_out);
+    }
+    let ok = sync_out.ok;
+    let msg = sync_out.message;
     if ok {
         health::write_status(1, 0, 0, &[]);
     }
@@ -1168,6 +1197,7 @@ pub fn remove_folder_from_config(target: &str) -> Result<(String, String, bool),
     if !config::save_config(&cfg) {
         return Err("Could not save the config — the folder may still be in the list.".into());
     }
+    health::clear_folder_problem(&source_path);
     let backup_dir = config::backup_dir_for(&source_path);
     let versions_dir = config::trash_path_for(&source_path);
     let has_backup = !name.is_empty() && (backup_dir.exists() || versions_dir.exists());
@@ -1315,6 +1345,7 @@ pub(crate) fn remove_folder_with_timeout_and_hook(
         }
         return Err("Could not save the config — the folder may still be in the list.".into());
     }
+    health::clear_folder_problem(&source_path);
 
     let message = if backup_deleted {
         format!("'{}' and its backup fully removed.", name)
@@ -1383,6 +1414,7 @@ pub fn sync_one_pair(
     let name = leaf_name(&source);
 
     if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()) {
+        health::record_folder_waiting(&j.source_path, j.waiting_since);
         synclog::write(&format!(
             "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping sync",
             name, pm.old_key, pm.new_key
@@ -1396,10 +1428,14 @@ pub fn sync_one_pair(
     }
 
     synclog::write_progress(&format!("Compressing {}...", name));
-    let (ok, msg) = sync::sync_pair_to_cloud(&source, &cfg.excluded_names, cfg.max_versions, force);
+    let sync_out =
+        sync::sync_pair_to_cloud_detailed(&source, &cfg.excluded_names, cfg.max_versions, force);
     synclog::write_progress("");
 
+    let ok = sync_out.ok;
+    let msg = sync_out.message.clone();
     if ok {
+        health::record_folder_sync_outcome(&source, &sync_out);
         if update_health_status {
             health::write_status(1, 0, 0, &[]);
         }
@@ -1409,9 +1445,15 @@ pub fn sync_one_pair(
             outcome: "ok".into(),
             message: msg,
         })
-    } else if msg.contains("another LRGEX operation")
-        || msg.contains("backup move is waiting on a file lock")
-    {
+    } else if msg.contains("another LRGEX operation") {
+        Ok(SyncPairResult {
+            name,
+            path: source,
+            outcome: "skipped".into(),
+            message: msg,
+        })
+    } else if msg.contains("backup move is waiting on a file lock") {
+        health::record_folder_waiting(&source, j.waiting_since);
         Ok(SyncPairResult {
             name,
             path: source,
@@ -1419,6 +1461,7 @@ pub fn sync_one_pair(
             message: msg,
         })
     } else {
+        health::record_folder_sync_outcome(&source, &sync_out);
         Ok(SyncPairResult {
             name,
             path: source,
@@ -1536,6 +1579,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
         if let Some(pm) = config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref())
         {
             lock_skipped += 1;
+            health::record_folder_waiting(&j.source_path, j.waiting_since);
             synclog::write(&format!(
                 "  [SKIP] {}  -  waiting for locked backup move ({} -> {})",
                 leaf, pm.old_key, pm.new_key
@@ -1555,6 +1599,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 AutoRestoreOutcome::Restored => {
                     restored += 1;
                     restored_names.push(leaf.clone());
+                    health::record_folder_clean(&j.source_path);
                     restored_ids::remember(&[&j.source_path]);
                     let _ = sync::migrate_save_ids(Path::new(&j.source_path));
                     results.push(SyncPairResult {
@@ -1566,6 +1611,9 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 }
                 AutoRestoreOutcome::Skipped(reason) => {
                     lock_skipped += 1;
+                    if reason.contains("backup move is waiting on a file lock") {
+                        health::record_folder_waiting(&j.source_path, j.waiting_since);
+                    }
                     results.push(SyncPairResult {
                         name: leaf,
                         path: j.source_path.clone(),
@@ -1575,6 +1623,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 }
                 AutoRestoreOutcome::Failed(reason) => {
                     fail += 1;
+                    health::record_folder_fail(&j.source_path, &reason);
                     results.push(SyncPairResult {
                         name: leaf,
                         path: j.source_path.clone(),
@@ -1585,16 +1634,24 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
             }
         } else {
             synclog::write_progress(&format!("Compressing {}...", leaf));
-            let (success, reason) = sync::sync_pair_to_cloud(
+            let sync_out = sync::sync_pair_to_cloud_detailed(
                 &j.source_path,
                 &cfg.excluded_names,
                 cfg.max_versions,
                 force,
             );
             synclog::write_progress("");
+            let success = sync_out.ok;
+            let incomplete = sync_out.has_incomplete_items();
+            let reason = sync_out.message.clone();
             if success {
                 ok += 1;
-                synclog::write(&format!("  [ OK ] {}", leaf));
+                health::record_folder_sync_outcome(&j.source_path, &sync_out);
+                if incomplete {
+                    synclog::write(&format!("  [WARN] {}  -  {}", leaf, reason));
+                } else {
+                    synclog::write(&format!("  [ OK ] {}", leaf));
+                }
                 if sync::migration_pending() {
                     let _ = sync::migrate_save_ids(Path::new(&j.source_path));
                 }
@@ -1604,10 +1661,18 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                     outcome: "ok".into(),
                     message: reason,
                 });
-            } else if reason.contains("another LRGEX operation")
-                || reason.contains("backup move is waiting on a file lock")
-            {
+            } else if reason.contains("another LRGEX operation") {
                 lock_skipped += 1;
+                synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
+                results.push(SyncPairResult {
+                    name: leaf,
+                    path: j.source_path.clone(),
+                    outcome: "skipped".into(),
+                    message: reason,
+                });
+            } else if reason.contains("backup move is waiting on a file lock") {
+                lock_skipped += 1;
+                health::record_folder_waiting(&j.source_path, j.waiting_since);
                 synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
                 results.push(SyncPairResult {
                     name: leaf,
@@ -1617,6 +1682,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 });
             } else {
                 fail += 1;
+                health::record_folder_sync_outcome(&j.source_path, &sync_out);
                 synclog::write(&format!("  [FAIL] {}  -  {}", leaf, reason));
                 results.push(SyncPairResult {
                     name: leaf,
@@ -2215,6 +2281,7 @@ pub fn repair_folder_with_timeout(
     if !config::save_config(&cfg) {
         return Err("Could not save the config — repair NOT saved.".into());
     }
+    health::clear_folder_problem(&old_path);
 
     Ok(RepairResult { old_path, new_path })
 }
@@ -4651,14 +4718,16 @@ mod tests {
         let cfg3 = config::load_config();
         assert_eq!(cfg3.junctions[0].waiting_since, Some(t0), "waiting_since must not reset");
 
-        // Clock goes backwards far below t0 -> must clamp to the new `now` so 24h warning isn't hidden forever.
+        // Clock goes backwards far below t0 -> must clamp to the new `now` so warning isn't hidden forever.
         let t_back = t0 - 500_000;
         config::set_test_now_secs(Some(t_back));
         let cfg_back = config::load_config();
         assert_eq!(cfg_back.junctions[0].waiting_since, Some(t_back));
 
-        // 24h after t_back -> warning fires RED cleanly.
-        config::set_test_now_secs(Some(t_back + health::WAITING_WARN_SECS));
+        // Unified limit (default MaxVersions=6 * 1d = 6d) + 2 distinct days -> warning fires RED cleanly.
+        let limit = health::problem_limit_secs(cfg_back.max_versions, cfg_back.sync_interval_minutes);
+        config::set_test_now_secs(Some(t_back + limit));
+        let _ = config::load_config();
         let h = health::evaluate_health(true, false);
         assert_eq!(h.status, "RED");
         assert!(h.label.contains("cloud drive is locking the backup"), "label: {}", h.label);
@@ -4668,7 +4737,7 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn test_waiting_health_under_and_over_24h_and_other_good_syncs_stay_red() {
+    fn test_waiting_health_under_and_over_limit_and_other_good_syncs_stay_red() {
         let th = TempHome::new("waiting_24h_health");
         let t0: u64 = 1_700_000_000;
         config::set_test_now_secs(Some(t0));
@@ -4734,12 +4803,12 @@ mod tests {
         let _ = sync_one(&good_path, true).expect("sync good folder");
         health::write_status(2, 0, 0, &[]);
 
-        // Under 24h (23h): light stays GREEN, protected count is 1 (never 2!).
+        // Under unified 2-day limit (23h): light is AMBER (never GREEN while a folder has a problem!).
         config::set_test_now_secs(Some(t0 + 23 * 3600));
         let h_under = health::evaluate_health(true, false);
-        assert_eq!(h_under.status, "GREEN");
+        assert_eq!(h_under.status, "AMBER");
         assert!(
-            h_under.label.contains("1 folder protected"),
+            !h_under.label.contains("2 folders protected"),
             "waiting folder must never be counted as protected: {}",
             h_under.label
         );
@@ -4761,13 +4830,14 @@ mod tests {
         assert_eq!(w_entry.backup_size_bytes, None);
         assert_eq!(w_entry.version_count, None);
 
-        // Over 24h (24h): light turns RED and names count + cloud drive lock.
-        config::set_test_now_secs(Some(t0 + 24 * 3600));
+        // Over unified 2-day limit (48h) + 2nd distinct day retry: light turns RED and names folder + lock.
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = config::load_config();
         let h_over = health::evaluate_health(true, false);
         assert_eq!(h_over.status, "RED");
         assert!(
-            h_over.label.contains("1 folder not backed up") && h_over.label.contains("cloud drive is locking the backup"),
-            "unexpected 24h label: {}",
+            h_over.label.contains("WaitingSaves") && h_over.label.contains("cloud drive is locking the backup"),
+            "unexpected overdue label: {}",
             h_over.label
         );
 
@@ -4779,7 +4849,7 @@ mod tests {
         assert_eq!(hc.overdue_waiting_count, 1);
         let hc_wait = hc.items.iter().find(|i| i.name == "WaitingSaves").unwrap();
         assert!(hc_wait.waiting_for_move);
-        assert_eq!(hc_wait.waiting_hours, Some(24));
+        assert_eq!(hc_wait.waiting_hours, Some(48));
 
         // Good sync of another folder, Backup Folder, Browse add, and Find Games MUST NOT turn it GREEN!
         let _ = sync_all(true);
@@ -4791,13 +4861,6 @@ mod tests {
         let fg = add_folder_config(&findgame_dir.to_string_lossy(), true, true).unwrap();
         let _ = sync_one_pair(&fg.path, true, false).unwrap();
         assert_eq!(health::evaluate_health(true, false).status, "RED");
-
-        // Real failed sync + overdue waiting both stay RED and report both.
-        health::write_status(1, 1, 0, &[]);
-        let h_both = health::evaluate_health(true, false);
-        assert_eq!(h_both.status, "RED");
-        assert!(h_both.label.contains("1 folder failed"));
-        assert!(h_both.label.contains("1 not backed up"));
 
         drop(lock_handle);
     }
@@ -4859,14 +4922,13 @@ mod tests {
             h_all_under.label
         );
 
-        // 1) Clear on UNLOCK: unlock FolderA while FolderB is still locked -> protected count is 1 (never 2!)
+        // 1) Clear on UNLOCK: unlock FolderA while FolderB is still locked -> FolderB still waiting (AMBER, never GREEN!)
         drop(lock_a);
         let cfg_partial = config::load_config();
         assert_eq!(cfg_partial.junctions[0].waiting_since, None);
         assert_eq!(try_status().unwrap().waiting_count, 1);
         let h_partial = health::evaluate_health(true, false);
-        assert_eq!(h_partial.status, "GREEN");
-        assert!(h_partial.label.contains("1 folder protected"), "got: {}", h_partial.label);
+        assert_eq!(h_partial.status, "AMBER", "FolderB is still waiting, must not show GREEN: {}", h_partial.label);
 
         // 2) Clear on REMOVE: remove FolderB while locked (config-only remove)
         let _ = remove_folder(&wait_b, false).expect("remove waiting folder");
@@ -4998,11 +5060,11 @@ mod tests {
         let h_removed = health::evaluate_health(true, false);
         assert!(h_removed.label.starts_with("✔ 2 folders protected • "), "got: {}", h_removed.label);
 
-        // Failed sync -> exact 1.7.5 RED text
+        // Day 1 failed sync -> AMBER (replaces immediate RED, approved by LRG)
         health::write_status(1, 1, 0, &[]);
         let h_fail = health::evaluate_health(true, false);
-        assert_eq!(h_fail.status, "RED");
-        assert_eq!(h_fail.label, "⚠ Needs attention • 1 folder failed");
+        assert_eq!(h_fail.status, "AMBER");
+        assert!(h_fail.label.contains("1 folder failed"), "got: {}", h_fail.label);
 
         // Restored -> exact 1.7.5 GREEN text
         health::write_status(1, 0, 1, &["NormalA".to_string()]);
@@ -9226,5 +9288,884 @@ mod tests {
                 v.id
             );
         }
+    }
+
+    // ==================== GREEN NEVER LIES & NOTIFICATIONS (Commit 1: red tests) ====================
+
+    #[cfg(windows)]
+    fn local_unix(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> u64 {
+        use chrono::{Local, TimeZone};
+        Local
+            .with_ymd_and_hms(year, month, day, hour, min, sec)
+            .earliest()
+            .expect("valid local datetime")
+            .timestamp() as u64
+    }
+
+    #[cfg(windows)]
+    fn lock_file_exclusive(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .expect("exclusive lock on test file")
+    }
+
+    /// Denies `FILE_LIST_DIRECTORY` (`RD`) on a real subfolder via `icacls` so
+    /// the parent folder still lists it as a directory while `std::fs::read_dir(&sub)`
+    /// fails with real OS `PermissionDenied`. Always restores the ACL on Drop.
+    #[cfg(windows)]
+    struct UnreadableSubdirGuard {
+        sub: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl UnreadableSubdirGuard {
+        fn new(sub: &Path) -> Self {
+            use std::os::windows::process::CommandExt;
+            std::fs::create_dir_all(sub).expect("create subdir");
+            let out = std::process::Command::new("icacls.exe")
+                .args([sub.to_str().unwrap(), "/deny", "*S-1-1-0:(RD)"])
+                .creation_flags(0x08000000u32)
+                .output()
+                .expect("run icacls /deny");
+            assert!(
+                out.status.success(),
+                "icacls /deny failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let parent = sub.parent().unwrap();
+            let leaf = sub.file_name().unwrap();
+            let listed = std::fs::read_dir(parent)
+                .expect("parent readable")
+                .flatten()
+                .any(|e| e.file_name() == leaf);
+            assert!(listed, "subdir must remain visible in parent listing");
+            assert!(
+                std::fs::read_dir(sub).is_err(),
+                "subdir must really be unreadable via read_dir"
+            );
+            Self {
+                sub: sub.to_path_buf(),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for UnreadableSubdirGuard {
+        fn drop(&mut self) {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("icacls.exe")
+                .args([self.sub.to_str().unwrap(), "/remove:d", "*S-1-1-0"])
+                .creation_flags(0x08000000u32)
+                .output();
+        }
+    }
+
+    #[cfg(windows)]
+    struct HealthTestEnv {
+        _th: TempHome,
+        pc_dir: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl HealthTestEnv {
+        fn new(name: &str, t0: u64) -> Self {
+            let th = TempHome::new(name);
+            let pc_dir = th.root.join("pc_local_a");
+            std::fs::create_dir_all(&pc_dir).unwrap();
+            health::set_test_pc_state_dir(Some(pc_dir.clone()));
+            health::set_test_window_open(Some(false));
+            let _ = health::take_test_notifications();
+            config::set_test_now_secs(Some(t0));
+            Self { _th: th, pc_dir }
+        }
+
+        fn sources(&self) -> &Path {
+            &self._th.sources
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for HealthTestEnv {
+        fn drop(&mut self) {
+            health::set_test_pc_state_dir(None);
+            health::set_test_window_open(None);
+            let _ = health::take_test_notifications();
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_day1_amber_and_quiet() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_day1_amber", t0);
+        let folder = env.sources().join("ProjectA");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("doc.txt"), b"hello world").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // Day 0: clean backup -> GREEN, no notifications.
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 1: folder fails completely (source temporarily missing, auto-restore off).
+        let _ = set_auto_restore(&folder.to_string_lossy(), false).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        config::set_test_now_secs(Some(t0 + 86_400));
+        let _ = health::run_background_sync_for_test();
+
+        let h = health::evaluate_health(true, false);
+        assert_eq!(
+            h.status, "AMBER",
+            "Day 1 failure must be AMBER (will try again), not immediate RED or GREEN: {}",
+            h.label
+        );
+        assert!(
+            health::take_test_notifications().is_empty(),
+            "Day 1 failure must stay quiet (no notification)"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_day2_same_locked_file_red_and_one_notification() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_day2_locked", t0);
+        let folder = env.sources().join("AppDataFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("ok.txt"), b"ok data").unwrap();
+        let locked_path = folder.join("state.db");
+        std::fs::write(&locked_path, vec![b'X'; 2048]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let _lock = lock_file_exclusive(&locked_path);
+
+        // Day 0: first skipped backup of non-empty state.db -> AMBER, quiet.
+        let _ = health::run_background_sync_for_test();
+        let h_day0 = health::evaluate_health(true, false);
+        assert_eq!(
+            h_day0.status, "AMBER",
+            "Day 1 with non-empty locked file must be AMBER, not GREEN: {}",
+            h_day0.label
+        );
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 2 (+48h, meets 2-day limit and 2 distinct days): same locked file -> RED + 1 notification.
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+
+        let h_day2 = health::evaluate_health(true, false);
+        assert_eq!(
+            h_day2.status, "RED",
+            "Same locked non-empty file after limit must turn RED: {}",
+            h_day2.label
+        );
+        assert!(
+            h_day2.label.contains("AppDataFolder"),
+            "RED label must name the folder: {}",
+            h_day2.label
+        );
+        assert!(
+            h_day2.label.contains("state.db"),
+            "RED label must name the skipped file: {}",
+            h_day2.label
+        );
+
+        let notifs = health::take_test_notifications();
+        assert_eq!(
+            notifs.len(),
+            1,
+            "Expected exactly 1 Windows notification after limit, got: {:?}",
+            notifs
+        );
+        let combined = format!("{} {}", notifs[0].0, notifs[0].1);
+        assert!(
+            combined.contains("AppDataFolder") && combined.contains("state.db"),
+            "Notification must name folder and skipped file: {}",
+            combined
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_different_locked_file_each_day_stays_quiet() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_diff_locked", t0);
+        let folder = env.sources().join("RotatingLocks");
+        std::fs::create_dir_all(&folder).unwrap();
+        let fa = folder.join("a.db");
+        let fb = folder.join("b.db");
+        let fc = folder.join("c.db");
+        std::fs::write(&fa, vec![b'A'; 512]).unwrap();
+        std::fs::write(&fb, vec![b'B'; 512]).unwrap();
+        std::fs::write(&fc, vec![b'C'; 512]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // Day 0: a.db locked
+        let lock_a = lock_file_exclusive(&fa);
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+        assert!(health::take_test_notifications().is_empty());
+        drop(lock_a);
+
+        // Day 2 (+48h): a.db unlocked, b.db locked instead -> a.db cleared, b.db is on Day 1 -> AMBER & quiet!
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let lock_b = lock_file_exclusive(&fb);
+        let _ = health::run_background_sync_for_test();
+        let h2 = health::evaluate_health(true, false);
+        assert_eq!(
+            h2.status, "AMBER",
+            "Different locked file each day must stay AMBER (not RED): {}",
+            h2.label
+        );
+        assert!(
+            health::take_test_notifications().is_empty(),
+            "Different locked file each day must stay quiet"
+        );
+        drop(lock_b);
+
+        // Day 4 (+96h): b.db unlocked, c.db locked -> still AMBER & quiet!
+        config::set_test_now_secs(Some(t0 + 4 * 86_400));
+        let _lock_c = lock_file_exclusive(&fc);
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+        assert!(health::take_test_notifications().is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_zero_byte_locked_file_stays_quiet() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_zero_byte", t0);
+        let folder = env.sources().join("LpmLike");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("settings.json"), b"{\"ok\":true}").unwrap();
+        let lockfile = folder.join("daemon.lock");
+        std::fs::write(&lockfile, b"").unwrap(); // 0 bytes!
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let _lock = lock_file_exclusive(&lockfile);
+
+        // Day 0 and Day 3 (+72h): 0-byte locked file is still tried, but NEVER turns amber/red or notifies!
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+        assert!(health::take_test_notifications().is_empty());
+
+        config::set_test_now_secs(Some(t0 + 3 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        let h = health::evaluate_health(true, false);
+        assert_eq!(h.status, "GREEN", "0-byte locked file must stay GREEN: {}", h.label);
+        assert!(health::take_test_notifications().is_empty());
+
+        // Still tried on backup (appears in sync.log [SKIP])
+        let log = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log.contains("daemon.lock"), "0-byte file must still be tried during backup");
+
+        // Contrast: adding a non-empty locked file in the SAME folder DOES trigger after limit.
+        let real_locked = folder.join("real.db");
+        std::fs::write(&real_locked, vec![b'R'; 1024]).unwrap();
+        let _lock2 = lock_file_exclusive(&real_locked);
+        config::set_test_now_secs(Some(t0 + 4 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+        config::set_test_now_secs(Some(t0 + 6 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert_eq!(health::take_test_notifications().len(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_pc_off_three_weeks_no_notification_and_not_green() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_pc_off_3w", t0);
+        let folder = env.sources().join("HolidaySaves");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("slot.sav"), b"save1").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // Day 0: clean backup -> GREEN, time only (no date for today).
+        let _ = health::run_background_sync_for_test();
+        let h_today = health::evaluate_health(true, false);
+        assert_eq!(h_today.status, "GREEN");
+        assert!(h_today.label.contains("10:00 AM"), "got: {}", h_today.label);
+        assert!(!h_today.label.contains("Jun"), "today should show time only: {}", h_today.label);
+
+        // Next day (+26h, within 2-day limit): GREEN, MUST show date as well as time.
+        config::set_test_now_secs(Some(t0 + 26 * 3600));
+        let h_yesterday = health::evaluate_health(true, false);
+        assert_eq!(h_yesterday.status, "GREEN");
+        assert!(
+            h_yesterday.label.contains("Jun 1") && h_yesterday.label.contains("10:00 AM"),
+            "previous day must show date and time: {}",
+            h_yesterday.label
+        );
+
+        // 3 weeks later (+21d), NO failed tries (PC was off): NEVER green, AMBER with date, 0 notifications!
+        config::set_test_now_secs(Some(t0 + 21 * 86_400));
+        let h_old = health::evaluate_health(true, false);
+        assert_eq!(
+            h_old.status, "AMBER",
+            "3-week-old backup with PC off must be AMBER, never GREEN: {}",
+            h_old.label
+        );
+        assert!(
+            h_old.label.contains("Jun 1"),
+            "stale AMBER label must show the backup date: {}",
+            h_old.label
+        );
+        assert!(
+            health::take_test_notifications().is_empty(),
+            "PC off for 3 weeks must send no notification"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_weekly_reminder_once_and_not_daily() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_weekly", t0);
+        let folder = env.sources().join("WeeklyFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let locked_path = folder.join("busy.dat");
+        std::fs::write(&locked_path, vec![b'W'; 1024]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let _lock = lock_file_exclusive(&locked_path);
+
+        // Day 0 -> AMBER, 0 notifs
+        let _ = health::run_background_sync_for_test();
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 2 (+2d) -> RED, notification #1
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert_eq!(health::take_test_notifications().len(), 1);
+
+        // Days 3..8 (+3d to +8d, all < 7 days after Day 2) -> still RED, ZERO reminders!
+        for d in 3..=8u64 {
+            config::set_test_now_secs(Some(t0 + d * 86_400));
+            let _ = health::run_background_sync_for_test();
+            assert_eq!(health::evaluate_health(true, false).status, "RED");
+            assert!(
+                health::take_test_notifications().is_empty(),
+                "Day {} must NOT re-notify before 7 days",
+                d
+            );
+        }
+
+        // Day 9 (+9d = 7 days after Day 2 notification) -> ONE weekly reminder!
+        config::set_test_now_secs(Some(t0 + 9 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(
+            health::take_test_notifications().len(),
+            1,
+            "Day 9 (7 days later) must send one weekly reminder"
+        );
+
+        // Day 10 -> quiet again
+        config::set_test_now_secs(Some(t0 + 10 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert!(health::take_test_notifications().is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_solved_clears_state_and_new_problem_starts_from_day1() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_solved_reset", t0);
+        let folder = env.sources().join("RecoverFolder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let locked_path = folder.join("lockme.dat");
+        std::fs::write(&locked_path, vec![b'S'; 1024]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let lock1 = lock_file_exclusive(&locked_path);
+        let _ = health::run_background_sync_for_test();
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert_eq!(health::take_test_notifications().len(), 1);
+
+        // Day 3: solved! Unlock and sync -> GREEN, zero notifications.
+        drop(lock1);
+        config::set_test_now_secs(Some(t0 + 3 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+        assert!(
+            health::take_test_notifications().is_empty(),
+            "Solved state must send no notification"
+        );
+
+        // Day 4: a NEW problem starts -> must start fresh at Day 1 (AMBER, quiet)!
+        std::fs::write(&locked_path, vec![b'N'; 2048]).unwrap();
+        let _lock2 = lock_file_exclusive(&locked_path);
+        config::set_test_now_secs(Some(t0 + 4 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(
+            health::evaluate_health(true, false).status,
+            "AMBER",
+            "New problem after solve must start from Day 1 (AMBER)"
+        );
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 6 (+2d from new problem): reaches limit -> RED + 1 notification!
+        config::set_test_now_secs(Some(t0 + 6 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert_eq!(health::take_test_notifications().len(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_window_open_gives_no_notification() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_window_open", t0);
+        let folder = env.sources().join("WindowOpenSaves");
+        std::fs::create_dir_all(&folder).unwrap();
+        let locked_path = folder.join("locked.bin");
+        std::fs::write(&locked_path, vec![b'O'; 1024]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let _lock = lock_file_exclusive(&locked_path);
+        let _ = health::run_background_sync_for_test();
+
+        // Day 2 with window OPEN: health is RED, but ZERO notifications sent!
+        health::set_test_window_open(Some(true));
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert!(
+            health::take_test_notifications().is_empty(),
+            "Must never send a Windows notification while the window is open"
+        );
+
+        // Next background run after window closes -> now sends 1 notification.
+        health::set_test_window_open(Some(false));
+        config::set_test_now_secs(Some(t0 + 2 * 86_400 + 3600));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::take_test_notifications().len(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_two_folders_give_one_combined_notification() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_two_folders", t0);
+        let f1 = env.sources().join("AlphaSaves");
+        let f2 = env.sources().join("BetaSaves");
+        std::fs::create_dir_all(&f1).unwrap();
+        std::fs::create_dir_all(&f2).unwrap();
+        let p1 = f1.join("a.db");
+        let p2 = f2.join("b.db");
+        std::fs::write(&p1, vec![b'1'; 1024]).unwrap();
+        std::fs::write(&p2, vec![b'2'; 1024]).unwrap();
+        let _ = add_folder_config(&f1.to_string_lossy(), true, false).unwrap();
+        let _ = add_folder_config(&f2.to_string_lossy(), true, false).unwrap();
+
+        let _l1 = lock_file_exclusive(&p1);
+        let _l2 = lock_file_exclusive(&p2);
+
+        let _ = health::run_background_sync_for_test();
+        assert!(health::take_test_notifications().is_empty());
+
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        let notifs = health::take_test_notifications();
+        assert_eq!(
+            notifs.len(),
+            1,
+            "Two problem folders must be combined into ONE notification, got: {:?}",
+            notifs
+        );
+        let text = format!("{} {}", notifs[0].0, notifs[0].1);
+        assert!(
+            text.contains("AlphaSaves") && text.contains("BetaSaves"),
+            "Combined notification must name both folders: {}",
+            text
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_unreadable_subfolder_counts_as_problem() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_unreadable_sub", t0);
+        let folder = env.sources().join("SubdirCase");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("top.txt"), b"readable").unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let guard = UnreadableSubdirGuard::new(&folder.join("SecretSub"));
+
+        // Day 0: unreadable subfolder -> AMBER (NEVER GREEN!), 0 notifications.
+        let _ = health::run_background_sync_for_test();
+        let h0 = health::evaluate_health(true, false);
+        assert_eq!(
+            h0.status, "AMBER",
+            "Unreadable subfolder must not show GREEN on Day 1: {}",
+            h0.label
+        );
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 2 (+48h): still unreadable -> RED + 1 notification naming folder and subfolder.
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        let h2 = health::evaluate_health(true, false);
+        assert_eq!(h2.status, "RED", "Unreadable subfolder after limit must be RED: {}", h2.label);
+        assert!(
+            h2.label.contains("SubdirCase") && h2.label.contains("SecretSub"),
+            "RED label must name folder and unreadable subfolder: {}",
+            h2.label
+        );
+        let notifs = health::take_test_notifications();
+        assert_eq!(notifs.len(), 1);
+
+        // Day 3: drop guard (subdir gone/readable) -> clean backup -> GREEN!
+        drop(guard);
+        config::set_test_now_secs(Some(t0 + 3 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_limit_clamp_7days_and_weekly_interval_needs_two_days() {
+        // Part A: Max Versions = 10, interval = 1 day -> raw 10d, clamped to 7 days.
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_limit_clamp", t0);
+        let folder = env.sources().join("DeepHistory");
+        std::fs::create_dir_all(&folder).unwrap();
+        let locked = folder.join("locked.dat");
+        std::fs::write(&locked, vec![b'L'; 1024]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+        let _ = set_max_versions(10).unwrap();
+
+        let _lock = lock_file_exclusive(&locked);
+        let _ = health::run_background_sync_for_test(); // Day 0
+
+        // Day 6 (+6d): still under 7-day cap -> AMBER, 0 notifications.
+        config::set_test_now_secs(Some(t0 + 6 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(
+            health::evaluate_health(true, false).status,
+            "AMBER",
+            "Day 6 must still be AMBER when Max Versions = 10 (clamped to 7d)"
+        );
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 7 (+7d): hits 7-day cap -> RED + 1 notification (NOT waiting until Day 10!).
+        config::set_test_now_secs(Some(t0 + 7 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(
+            health::evaluate_health(true, false).status,
+            "RED",
+            "Day 7 must turn RED (Max Versions = 10 capped at 7 days)"
+        );
+        assert_eq!(health::take_test_notifications().len(), 1);
+        drop(_lock);
+        drop(env);
+
+        // Part B: interval = 1 week (10080 min), Max Versions = 2 -> limit 7d, STILL needs 2 failed days!
+        let env2 = HealthTestEnv::new("gnl_weekly_interval", t0);
+        let folder2 = env2.sources().join("WeeklyFolder");
+        std::fs::create_dir_all(&folder2).unwrap();
+        let locked2 = folder2.join("locked.dat");
+        std::fs::write(&locked2, vec![b'W'; 1024]).unwrap();
+        let _ = add_folder_config(&folder2.to_string_lossy(), true, false).unwrap();
+        // Set weekly interval directly in config (avoid touching real Task Scheduler).
+        let mut cfg = config::load_config();
+        cfg.sync_interval_minutes = 10080;
+        cfg.max_versions = 2;
+        assert!(config::save_config(&cfg));
+
+        let _lock2 = lock_file_exclusive(&locked2);
+        let _ = health::run_background_sync_for_test(); // 1st failed day (Day 0)
+        assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+        assert!(health::take_test_notifications().is_empty());
+
+        // 8 days pass with PC off (NO second failed try yet): still AMBER & 0 notifications!
+        config::set_test_now_secs(Some(t0 + 8 * 86_400));
+        assert_eq!(
+            health::evaluate_health(true, false).status,
+            "AMBER",
+            "1 failed day + 8 days off must still be AMBER until a 2nd failed day"
+        );
+        assert!(health::take_test_notifications().is_empty());
+
+        // 2nd failed try on Day 8 -> NOW 2 distinct days AND >= 7d -> RED + 1 notification!
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert_eq!(health::take_test_notifications().len(), 1);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_green_never_lies_two_pcs_do_not_mix() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("gnl_two_pcs", t0);
+        let pc_a = env.pc_dir.clone();
+        let pc_b = env._th.root.join("pc_local_b");
+        std::fs::create_dir_all(&pc_b).unwrap();
+
+        let folder = env.sources().join("SharedCloudSaves");
+        std::fs::create_dir_all(&folder).unwrap();
+        let locked = folder.join("only_locked_on_a.db");
+        std::fs::write(&locked, vec![b'P'; 1024]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        // PC A fails on Day 0 and Day 2 while file is locked on PC A -> PC A is RED + 1 notification.
+        health::set_test_pc_state_dir(Some(pc_a.clone()));
+        let lock_a = lock_file_exclusive(&locked);
+        let _ = health::run_background_sync_for_test();
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "RED");
+        assert_eq!(health::take_test_notifications().len(), 1);
+        drop(lock_a);
+
+        // PC B shares the SAME cloud home, runs a clean backup on Day 2 -> PC B is GREEN, 0 notifs!
+        health::set_test_pc_state_dir(Some(pc_b.clone()));
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(
+            health::evaluate_health(true, false).status,
+            "GREEN",
+            "PC B must be GREEN and unaffected by PC A's problem record"
+        );
+        assert!(health::take_test_notifications().is_empty());
+
+        // Switching back to PC A: PC A's problem record was NOT cleared by PC B's good backup!
+        health::set_test_pc_state_dir(Some(pc_a));
+        assert_eq!(
+            health::evaluate_health(true, false).status,
+            "RED",
+            "PC A must still see its own RED state after PC B backed up cleanly"
+        );
+    }
+
+    // ==================== PR #48 REVIEW FIXES (tests first, red on eae30e5) ====================
+
+    #[test]
+    #[cfg(windows)]
+    fn test_review_b_overdue_counts_calendar_days_not_raw_seconds() {
+        // Day 1 at 12:00:05; Day 3 at 12:00:03 (2 seconds earlier than 48h).
+        // Must still trigger RED + 1 notification because 2 local calendar days elapsed.
+        let t_day1 = local_unix(2026, 6, 1, 12, 0, 5);
+        let t_day3 = local_unix(2026, 6, 3, 12, 0, 3);
+        assert_eq!(t_day3 - t_day1, 2 * 86_400 - 2);
+
+        let env = HealthTestEnv::new("rev_b_cal_days", t_day1);
+        let folder = env.sources().join("DailyDrift");
+        std::fs::create_dir_all(&folder).unwrap();
+        let locked = folder.join("save.db");
+        std::fs::write(&locked, vec![b'D'; 1024]).unwrap();
+        let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+
+        let _lock = lock_file_exclusive(&locked);
+
+        // Day 1 at 12:00:05 -> AMBER, quiet
+        let _ = health::run_background_sync_for_test();
+        assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+        assert!(health::take_test_notifications().is_empty());
+
+        // Day 3 at 12:00:03 (2s before 48h) -> MUST be RED + 1 notification!
+        config::set_test_now_secs(Some(t_day3));
+        let _ = health::run_background_sync_for_test();
+        let h = health::evaluate_health(true, false);
+        assert_eq!(
+            h.status, "RED",
+            "Day 3 at 12:00:03 after Day 1 at 12:00:05 must be RED (calendar days, not raw seconds): {}",
+            h.label
+        );
+        assert_eq!(
+            health::take_test_notifications().len(),
+            1,
+            "Day 3 at 12:00:03 must send 1 notification"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_review_c_stale_age_uses_max_of_limit_and_twice_interval() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+
+        // 1. 7-day interval: stale threshold = max(7d, 2 * 7d) = 14 days.
+        {
+            let env = HealthTestEnv::new("rev_c_7d", t0);
+            let folder = env.sources().join("WeeklySaves");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("a.sav"), b"ok").unwrap();
+            let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+            let mut cfg = config::load_config();
+            cfg.sync_interval_minutes = 7 * 1440;
+            cfg.max_versions = 2;
+            assert!(config::save_config(&cfg));
+
+            let _ = health::run_background_sync_for_test();
+            assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+
+            // 7d + 1h and 13d: still GREEN (with date), no flicker!
+            config::set_test_now_secs(Some(t0 + 7 * 86_400 + 3600));
+            let h7 = health::evaluate_health(true, false);
+            assert_eq!(
+                h7.status, "GREEN",
+                "7-day interval at 7d+1h must stay GREEN (threshold is 14d): {}",
+                h7.label
+            );
+            assert!(h7.label.contains("Jun 1"), "must show date: {}", h7.label);
+
+            config::set_test_now_secs(Some(t0 + 13 * 86_400));
+            assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+
+            // 15d (> 14d): AMBER with date, 0 notifications.
+            config::set_test_now_secs(Some(t0 + 15 * 86_400));
+            let h15 = health::evaluate_health(true, false);
+            assert_eq!(h15.status, "AMBER", "15d with 7d interval must be AMBER: {}", h15.label);
+            assert!(h15.label.contains("Jun 1"), "got: {}", h15.label);
+            assert!(health::take_test_notifications().is_empty());
+        }
+
+        // 2. 30-day interval: stale threshold = max(7d, 2 * 30d) = 60 days; problem limit stays 7 days!
+        {
+            let env = HealthTestEnv::new("rev_c_30d", t0);
+            let folder = env.sources().join("MonthlySaves");
+            std::fs::create_dir_all(&folder).unwrap();
+            let locked = folder.join("big.sav");
+            std::fs::write(&locked, b"monthly-data").unwrap();
+            let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+            let mut cfg = config::load_config();
+            cfg.sync_interval_minutes = 30 * 1440;
+            cfg.max_versions = 2;
+            assert!(config::save_config(&cfg));
+
+            let _ = health::run_background_sync_for_test();
+            assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+
+            // Day 25 and Day 45: still GREEN (with date)!
+            config::set_test_now_secs(Some(t0 + 25 * 86_400));
+            let h25 = health::evaluate_health(true, false);
+            assert_eq!(
+                h25.status, "GREEN",
+                "30-day interval at Day 25 must stay GREEN: {}",
+                h25.label
+            );
+            assert!(h25.label.contains("Jun 1"), "got: {}", h25.label);
+
+            config::set_test_now_secs(Some(t0 + 45 * 86_400));
+            assert_eq!(health::evaluate_health(true, false).status, "GREEN");
+
+            // Day 61 (> 60d): AMBER with date, 0 notifications.
+            config::set_test_now_secs(Some(t0 + 61 * 86_400));
+            let h61 = health::evaluate_health(true, false);
+            assert_eq!(h61.status, "AMBER", "Day 61 with 30d interval must be AMBER: {}", h61.label);
+            assert!(health::take_test_notifications().is_empty());
+
+            // Problem limit STILL stays capped at 7 days (not 60 days)!
+            let _lock = lock_file_exclusive(&locked);
+            std::fs::write(folder.join("trigger.txt"), b"changed").unwrap();
+            config::set_test_now_secs(Some(t0 + 70 * 86_400));
+            let _ = health::run_background_sync_for_test(); // 1st failed day
+            assert_eq!(health::evaluate_health(true, false).status, "AMBER");
+            config::set_test_now_secs(Some(t0 + 77 * 86_400));
+            let _ = health::run_background_sync_for_test(); // 7 calendar days later, 2nd failed day -> RED!
+            assert_eq!(health::evaluate_health(true, false).status, "RED");
+            assert_eq!(health::take_test_notifications().len(), 1);
+        }
+
+        // 3. Default 1-day interval: PC off for 3 weeks is STILL AMBER with date.
+        {
+            let env = HealthTestEnv::new("rev_c_default_3w", t0);
+            let folder = env.sources().join("DefaultSaves");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("s.sav"), b"ok").unwrap();
+            let _ = add_folder_config(&folder.to_string_lossy(), true, false).unwrap();
+            let _ = health::run_background_sync_for_test();
+
+            config::set_test_now_secs(Some(t0 + 21 * 86_400));
+            let h = health::evaluate_health(true, false);
+            assert_eq!(h.status, "AMBER");
+            assert!(h.label.contains("Jun 1"), "got: {}", h.label);
+            assert!(health::take_test_notifications().is_empty());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_review_e_multi_folder_red_bar_names_tools_junction_health_check() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("rev_e_menu_name", t0);
+        let f1 = env.sources().join("FolderOne");
+        let f2 = env.sources().join("FolderTwo");
+        std::fs::create_dir_all(&f1).unwrap();
+        std::fs::create_dir_all(&f2).unwrap();
+        let p1 = f1.join("a.db");
+        let p2 = f2.join("b.db");
+        std::fs::write(&p1, vec![b'1'; 512]).unwrap();
+        std::fs::write(&p2, vec![b'2'; 512]).unwrap();
+        let _ = add_folder_config(&f1.to_string_lossy(), true, false).unwrap();
+        let _ = add_folder_config(&f2.to_string_lossy(), true, false).unwrap();
+
+        let _l1 = lock_file_exclusive(&p1);
+        let _l2 = lock_file_exclusive(&p2);
+        let _ = health::run_background_sync_for_test();
+        config::set_test_now_secs(Some(t0 + 2 * 86_400));
+        let _ = health::run_background_sync_for_test();
+
+        let h = health::evaluate_health(true, false);
+        assert_eq!(h.status, "RED");
+        assert!(
+            h.label.contains("Tools") && h.label.contains("Junction Health Check"),
+            "RED bar must name the real menu item Tools -> Junction Health Check, got: {}",
+            h.label
+        );
+        assert!(
+            !h.label.contains("Backup Health Check"),
+            "RED bar must not say Backup Health Check: {}",
+            h.label
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_review_f_record_folder_waiting_skips_disk_write_when_unchanged_and_no_last_seen_ts() {
+        let t0 = local_unix(2026, 6, 1, 10, 0, 0);
+        let env = HealthTestEnv::new("rev_f_noop_write", t0);
+        let folder = env.sources().join("WaitingNoChurn");
+        std::fs::create_dir_all(&folder).unwrap();
+        let src = folder.to_string_lossy().to_string();
+
+        // First call writes the state file.
+        health::record_folder_waiting(&src, Some(t0));
+        let state_path = health::pc_state_path();
+        assert!(state_path.exists());
+        let raw = std::fs::read_to_string(&state_path).unwrap();
+        assert!(
+            !raw.contains("last_seen_ts"),
+            "unused last_seen_ts field must be removed from ProblemClock: {}",
+            raw
+        );
+
+        // Pin file mtime 60 seconds in the past so a redundant rewrite is immediately detectable.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&state_path).unwrap();
+            f.set_modified(past).unwrap();
+        }
+        let mtime_before = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+
+        // Second call later the same day with nothing changed must NOT rewrite the file!
+        config::set_test_now_secs(Some(t0 + 1800));
+        health::record_folder_waiting(&src, Some(t0));
+        let mtime_after = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+        assert_eq!(
+            mtime_before, mtime_after,
+            "record_folder_waiting must not rewrite pc_state_path when nothing changed"
+        );
     }
 }

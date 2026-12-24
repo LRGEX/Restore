@@ -123,6 +123,28 @@ function Need-OneOfEverything {
     "one lr ($($commands[0].Source)), one backup folder, one schedule, one right-click entry"
 }
 
+# Pause the Windows scheduled task while taking approved screenshots so a background
+# sync cannot fire mid-capture and turn the green bar amber. Always re-enables in finally.
+function With-SchedulePaused([scriptblock]$body) {
+    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $wasEnabled = $task -and ($task.State -ne 'Disabled')
+    if ($wasEnabled) {
+        Disable-ScheduledTask -TaskName $taskName | Out-Null
+        for ($i = 0; $i -lt 60; $i++) {
+            $st = (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue).State
+            if ($st -ne 'Running') { break }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    try {
+        & $body
+    } finally {
+        if ($wasEnabled) {
+            Enable-ScheduledTask -TaskName $taskName | Out-Null
+        }
+    }
+}
+
 . "$PSScriptRoot\window.ps1"
 
 # ==================== THE PUBLIC VERSION, AS THE CUSTOMER HAS IT TODAY ====================
@@ -679,39 +701,42 @@ Test 'The window opens, stays open, and closes with the X' {
 }
 
 Test 'Every part of the window looks as approved' {
-    # Remove any Before restore entries left by earlier restore tests so the approved pictures
-    # stay unchanged (no orange dots when nothing is kept).
-    foreach ($f in $protected) {
-        foreach ($v in @((Json versions $f).versions | Where-Object { $_.is_before_restore })) {
-            Good versions delete $f $v.id --yes | Out-Null
+    With-SchedulePaused {
+        # Remove any Before restore entries left by earlier restore tests so the approved pictures
+        # stay unchanged (no orange dots when nothing is kept).
+        foreach ($f in $protected) {
+            foreach ($v in @((Json versions $f).versions | Where-Object { $_.is_before_restore })) {
+                Good versions delete $f $v.id --yes | Out-Null
+            }
         }
+        # Always the same time in the green bar (today at 12:00 PM, so no date is added and it is fresh)
+        $status = "$cloud\.lrgex\sync-status.json"
+        Good sync | Out-Null
+        Remove-Item "$env:LOCALAPPDATA\LRGEX\Restore\problem-state-*.json" -ErrorAction SilentlyContinue
+        $now = Get-Content $status -Raw | ConvertFrom-Json
+        $now.last_sync = "$(Get-Date -Format 'yyyy-MM-dd') 12:00:00 PM"
+        $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
+        try {
+            Open-Window
+            Look 'main'
+            Press 'Tools'; Look 'tools'
+            Press 'Find Game Saves...'
+            Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
+            Look 'games'
+            Press 'Cancel'
+            Press 'About'; Look 'about'; Press 'OK'
+            Press-Tool 'Set Sync Interval...'; Look 'question'; Press 'Cancel'
+            Press 'Versions' -row 'Saves'; Look 'versions' '^v\d+\.\d+\.\d+$|^\d{4}-\d\d-\d\d '; Press 'Close'
+            Press 'Saves'; Look 'selected'; Press 'Saves'
+            # Minimized and back, five times: nothing may stay unpainted
+            foreach ($i in 1..5) {
+                foreach ($how in 6, 9) { [Win]::ShowWindow($script:window, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
+            }
+            Show-InFront
+            Look 'main'
+            Need-Looks 8
+        } finally { Close-Window; $script:looks.Clear() }
     }
-    # Always the same time in the green bar
-    $status = "$cloud\.lrgex\sync-status.json"
-    Good sync | Out-Null
-    $now = Get-Content $status -Raw | ConvertFrom-Json
-    $now.last_sync = '2026-01-01 12:00:00 PM'
-    $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
-    try {
-        Open-Window
-        Look 'main'
-        Press 'Tools'; Look 'tools'
-        Press 'Find Game Saves...'
-        Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
-        Look 'games'
-        Press 'Cancel'
-        Press 'About'; Look 'about'; Press 'OK'
-        Press-Tool 'Set Sync Interval...'; Look 'question'; Press 'Cancel'
-        Press 'Versions' -row 'Saves'; Look 'versions' '^v\d+\.\d+\.\d+$|^\d{4}-\d\d-\d\d '; Press 'Close'
-        Press 'Saves'; Look 'selected'; Press 'Saves'
-        # Minimized and back, five times: nothing may stay unpainted
-        foreach ($i in 1..5) {
-            foreach ($how in 6, 9) { [Win]::ShowWindow($script:window, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
-        }
-        Show-InFront
-        Look 'main'
-        Need-Looks 8
-    } finally { Close-Window; $script:looks.Clear() }
 }
 
 Test 'Buttons: protect, switch, restore, stop protecting' {
@@ -803,6 +828,7 @@ Test 'Buttons: the older versions of a folder' {
 }
 
 Test 'Restore keeps new files, shows Before restore with Delete, works for games and SQLite' {
+    With-SchedulePaused {
     $before = Get-Protected
     $appDir = "$data\ProgramNotes"
     $gameDir = "$data\Saved Games\RobotKeepGame"
@@ -825,9 +851,10 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
             }
         }
 
-        # Pin status bar timestamp for deterministic picture comparison.
+        # Pin status bar timestamp for deterministic picture comparison (today at 12:00 PM).
+        Remove-Item "$env:LOCALAPPDATA\LRGEX\Restore\problem-state-*.json" -ErrorAction SilentlyContinue
         $now = Get-Content $status -Raw | ConvertFrom-Json
-        $now.last_sync = '2026-01-01 12:00:00 PM'
+        $now.last_sync = "$(Get-Date -Format 'yyyy-MM-dd') 12:00:00 PM"
         $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
 
         Open-Window
@@ -946,6 +973,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
     }
     Need ((Get-Protected) -eq $before) 'The list is different afterwards'
     'kept new files, orange dot, Versions Delete, game replace, and SQLite WAL all worked'
+    }
 }
 
 Test 'Tools: every line of the menu' {
@@ -1096,6 +1124,123 @@ Test 'First setup finds the backup folder below a picked parent folder' {
     }
 }
 
+Test 'Locked file across two days turns red and Windows receives one notification' {
+    $lockDir = "$data\LockedBackupTest"
+    $busyFile = "$lockDir\busy.db"
+    $zeroFile = "$lockDir\empty.lock"
+    $stateDir = "$env:LOCALAPPDATA\LRGEX\Restore"
+    $aumidKey = 'HKCU:\Software\Classes\AppUserModelId\LRGEX.Restore'
+    $protoKey = 'HKCU:\Software\Classes\lrgex-restore'
+    $lockBusy = $null
+    $lockZero = $null
+    $wpnCopy = "$work\wpn-check"
+    try {
+        New-Item -ItemType Directory $lockDir -Force | Out-Null
+        New-RandomFile "$lockDir\ok.txt" 1KB
+        New-RandomFile $busyFile 2KB
+        [IO.File]::WriteAllBytes($zeroFile, [byte[]]@())
+        Good add $lockDir --no-sync | Out-Null
+
+        # Exclusively lock both a real 2 KB file and a 0-byte lockfile.
+        $lockBusy = [IO.File]::Open($busyFile, 'Open', 'ReadWrite', 'None')
+        $lockZero = [IO.File]::Open($zeroFile, 'Open', 'ReadWrite', 'None')
+
+        # Day 1 real -sync run: AMBER (will try again), NOT green, NOT red, NO notification.
+        Remove-Item $lastRun -ErrorAction SilentlyContinue
+        Start-Process "$cloud\$exeName" -ArgumentList '-sync' -Wait
+        $st1 = Json status
+        Need ($st1.health_status -eq 'AMBER') "Day 1 locked file must be AMBER, got $($st1.health_status): $($st1.health_label)"
+        $prob1 = @($st1.problem_folders | Where-Object { $_.name -eq 'LockedBackupTest' })
+        Need ($prob1.Count -eq 1) "Expected 1 problem folder on Day 1, got $($prob1.Count)"
+        Need ($prob1[0].skipped_names -contains 'busy.db') "Expected busy.db in skipped_names: $($prob1[0].skipped_names -join ', ')"
+        Need ($prob1[0].skipped_names -notcontains 'empty.lock') "0-byte empty.lock must never be counted as a problem"
+
+        # Age the real per-PC state file back by 3 days to simulate Day 2 after the 2-day limit.
+        $stateFiles = @(Get-ChildItem "$stateDir\problem-state-*.json" -ErrorAction SilentlyContinue)
+        Need ($stateFiles.Count -ge 1) "No per-PC problem-state file found in $stateDir"
+        $stateFile = $stateFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        $stateObj = Get-Content $stateFile.FullName -Raw | ConvertFrom-Json
+        $threeDaysAgoDay = (Get-Date).AddDays(-3).ToString('yyyy-MM-dd')
+        foreach ($prop in $stateObj.folders.PSObject.Properties) {
+            if ($prop.Value.name -eq 'LockedBackupTest') {
+                foreach ($itemProp in $prop.Value.skipped_items.PSObject.Properties) {
+                    $itemProp.Value.clock.first_seen_ts = [long]$itemProp.Value.clock.first_seen_ts - (3 * 86400)
+                    $itemProp.Value.clock.days = @($threeDaysAgoDay)
+                }
+            }
+        }
+        $stateObj | ConvertTo-Json -Depth 10 | Set-Content $stateFile.FullName -Encoding utf8NoBOM
+
+        # Day 2 (after limit) real -sync run while window is closed -> RED + ONE Windows notification!
+        Remove-Item $lastRun -ErrorAction SilentlyContinue
+        Start-Process "$cloud\$exeName" -ArgumentList '-sync' -Wait
+        $st2 = Json status
+        Need ($st2.health_status -eq 'RED') "Day 2 locked file must be RED, got $($st2.health_status): $($st2.health_label)"
+        Need ($st2.health_label -like '*LockedBackupTest*' -and $st2.health_label -like '*busy.db*') "RED label must name folder and file: $($st2.health_label)"
+
+        # Verify HKCU notification registration (name, icon, and protocol click handler).
+        Need (Test-Path $aumidKey) "AUMID registry key missing: $aumidKey"
+        $aumidProps = Get-ItemProperty $aumidKey
+        Need ($aumidProps.DisplayName -eq 'LRGEX Restore') "AUMID DisplayName was '$($aumidProps.DisplayName)'"
+        Need ($aumidProps.IconUri -and (Test-Path $aumidProps.IconUri)) "AUMID IconUri missing on disk: $($aumidProps.IconUri)"
+        Need (Test-Path "$protoKey\shell\open\command") "Protocol handler key missing: $protoKey"
+        $protoCmd = (Get-ItemProperty "$protoKey\shell\open\command").'(default)'
+        Need ($protoCmd -like "*$cloud\$exeName*") "Protocol handler points to '$protoCmd'"
+
+        # Prove Windows itself received the notification by reading Windows' own wpndatabase.db.
+        $wpnSrc = "$env:LOCALAPPDATA\Microsoft\Windows\Notifications\wpndatabase.db"
+        Need (Test-Path $wpnSrc) "Windows notification database not found at $wpnSrc"
+        # Give WpnUserService a short moment to flush the delivered toast to wpndatabase.
+        $wpnProof = $null
+        for ($try = 0; $try -lt 10 -and -not $wpnProof; $try++) {
+            Start-Sleep -Milliseconds 500
+            Remove-Item $wpnCopy -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory $wpnCopy -Force | Out-Null
+            foreach ($suffix in '', '-wal', '-shm') {
+                $srcFile = "$wpnSrc$suffix"
+                if (Test-Path $srcFile) {
+                    $inStream = [IO.File]::Open($srcFile, 'Open', 'Read', 'ReadWrite')
+                    try {
+                        $outStream = [IO.File]::Create("$wpnCopy\wpndatabase.db$suffix")
+                        try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+                    } finally { $inStream.Dispose() }
+                }
+            }
+            $py = 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); rows = c.execute("SELECT h.PrimaryId, n.Payload FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE h.PrimaryId = ?", ("LRGEX.Restore",)).fetchall(); c.close(); print("\n".join((r[1].decode("utf-8", "ignore") if isinstance(r[1], (bytes, bytearray)) else str(r[1])) for r in rows))'
+            $payloads = (& python -c $py "$wpnCopy\wpndatabase.db") -join "`n"
+            if ($payloads -like '*LockedBackupTest*' -and $payloads -like '*busy.db*' -and $payloads -like '*lrgex-restore:open*') {
+                $wpnProof = $payloads
+            }
+        }
+        Need ([bool]$wpnProof) "Windows wpndatabase.db did not record LRGEX.Restore toast for LockedBackupTest/busy.db"
+
+        # Clicking the notification (protocol activation) after -sync exited opens the window.
+        Start-Process 'lrgex-restore:open'
+        $script:app = Wait-For { Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) | Where-Object Path -eq "$cloud\$exeName" } 'Protocol click did not open LRGEX Restore' 30
+        Use-OpenWindow
+        Need (@(Get-Shown).Name -like '*LockedBackupTest*') 'Window health bar does not show LockedBackupTest problem'
+        Close-Window
+
+        # Unlock and sync -> problem clears cleanly to GREEN.
+        $lockBusy.Dispose(); $lockBusy = $null
+        $lockZero.Dispose(); $lockZero = $null
+        Remove-Item $lastRun -ErrorAction SilentlyContinue
+        Start-Process "$cloud\$exeName" -ArgumentList '-sync' -Wait
+        $st3 = Json status
+        Need ($st3.health_status -eq 'GREEN') "After unlock, health must return to GREEN, got $($st3.health_status): $($st3.health_label)"
+        'Day 1 AMBER, Day 2 RED, Windows wpndatabase.db recorded LRGEX.Restore toast, protocol click opened window, unlock restored GREEN'
+    } finally {
+        if ($lockBusy) { $lockBusy.Dispose() }
+        if ($lockZero) { $lockZero.Dispose() }
+        Close-Window
+        Remove-Item $wpnCopy -Recurse -Force -ErrorAction SilentlyContinue
+        if ((Get-Protected) -like "*$lockDir*") {
+            Good remove $lockDir --delete-backup --yes | Out-Null
+        }
+        Remove-Item $lockDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Test 'A backup folder of a newer version is never changed' {
     $good = [IO.File]::ReadAllText($list)
     $newer = $good -replace '"Format": \d+', '"Format": 99'
@@ -1127,7 +1272,9 @@ Test 'Uninstall keeps every file and backup' {
     Need-Same $files (Get-Files $data) 'the files'
     Need-Same $backups (Get-Backups) 'the backups'
     Need (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -notcontains $userApp) 'The old PATH entry is still there'
-    'the program is gone, everything of the customer is still there'
+    Need (-not (Test-Path 'HKCU:\Software\Classes\AppUserModelId\LRGEX.Restore')) 'Notification AUMID registry key was not removed on uninstall'
+    Need (-not (Test-Path 'HKCU:\Software\Classes\lrgex-restore')) 'Notification protocol registry key was not removed on uninstall'
+    'the program is gone, everything of the customer is still there, notification keys removed'
 }
 
 Test 'Without the installer: the window adds lr by itself' {

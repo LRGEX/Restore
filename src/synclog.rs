@@ -11,8 +11,9 @@ pub fn log_path() -> PathBuf {
 }
 
 pub fn timestamp() -> String {
-    use chrono::Local;
-    Local::now().format("%Y-%m-%d %I:%M:%S %p").to_string()
+    crate::config::now_local_datetime()
+        .format("%Y-%m-%d %I:%M:%S %p")
+        .to_string()
 }
 
 pub fn write(msg: &str) {

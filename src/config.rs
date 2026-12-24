@@ -340,6 +340,33 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Local `DateTime` for a Unix epoch second timestamp.
+pub fn local_datetime_for_unix(ts: u64) -> chrono::DateTime<chrono::Local> {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_opt(ts as i64, 0)
+        .earliest()
+        .unwrap_or_else(Local::now)
+}
+
+/// Current local `DateTime`, respecting `TEST_NOW_SECS` in unit tests.
+pub fn now_local_datetime() -> chrono::DateTime<chrono::Local> {
+    local_datetime_for_unix(now_unix_secs())
+}
+
+/// Local calendar date `"YYYY-MM-DD"` for a Unix timestamp.
+pub fn local_date_string(ts: u64) -> String {
+    local_datetime_for_unix(ts).format("%Y-%m-%d").to_string()
+}
+
+/// Stable short hash of the active home directory path (case-insensitive),
+/// used to isolate per-PC local state files across multiple homes on the same PC.
+pub fn active_home_hash() -> String {
+    let dir = script_dir().to_string_lossy().to_ascii_lowercase();
+    let trimmed = dir.trim_end_matches(['\\', '/']);
+    fnv1a_hex(trimmed)
+}
+
 /// Record or normalize `waiting_since` for a waiting junction.
 /// - `None` -> stamps `now`.
 /// - `Some(ts)` with `ts > now` (system clock jumped backwards) -> clamps to `now`
@@ -860,12 +887,14 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                     ));
                     j.source_path = long_path;
                     j.waiting_since = None;
+                    crate::health::clear_folder_waiting(&j.source_path);
                     needs_save = true;
                 } else {
                     j.source_path = expanded_raw;
                     if record_waiting_since(&mut j.waiting_since, now) {
                         needs_save = true;
                     }
+                    crate::health::record_folder_waiting(&j.source_path, j.waiting_since);
                     deferred_short_raw[idx] = Some(raw_on_disk);
                     continue;
                 }
@@ -906,8 +935,10 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                 if rekey_backup(&j.source_path, &healed) {
                     crate::synclog::write(&format!(
                         "  [HEAL-DRIVE] {} -> {}", j.source_path, healed));
+                    let old_waiting_path = j.source_path.clone();
                     j.source_path = healed;
                     j.waiting_since = None;
+                    crate::health::clear_folder_waiting(&old_waiting_path);
                     needs_save = true;
                 } else {
                     crate::synclog::write(&format!(
@@ -916,6 +947,7 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
                     if record_waiting_since(&mut j.waiting_since, now) {
                         needs_save = true;
                     }
+                    crate::health::record_folder_waiting(&j.source_path, j.waiting_since);
                     heal_failed = true;
                 }
             }
@@ -926,6 +958,7 @@ fn load_config_from_result(path: &Path) -> Result<Config, String> {
             && pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_none()
         {
             j.waiting_since = None;
+            crate::health::clear_folder_waiting(&j.source_path);
             needs_save = true;
         }
     }

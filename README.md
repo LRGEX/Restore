@@ -74,7 +74,8 @@ Hours of progress and years of customization disappear because Windows doesn't p
 - **Configurable sync interval** — 1 minute or more, your choice
 - **Exclusions** — skip app-locked subfolders that cause false errors
 - **Export/Import** — move your folder list to a new PC
-- **Health lamp** — live status: green (safe), amber (syncing), red (problem)
+- **Health lamp** — live status: green (safe), amber (syncing or retrying), red (needs attention)
+- **Windows notifications** — background backups tell you once if a folder has a real problem across multiple days, and clicking the notification opens LRGEX Restore
 - **Auto-update** — the app checks for new versions and updates itself
 - **Command line** — do the same from a terminal or a script with `lr`
 
@@ -128,6 +129,8 @@ Your folders are now backed up automatically on your sync schedule.
 ---
 
 ## Restore after a format
+
+> **Before you format:** wait until your cloud drive has finished uploading your backup folder. Backups are not encrypted, so anyone with access to your cloud folder can read them.
 
 1. Reinstall your cloud service and let it download
 2. Open `LRGEXRestore.exe` from your home folder

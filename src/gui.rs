@@ -1509,9 +1509,20 @@ pub fn run() -> Option<std::path::PathBuf> {
                 };
                 let src_status = if item.source_exists { "source OK" } else { "source MISSING" };
                 let stale = if item.stale { " \u{26a0} STALE" } else { "" };
-                details.push_str(&format!("\n  {} \u{2014} {:.1} MB, {}, {}{}", item.name, size_mb, age_str, src_status, stale));
+                let problem = match &item.problem_reason {
+                    Some(reason) => format!(" \u{2014} \u{26a0} {}", reason),
+                    None => String::new(),
+                };
+                details.push_str(&format!(
+                    "\n  {} \u{2014} {:.1} MB, {}, {}{}{}",
+                    item.name, size_mb, age_str, src_status, stale, problem
+                ));
             } else {
-                details.push_str(&format!("\n  {} \u{2014} NO BACKUP", item.name));
+                let problem = match &item.problem_reason {
+                    Some(reason) => format!(" \u{2014} \u{26a0} {}", reason),
+                    None => String::new(),
+                };
+                details.push_str(&format!("\n  {} \u{2014} NO BACKUP{}", item.name, problem));
             }
         }
         rfd::MessageDialog::new()
@@ -2239,8 +2250,10 @@ pub fn run() -> Option<std::path::PathBuf> {
                         let _ = std::fs::remove_file(config::data_dir().join("home"));
                         let _ = std::fs::remove_file(config::script_dir().join(".lrgex-home"));
                         config::clear_canonical_home();
+                        crate::notify::unregister_notification_registration();
+                        crate::health::remove_pc_state_file();
                         let bat_path = std::env::temp_dir().join("lrgex-cleanup.bat");
-                        let bat = "@echo off\r\nping 127.0.0.1 -n 3 > nul\r\nschtasks /Delete /TN \"LRGEX-Restore-Rust\" /F >nul 2>&1\r\nreg delete \"HKCU\\Software\\Classes\\Directory\\shell\\LRGEXRestore\" /f >nul 2>&1\r\ndel \"%~f0\"\r\n";
+                        let bat = "@echo off\r\nping 127.0.0.1 -n 3 > nul\r\nschtasks /Delete /TN \"LRGEX-Restore-Rust\" /F >nul 2>&1\r\nreg delete \"HKCU\\Software\\Classes\\Directory\\shell\\LRGEXRestore\" /f >nul 2>&1\r\nreg delete \"HKCU\\Software\\Classes\\AppUserModelId\\LRGEX.Restore\" /f >nul 2>&1\r\nreg delete \"HKCU\\Software\\Classes\\lrgex-restore\" /f >nul 2>&1\r\ndel \"%~f0\"\r\n";
                         let _ = std::fs::write(&bat_path, bat);
                         rfd::MessageDialog::new()
                             .set_title("Unlinked")

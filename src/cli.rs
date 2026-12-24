@@ -34,6 +34,10 @@ pub fn is_cli_invocation(args: &[String]) -> bool {
     if args.len() <= 1 {
         return false;
     }
+    // Windows toast notification click invokes `"LRGEXRestore.exe" "lrgex-restore:open"`.
+    if args.len() == 2 && args[1].to_ascii_lowercase().starts_with("lrgex-restore:") {
+        return false;
+    }
     let mut i = 1;
     let mut has_legacy = false;
     while i < args.len() {
@@ -2586,10 +2590,24 @@ fn cmd_status(json: bool) -> i32 {
         }
     }
 
+    if !st.problem_folders.is_empty() {
+        out.push_str(&format!(
+            "Folder problems ({}):\n",
+            st.problem_folders.len()
+        ));
+        for p in &st.problem_folders {
+            let tag = if p.overdue { "needs attention" } else { "retrying" };
+            out.push_str(&format!(
+                "  - {} [{}] — {} ({})\n",
+                p.name, tag, p.reason, p.path
+            ));
+        }
+    }
+
     if !st.waiting_folders.is_empty() {
         out.push_str("Waiting (not backed up — cloud drive is locking the backup):\n");
         for w in &st.waiting_folders {
-            let overdue_tag = if w.overdue { ", overdue >=24h" } else { "" };
+            let overdue_tag = if w.overdue { ", overdue" } else { "" };
             out.push_str(&format!(
                 "  - {} ({}{}) — {}\n",
                 w.name,

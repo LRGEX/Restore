@@ -142,13 +142,17 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then begin
     RemoveAppFromPath();
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\AppUserModelId\LRGEX.Restore');
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\lrgex-restore');
     BroadcastEnvironmentChange();
   end;
 end;
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
-; The list of games that the app downloaded
+; The list of games that the app downloaded, notification icon, and per-PC health state
 Type: files; Name: "{localappdata}\LRGEX\Restore\games-list.zst"
+Type: files; Name: "{localappdata}\LRGEX\Restore\app-icon.png"
+Type: files; Name: "{localappdata}\LRGEX\Restore\problem-state-*.json"
 Type: dirifempty; Name: "{localappdata}\LRGEX\Restore"
 Type: dirifempty; Name: "{localappdata}\LRGEX"

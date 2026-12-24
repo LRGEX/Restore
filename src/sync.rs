@@ -242,6 +242,8 @@ pub struct FileEnt {
     pub path: PathBuf,
     pub rel: PathBuf,
     pub size: u64,
+    /// True when `DirEntry::metadata()` succeeded so `size == 0` truly means an empty file.
+    pub size_known: bool,
     /// Real modification time, clamped to FAT32's floor (1980-01-01) so
     /// restores onto FAT32/SD cards can set it. 0 = unknown (legacy walk).
     pub mtime: u64,
@@ -250,6 +252,59 @@ pub struct FileEnt {
     /// Windows attributes masked to `PRESERVED_ATTRS` (`None` = unknown/unset).
     /// Stored in PAX `LRGEX.fileattr`.
     pub attrs: Option<u32>,
+}
+
+/// A file skipped during backup or change detection (locked, unreadable, or changing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedFile {
+    pub rel_path: String,
+    /// `Some(0)` = truly 0-byte empty file (e.g. lockfile/socket — never counts as a problem).
+    /// `Some(n)` with `n > 0` or `None` (metadata unreadable) = counts as a problem.
+    pub size: Option<u64>,
+}
+
+impl SkippedFile {
+    pub fn is_empty_file(&self) -> bool {
+        self.size == Some(0)
+    }
+}
+
+pub struct WalkResult {
+    pub files: Vec<FileEnt>,
+    pub dirs: Vec<DirEnt>,
+    pub total_bytes: u64,
+    pub file_count: usize,
+    /// Relative paths of unreadable subfolders or entries whose `file_type()` /
+    /// directory read failed (excluded items are never included).
+    pub unreadable_entries: Vec<String>,
+}
+
+/// Detailed result of backing up one folder to the cloud store.
+#[derive(Debug, Clone)]
+pub struct SyncPairOutcome {
+    /// True when no fatal error prevented backup (or the folder was already up to date).
+    /// Check `has_incomplete_items()` to know whether any non-empty file or subfolder was left out.
+    pub ok: bool,
+    pub message: String,
+    /// Every file skipped during compression or change detection (including 0-byte files).
+    pub skipped_files: Vec<SkippedFile>,
+    /// Unreadable subfolders or directory entries encountered while walking the folder.
+    pub unreadable_entries: Vec<String>,
+}
+
+impl SyncPairOutcome {
+    pub fn non_empty_skipped(&self) -> Vec<String> {
+        self.skipped_files
+            .iter()
+            .filter(|s| !s.is_empty_file())
+            .map(|s| s.rel_path.clone())
+            .collect()
+    }
+
+    pub fn has_incomplete_items(&self) -> bool {
+        !self.unreadable_entries.is_empty()
+            || self.skipped_files.iter().any(|s| !s.is_empty_file())
+    }
 }
 
 pub struct DirEnt {
@@ -375,7 +430,7 @@ fn read_pax_meta<R: Read>(entry: &mut tar::Entry<'_, R>) -> (u64, Option<u32>) {
 pub fn walk_tree_with_dirs(
     base: &Path,
     excluded: &[String],
-) -> Option<(Vec<FileEnt>, Vec<DirEnt>, u64, usize)> {
+) -> Option<WalkResult> {
     if std::fs::read_dir(&win32_fs_path(base)).is_err() {
         crate::synclog::write(&format!(
             "[WALK-FAIL] source unreadable — backup ABORTED: {}",
@@ -387,19 +442,39 @@ pub fn walk_tree_with_dirs(
     let mut dirs: Vec<DirEnt> = Vec::with_capacity(256);
     let mut total = 0u64;
     let mut failed_dirs: Vec<String> = Vec::new();
+    let mut unreadable_entries: Vec<String> = Vec::new();
     // Track (clean_abs_dir, rel_dir) explicitly so `\\?\` prefixing for long paths
     // never breaks `strip_prefix` or leaks an absolute path into the tar stream.
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(base.to_path_buf(), PathBuf::new())];
     while let Some((current_abs, current_rel)) = stack.pop() {
         let entries = match std::fs::read_dir(&win32_fs_path(&current_abs)) {
             Ok(e) => e,
-            Err(_) => {
-                failed_dirs.push(current_abs.to_string_lossy().to_string());
+            Err(err) => {
+                failed_dirs.push(format!("{} ({})", current_abs.display(), err));
+                let rel_label = if current_rel.as_os_str().is_empty() {
+                    current_abs.to_string_lossy().to_string()
+                } else {
+                    current_rel.to_string_lossy().to_string()
+                };
+                unreadable_entries.push(rel_label);
                 continue;
             }
         };
         let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(err) => {
+                    let loc = if current_rel.as_os_str().is_empty() {
+                        "(root)".to_string()
+                    } else {
+                        current_rel.to_string_lossy().to_string()
+                    };
+                    failed_dirs.push(format!("{} (unreadable entry: {})", current_abs.display(), err));
+                    unreadable_entries.push(format!("{} (unreadable entry)", loc));
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let name_s = name.to_string_lossy();
             if is_migrate_stage_name(&name_s) {
@@ -409,16 +484,20 @@ pub fn walk_tree_with_dirs(
                 continue;
             }
 
+            let path = current_abs.join(&name);
+            let rel = current_rel.join(&name);
             let ft = match entry.file_type() {
                 Ok(t) => t,
-                Err(_) => continue,
+                Err(err) => {
+                    failed_dirs.push(format!("{} (file_type failed: {})", path.display(), err));
+                    unreadable_entries.push(rel.to_string_lossy().to_string());
+                    continue;
+                }
             };
             if ft.is_symlink() {
                 continue;
             }
 
-            let path = current_abs.join(&name);
-            let rel = current_rel.join(&name);
             let meta_opt = entry.metadata().ok();
             let snap = meta_opt
                 .as_ref()
@@ -435,12 +514,14 @@ pub fn walk_tree_with_dirs(
                 });
                 subdirs.push((path, rel));
             } else {
+                let size_known = meta_opt.is_some();
                 let size = meta_opt.as_ref().map(|m| m.len()).unwrap_or(0);
                 total += size;
                 files.push(FileEnt {
                     path,
                     rel,
                     size,
+                    size_known,
                     mtime: snap.mtime,
                     ctime: snap.ctime,
                     attrs: snap.attrs,
@@ -452,7 +533,7 @@ pub fn walk_tree_with_dirs(
         }
     }
     if !failed_dirs.is_empty() {
-        let mut msg = String::from("[WALK-WARN] unreadable subfolders EXCLUDED from backup:");
+        let mut msg = String::from("[WALK-WARN] unreadable subfolders/entries EXCLUDED from backup:");
         for d in failed_dirs.iter().take(20) {
             msg.push_str(&format!("\n  {}", d));
         }
@@ -461,13 +542,19 @@ pub fn walk_tree_with_dirs(
         }
         crate::synclog::write(&msg);
     }
-    let count = files.len();
-    Some((files, dirs, total, count))
+    let file_count = files.len();
+    Some(WalkResult {
+        files,
+        dirs,
+        total_bytes: total,
+        file_count,
+        unreadable_entries,
+    })
 }
 
 /// File-only view over `walk_tree_with_dirs` for callers that only need file stats/entries.
 pub fn walk_tree(base: &Path, excluded: &[String]) -> Option<(Vec<FileEnt>, u64, usize)> {
-    walk_tree_with_dirs(base, excluded).map(|(files, _dirs, total, count)| (files, total, count))
+    walk_tree_with_dirs(base, excluded).map(|w| (w.files, w.total_bytes, w.file_count))
 }
 
 /// Exact header construction for tar 0.4 (deterministic: uid/gid zeroed, 0o644).
@@ -804,6 +891,7 @@ mod tests {
             path: path.to_path_buf(),
             rel: path.strip_prefix(base).unwrap().to_path_buf(),
             size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            size_known: meta.is_some(),
             mtime: snap.mtime,
             ctime: snap.ctime,
             attrs: snap.attrs,
@@ -883,7 +971,7 @@ mod tests {
             );
         }
         let files2 = vec![ent(&f, &dir)];
-        let (changed, _) = detect_change(&stored, &files2, None);
+        let (changed, _, _) = detect_change(&stored, &files2, None);
         assert!(changed, "Same-size content edit MUST be detected");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -903,7 +991,7 @@ mod tests {
 
         // Nothing changed — same files re-hashed
         let files2 = vec![ent(&f, &dir)];
-        let (changed, _) = detect_change(&stored, &files2, None);
+        let (changed, _, _) = detect_change(&stored, &files2, None);
         assert!(!changed, "Identical content must NOT trigger a backup");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -922,7 +1010,7 @@ mod tests {
         let stored = compute_manifest(&[ent(&f1, &dir)], None);
 
         std::fs::write(&f2, b"two").unwrap();
-        let (changed, _) = detect_change(&stored, &[ent(&f1, &dir), ent(&f2, &dir)], None);
+        let (changed, _, _) = detect_change(&stored, &[ent(&f1, &dir), ent(&f2, &dir)], None);
         assert!(changed, "Added file must be detected");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -946,7 +1034,7 @@ mod tests {
         // (a) heal: stored h=0, readable now => changed
         let mut stored = compute_manifest(&[ent(&f, &dir)], None);
         stored[0].h = 0;
-        let (changed, _) = detect_change(&stored, &[ent(&f, &dir)], None);
+        let (changed, _, _) = detect_change(&stored, &[ent(&f, &dir)], None);
         assert!(changed, "stored-unknown + readable-now must HEAL (re-backup)");
 
         // (b) locked now: stored real hash (recorded BEFORE the lock), current
@@ -960,7 +1048,7 @@ mod tests {
                 .read(true).share_mode(0) // exclusive — nobody else can open it
                 .open(&f).expect("open exclusive");
             let current_files = vec![ent(&f, &dir)];
-            let (changed2, _) = detect_change(&stored2, &current_files, None);
+            let (changed2, _, _) = detect_change(&stored2, &current_files, None);
             assert!(!changed2, "currently-locked file (same size) must NOT loop re-backups");
         }
 
@@ -1310,10 +1398,10 @@ pub fn compress_folder(
     source: &Path,
     dest: &Path,
     excluded: &[String],
-    prewalked: Option<(Vec<FileEnt>, Vec<DirEnt>, u64, usize)>,
+    prewalked: Option<WalkResult>,
 ) -> (bool, Vec<String>) {
     let (ok, skipped, _written) = compress_folder_with_summary(source, dest, excluded, prewalked);
-    (ok, skipped)
+    (ok, skipped.into_iter().map(|s| s.rel_path).collect())
 }
 
 /// Same as `compress_folder`, also returning the exact ordered list of `(is_dir, byte_size)`
@@ -1322,8 +1410,8 @@ fn compress_folder_with_summary(
     source: &Path,
     dest: &Path,
     excluded: &[String],
-    prewalked: Option<(Vec<FileEnt>, Vec<DirEnt>, u64, usize)>,
-) -> (bool, Vec<String>, Vec<(bool, u64)>) {
+    prewalked: Option<WalkResult>,
+) -> (bool, Vec<SkippedFile>, Vec<(bool, u64)>) {
     crate::synclog::clear_status(); // start clean — clear any stale status from a previous run
     let t_all = std::time::Instant::now();
     let label = source.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -1331,13 +1419,15 @@ fn compress_folder_with_summary(
     progress.set_phase(0); // walk
 
     let t_walk = std::time::Instant::now();
-    let (files, dirs, total_bytes, count) = match prewalked {
+    let walked = match prewalked {
         Some(w) => w,
         None => match walk_tree_with_dirs(source, excluded) {
             Some(w) => w,
             None => { progress.finish(4); return (false, vec![], vec![]); } // M-1: stop set, no writer leaked
         },
     };
+    let (files, dirs, total_bytes, count) =
+        (walked.files, walked.dirs, walked.total_bytes, walked.file_count);
     let walk = t_walk.elapsed();
     progress.set_totals(count, total_bytes);
     progress.set_phase(1); // compress
@@ -1347,9 +1437,9 @@ fn compress_folder_with_summary(
 
     let t_append = std::time::Instant::now();
     let mut skip_big_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut skipped_big: Vec<String> = Vec::new();
+    let mut skipped_big: Vec<SkippedFile> = Vec::new();
     let final_ok;
-    let mut final_skipped: Vec<String> = Vec::new();
+    let mut final_skipped: Vec<SkippedFile> = Vec::new();
     let mut final_written: Vec<(bool, u64)> = Vec::new();
     let mut processed = 0usize;
     let mut flush = std::time::Duration::ZERO;
@@ -1380,9 +1470,9 @@ fn compress_folder_with_summary(
         let mut builder = tar::Builder::new(encoder.auto_finish());
 
         let mut pass_processed = 0usize;
-        let mut pass_skipped: Vec<String> = skipped_big.clone();
+        let mut pass_skipped: Vec<SkippedFile> = skipped_big.clone();
         let mut written_entries: Vec<(bool, u64)> = Vec::with_capacity(dirs.len() + files.len());
-        let mut retry_bad_big: Option<(String, String)> = None;
+        let mut retry_bad_big: Option<(String, SkippedFile)> = None;
         let mut stream_corrupted = false;
 
         // Archive directory entries (preserves empty folders, folder marks, and folder dates).
@@ -1441,6 +1531,7 @@ fn compress_folder_with_summary(
                 if skip_big_keys.contains(&rel_key) {
                     continue;
                 }
+                let size_opt = e.size_known.then_some(e.size);
                 if e.rel.is_absolute()
                     || e.rel
                         .components()
@@ -1448,7 +1539,7 @@ fn compress_folder_with_summary(
                 {
                     let rel_s = e.rel.to_string_lossy().to_string();
                     crate::synclog::write(&format!("  [SKIP] {} (non-relative path)", rel_s));
-                    pass_skipped.push(rel_s);
+                    pass_skipped.push(SkippedFile { rel_path: rel_s, size: size_opt });
                     continue;
                 }
                 let meta = EntryMeta {
@@ -1474,7 +1565,7 @@ fn compress_folder_with_summary(
                     Err(_) => {
                         let rel_s = e.rel.to_string_lossy().to_string();
                         crate::synclog::write(&format!("  [SKIP] {} (locked/unreadable)", rel_s));
-                        pass_skipped.push(rel_s);
+                        pass_skipped.push(SkippedFile { rel_path: rel_s, size: size_opt });
                         continue;
                     }
                 };
@@ -1518,7 +1609,13 @@ fn compress_folder_with_summary(
                                 "  [SKIP] {} (changed/locked while reading: {}) — retrying archive without it",
                                 rel_s, err
                             ));
-                            retry_bad_big = Some((rel_key, rel_s));
+                            retry_bad_big = Some((
+                                rel_key,
+                                SkippedFile {
+                                    rel_path: rel_s,
+                                    size: Some(entry_size),
+                                },
+                            ));
                             break 'batches;
                         }
                         crate::synclog::write(&format!(
@@ -1533,11 +1630,11 @@ fn compress_folder_with_summary(
             }
         }
 
-        if let Some((bad_key, bad_rel)) = retry_bad_big {
+        if let Some((bad_key, bad_skipped)) = retry_bad_big {
             drop(builder);
             let _ = std::fs::remove_file(dest);
             if skip_big_keys.insert(bad_key) {
-                skipped_big.push(bad_rel);
+                skipped_big.push(bad_skipped);
                 continue;
             }
             // Should never happen (bad_key already skipped), guard against infinite loop.
@@ -2477,19 +2574,19 @@ fn manifest_key(rel: &Path) -> String {
 /// Only new files or files with changed size/mtime get hashed. Result: an
 /// unchanged folder is a metadata-only instant check instead of a full 2 GB read.
 fn compute_manifest(files: &[FileEnt], progress: Option<&crate::synclog::Progress>) -> Vec<FileMeta> {
-    compute_manifest_smart(files, None, progress)
+    compute_manifest_smart(files, None, progress).0
 }
 
 fn compute_manifest_smart(
     files: &[FileEnt],
     stored: Option<&[FileMeta]>,
     progress: Option<&crate::synclog::Progress>,
-) -> Vec<FileMeta> {
+) -> (Vec<FileMeta>, Vec<SkippedFile>) {
     use std::collections::HashMap;
     let stored_map: HashMap<&str, &FileMeta> = stored
         .map(|s| s.iter().map(|m| (m.p.as_str(), m)).collect())
         .unwrap_or_default();
-    files
+    let results: Vec<(FileMeta, Option<SkippedFile>)> = files
         .par_iter()
         .map(|f| {
             let key = manifest_key(&f.rel);
@@ -2498,15 +2595,33 @@ fn compute_manifest_smart(
                     // MTIME SHORTCUT: size + mtime unchanged → carry the stored hash.
                     // No disk read, no hash computation — instant.
                     if let Some(p) = progress { p.tick(f.size.max(1)); }
-                    return FileMeta { p: key, s: f.size, h: s.h, m: f.mtime };
+                    return (FileMeta { p: key, s: f.size, h: s.h, m: f.mtime }, None);
                 }
             }
-            // New file, or size/mtime changed → hash it for real
-            let h = hash_file(&f.path).unwrap_or(0);
+            // New file, previously skipped (s.h == 0), or size/mtime changed → hash it for real.
+            let hashed = hash_file(&f.path);
             if let Some(p) = progress { p.tick(f.size.max(1)); }
-            FileMeta { p: key, s: f.size, h, m: f.mtime }
+            match hashed {
+                Some(h) => (FileMeta { p: key, s: f.size, h, m: f.mtime }, None),
+                None => (
+                    FileMeta { p: key, s: f.size, h: 0, m: f.mtime },
+                    Some(SkippedFile {
+                        rel_path: f.rel.to_string_lossy().to_string(),
+                        size: f.size_known.then_some(f.size),
+                    }),
+                ),
+            }
         })
-        .collect()
+        .collect();
+    let mut metas = Vec::with_capacity(results.len());
+    let mut unreadable = Vec::new();
+    for (m, sk) in results {
+        metas.push(m);
+        if let Some(s) = sk {
+            unreadable.push(s);
+        }
+    }
+    (metas, unreadable)
 }
 
 /// xxHash64 — SIMD-accelerated, non-cryptographic. ~10 GB/s per core vs
@@ -2543,36 +2658,41 @@ fn read_stored_manifest(sidecar: &Path) -> Option<Vec<FileMeta>> {
 /// (the "looks unchanged" path). One full parallel hash pass — the same pass
 /// whose result is REUSED as the new manifest if a backup is triggered, so the
 /// total cost is exactly one read pass per sync, never two.
-fn detect_change(stored: &[FileMeta], current_files: &[FileEnt], progress: Option<&crate::synclog::Progress>) -> (bool, Vec<FileMeta>) {
+fn detect_change(
+    stored: &[FileMeta],
+    current_files: &[FileEnt],
+    progress: Option<&crate::synclog::Progress>,
+) -> (bool, Vec<FileMeta>, Vec<SkippedFile>) {
     // SMART: pass the stored manifest — the mtime shortcut skips hashing for
     // files whose size+mtime are unchanged (99.9% of files on a typical sync).
-    let current = compute_manifest_smart(current_files, Some(stored), progress);
-    if stored.len() != current.len() { return (true, current); }
+    let (current, unreadable) = compute_manifest_smart(current_files, Some(stored), progress);
+    if stored.len() != current.len() { return (true, current, unreadable); }
     let map: std::collections::HashMap<&str, &FileMeta> =
         stored.iter().map(|m| (m.p.as_str(), m)).collect();
     for c in &current {
         match map.get(c.p.as_str()) {
-            None => return (true, current), // file added
+            None => return (true, current, unreadable), // file added
             Some(s) => {
-                if s.s != c.s { return (true, current); } // size differs
+                if s.s != c.s { return (true, current, unreadable); } // size differs
                 // C1 heal rule: stored hash unknown (file was locked at some past
                 // backup) but readable NOW — we never learned its content, so
                 // re-backup once. This is what un-blinds detection permanently:
                 // the manifest self-heals instead of staying h=0 forever.
                 if s.h == 0 && c.h != 0 {
                     crate::synclog::write("  [HEAL] previously-locked file now readable — re-backup");
-                    return (true, current);
+                    return (true, current, unreadable);
                 }
                 // Currently locked (h=0 now) — size match is all we can verify.
-                // Prevents a permanently-locked file from looping re-backups.
+                // Prevents a permanently-locked file from looping re-backups,
+                // while `unreadable` still reports the locked file honestly.
                 if s.h != 0 && c.h == 0 { continue; }
                 if s.h != c.h {
-                    return (true, current); // content differs (same size!)
+                    return (true, current, unreadable); // content differs (same size!)
                 }
             }
         }
     }
-    (false, current)
+    (false, current, unreadable)
 }
 
 fn write_stored_manifest(sidecar: &Path, manifest: &[FileMeta]) {
@@ -2941,15 +3061,47 @@ fn clean_versions(versions_folder: &Path, max_versions: usize) {
 
 // ==================== SYNC ENGINE ====================
 
+fn format_incomplete_list(non_empty_skipped: &[String], unreadable_entries: &[String]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for s in non_empty_skipped {
+        names.push(s.clone());
+    }
+    for d in unreadable_entries {
+        names.push(format!("subfolder {}", d));
+    }
+    if names.len() <= 3 {
+        names.join(", ")
+    } else {
+        format!("{}, and {} more", names[..3].join(", "), names.len() - 3)
+    }
+}
+
+#[cfg(test)]
 pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, force: bool) -> (bool, String) {
+    let out = sync_pair_to_cloud_detailed(source, excluded, max_versions, force);
+    (out.ok, out.message)
+}
+
+pub fn sync_pair_to_cloud_detailed(
+    source: &str,
+    excluded: &[String],
+    max_versions: i32,
+    force: bool,
+) -> SyncPairOutcome {
+    let fail = |msg: String| SyncPairOutcome {
+        ok: false,
+        message: msg,
+        skipped_files: vec![],
+        unreadable_entries: vec![],
+    };
     if source.is_empty() || !Path::new(source).exists() {
-        return (false, "source does not exist".into());
+        return fail("source does not exist".into());
     }
 
     // C3: hold the global mutation lock for the whole operation.
     let _pair_lock = match acquire_pair_lock(effective_lock_timeout_ms(60_000)) {
         Some(l) => l,
-        None => return (false, "another LRGEX operation is running — try again in a moment".into()),
+        None => return fail("another LRGEX operation is running — try again in a moment".into()),
     };
 
     let leaf = Path::new(source).file_name()
@@ -2963,7 +3115,7 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping sync",
             leaf, pm.old_key, pm.new_key
         ));
-        return (false, "backup move is waiting on a file lock — will retry when unlocked".into());
+        return fail("backup move is waiting on a file lock — will retry when unlocked".into());
     }
 
     // Backup paths
@@ -3015,19 +3167,23 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
     // backup, and the next auto-restore would wipe the user's folder.
     let walked = match walk_tree_with_dirs(Path::new(source), excluded) {
         Some(w) => w,
-        None => return (false, "source unreadable — refusing to overwrite the backup with an empty archive".into()),
+        None => return fail("source unreadable — refusing to overwrite the backup with an empty archive".into()),
     };
     // M-6: NEVER archive the app's own home (archive-of-archives = unbounded
-    // growth + OneDrive re-upload storms). Filter walked entries under script_dir.
+    // growth + cloud re-upload storms). Filter walked entries under script_dir.
     // M-2: CASE-INSENSITIVE compare — Path::starts_with does no folding, so
     // "d:\cloud" vs home "D:\Cloud" silently re-enabled archive-of-archives.
     let home = config::script_dir();
     let home_lc = home.to_string_lossy().to_lowercase();
     let home_prefix = format!("{}{}", home_lc.trim_end_matches('\\'), "\\");
-    let (files, dirs, walked_raw_count, mut current_size, mut current_count) = {
-        let (f, d, s, c) = walked;
-        (f, d, c, s, c)
-    };
+    let WalkResult {
+        files,
+        dirs,
+        total_bytes: mut current_size,
+        file_count: walked_raw_count,
+        unreadable_entries,
+    } = walked;
+    let mut current_count = walked_raw_count;
     let filtered: Vec<crate::sync::FileEnt> = files.into_iter()
         .filter(|e| {
             let p_lc = e.path.to_string_lossy().to_lowercase();
@@ -3045,44 +3201,53 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             !is_home_or_under
         })
         .collect();
+    let source_path_obj = Path::new(source);
+    let unreadable_entries: Vec<String> = unreadable_entries
+        .into_iter()
+        .filter(|rel| {
+            let full_lc = source_path_obj.join(rel).to_string_lossy().to_lowercase();
+            full_lc != home_lc && !full_lc.starts_with(&home_prefix)
+        })
+        .collect();
     if filtered.len() != current_count {
         current_size = filtered.iter().map(|e| e.size).sum();
         current_count = filtered.len();
     }
-    let walked = (filtered, filtered_dirs, current_size, current_count);
+    let walked = WalkResult {
+        files: filtered,
+        dirs: filtered_dirs,
+        total_bytes: current_size,
+        file_count: current_count,
+        unreadable_entries: unreadable_entries.clone(),
+    };
     // H-2/M-3: a source reading ZERO files while a non-empty backup exists is
-    // suspicious — refuse to destroy the chain silently. Three honest cases:
-    //   (a) entire content was home members (M-6 filtered) — remove this pair.
-    //   (b) force (re-add) — user's explicit act, bypass with a log line.
-    //   (c) genuinely emptied/unreadable — refuse with an actionable message.
-    // The OLD guard ran before the force check, turning "remove + re-add" into
-    // a trap (M-3); force is now honored.
-    if walked.3 == 0 && backup_7z.exists() {
+    // suspicious — refuse to destroy the chain silently.
+    if walked.file_count == 0 && backup_7z.exists() {
         let (_, stored_count) = read_stored_stats(&sidecar);
         if stored_count > 0 {
             if walked_raw_count > 0 {
                 // (a) home members were the ONLY content — archiving is impossible
                 crate::synclog::write(&format!(
                     "  [GUARD] {} contains only LRGEX home members — this pair cannot be backed up", leaf));
-                return (false, "this folder is inside the LRGEX home — remove it from the list (backing up the backup store is not supported)".into());
+                return fail("this folder is inside the LRGEX home — remove it from the list (backing up the backup store is not supported)".into());
             }
             if force {
                 // (b) explicit user action (re-add) — allow the empty backup
                 crate::synclog::write(&format!(
                     "  [GUARD-BYPASS] {} archived EMPTY by explicit re-add (force)", leaf));
             } else {
-                // (c) refuse — with an actionable message (M-3: the old escape
-                // hint was a trap because force ran after this guard)
+                // (c) refuse — with an actionable message
                 crate::synclog::write(&format!(
                     "  [GUARD] {} reads as EMPTY but backup holds {} files — refusing to archive an empty set", leaf, stored_count));
-                return (false, format!("folder is empty but the backup holds {} files — if you emptied it on purpose, remove the folder from the list and add it back", stored_count));
+                return fail(format!("folder is empty but the backup holds {} files — if you emptied it on purpose, remove the folder from the list and add it back", stored_count));
             }
         }
     }
-    let current_size = walked.2;
-    let current_count = walked.3;
+    let current_size = walked.total_bytes;
+    let current_count = walked.file_count;
     let (stored_size, stored_count) = read_stored_stats(&sidecar);
     let mut manifest: Option<Vec<FileMeta>> = None;
+    let mut unchanged_unreadable: Vec<SkippedFile> = Vec::new();
 
     let needs_backup = if force || !backup_7z.exists() {
         true
@@ -3098,17 +3263,25 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
                 hp.set_phase(0);
                 hp.set_totals(current_count.max(1), current_size.max(1));
                 let hw = hp.spawn_writer();
-                let (changed, m) = detect_change(&stored, &walked.0, Some(&hp));
+                let (changed, m, unreadable) = detect_change(&stored, &walked.files, Some(&hp));
                 hp.finish(4); // hashing done — compress_folder takes over the display
                 let _ = hw.join();
                 if changed {
                     manifest = Some(m);
                 } else {
-                    // v1.7.1: persist the ENRICHED manifest (with mtime data) even
-                    // when unchanged — old manifests have m=0 (serde default),
-                    // which never matches real mtimes, so without this write the
-                    // mtime shortcut would NEVER activate.
-                    write_stored_manifest(&sidecar, &m);
+                    // Only persist enriched mtime manifest when every file hashed cleanly,
+                    // so a currently-locked file never wipes a previously-known hash.
+                    if unreadable.is_empty() {
+                        write_stored_manifest(&sidecar, &m);
+                    } else {
+                        for u in &unreadable {
+                            crate::synclog::write(&format!(
+                                "  [SKIP] {} (still locked/unreadable)",
+                                u.rel_path
+                            ));
+                        }
+                        unchanged_unreadable = unreadable;
+                    }
                 }
                 changed
             }
@@ -3123,7 +3296,7 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             hp.set_phase(0);
             hp.set_totals(current_count.max(1), current_size.max(1));
             let hw = hp.spawn_writer();
-            let m = compute_manifest(&walked.0, Some(&hp));
+            let m = compute_manifest(&walked.files, Some(&hp));
             hp.finish(4);
             let _ = hw.join();
             m
@@ -3136,14 +3309,14 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             compress_folder_with_summary(Path::new(source), &temp_7z, excluded, Some(walked));
         if !compress_ok {
             let _ = std::fs::remove_file(&temp_7z);
-            return (false, "compression failed — previous backup kept untouched".into());
+            return fail("compression failed — previous backup kept untouched".into());
         }
 
         // Files the archive actually skipped get hash=0 (locked/changing at archive time).
         // Locked files keep their size so a future size change retries the backup,
         // and heal on the next run when readable.
         let skipped_keys: std::collections::HashSet<String> =
-            skipped.iter().map(|s| s.replace('\\', "/")).collect();
+            skipped.iter().map(|s| s.rel_path.replace('\\', "/")).collect();
         for meta in &mut m {
             if skipped_keys.contains(&meta.p) {
                 meta.h = 0;
@@ -3159,27 +3332,65 @@ pub fn sync_pair_to_cloud(source: &str, excluded: &[String], max_versions: i32, 
             &written_entries,
         ) {
             Ok(s) => s,
-            Err(reason) => return (false, reason),
+            Err(reason) => return fail(reason),
         };
 
         clean_versions(&versions_folder, max_versions as usize); // L1: after verified swap
         write_stored_manifest(&sidecar, &m);
 
         let size_mb = current_size as f64 / 1_048_576.0;
-        let skip_msg = if skipped.is_empty() {
-            String::new()
+        let non_empty_skipped: Vec<String> = skipped
+            .iter()
+            .filter(|s| !s.is_empty_file())
+            .map(|s| s.rel_path.clone())
+            .collect();
+        let msg = if !non_empty_skipped.is_empty() || !unreadable_entries.is_empty() {
+            let what = format_incomplete_list(&non_empty_skipped, &unreadable_entries);
+            if snapshotted {
+                format!(
+                    "Backed up {} files ({:.1} MB), but not completely — could not read: {}. Previous version archived.",
+                    current_count, size_mb, what
+                )
+            } else {
+                format!(
+                    "Backed up {} files ({:.1} MB), but not completely — could not read: {}.",
+                    current_count, size_mb, what
+                )
+            }
+        } else if snapshotted {
+            format!("Backed up {} files ({:.1} MB). Previous version archived.", current_count, size_mb)
         } else {
-            format!(" {} file(s) skipped (locked). Archive may be incomplete.", skipped.len())
+            format!("Backed up {} files ({:.1} MB).", current_count, size_mb)
         };
-        let msg = if snapshotted {
-            format!("Backed up {} files ({:.1} MB). Previous version archived.{}", current_count, size_mb, skip_msg)
-        } else {
-            format!("Backed up {} files ({:.1} MB).{}", current_count, size_mb, skip_msg)
+        return SyncPairOutcome {
+            ok: true,
+            message: msg,
+            skipped_files: skipped,
+            unreadable_entries,
         };
-        return (true, msg);
     }
 
-    (true, "No changes \u{2014} up to date.".into())
+    let non_empty_unchanged: Vec<String> = unchanged_unreadable
+        .iter()
+        .filter(|s| !s.is_empty_file())
+        .map(|s| s.rel_path.clone())
+        .collect();
+    if !non_empty_unchanged.is_empty() || !unreadable_entries.is_empty() {
+        let what = format_incomplete_list(&non_empty_unchanged, &unreadable_entries);
+        return SyncPairOutcome {
+            ok: true,
+            message: format!("Backed up, but not completely — could not read: {}.", what),
+            skipped_files: unchanged_unreadable,
+            unreadable_entries,
+        };
+    }
+
+    SyncPairOutcome {
+        ok: true,
+        message: "No changes \u{2014} up to date.".into(),
+        skipped_files: unchanged_unreadable,
+        unreadable_entries,
+    }
 }
 
 /// Pre-check ALL folders before restoring ANY. Returns list of failures (path, reason).
