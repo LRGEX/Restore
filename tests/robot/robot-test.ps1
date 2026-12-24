@@ -553,6 +553,13 @@ Test 'The window opens, stays open, and closes with the X' {
 }
 
 Test 'Every part of the window looks as approved' {
+    # Remove any Before restore entries left by earlier restore tests so the approved pictures
+    # stay unchanged (no orange dots when nothing is kept).
+    foreach ($f in $protected) {
+        foreach ($v in @((Json versions $f).versions | Where-Object { $_.is_before_restore })) {
+            Good versions delete $f $v.id --yes | Out-Null
+        }
+    }
     # Always the same time in the green bar
     $status = "$cloud\.lrgex\sync-status.json"
     Good sync | Out-Null
@@ -653,7 +660,7 @@ Test 'Buttons: the older versions of a folder' {
     $wanted = Get-Files $normal
     Start-Sleep 2
     New-RandomFile "$normal\version.txt" 1KB; Good sync $normal | Out-Null
-    $newest = (Json versions $normal).versions[0].display
+    $newest = @((Json versions $normal).versions | Where-Object { -not $_.is_before_restore })[0].display
     try {
         Open-Window
         Press 'Versions' -row 'Saves'
@@ -685,12 +692,20 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         Set-Content "$appDir\new_customer.txt" 'keep-this-new-file' -NoNewline
         Set-Content "$appDir\shared.txt" 'edited-on-new-pc' -NoNewline
 
+        # Clear any Before restore entries on other folders so kept-dot.png is clean.
+        foreach ($f in $protected) {
+            foreach ($v in @((Json versions $f).versions | Where-Object { $_.is_before_restore })) {
+                Good versions delete $f $v.id --yes | Out-Null
+            }
+        }
+
         # Pin status bar timestamp for deterministic picture comparison.
         $now = Get-Content $status -Raw | ConvertFrom-Json
         $now.last_sync = '2026-01-01 12:00:00 PM'
         $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
 
         Open-Window
+        Scroll-ListDown
         Press 'ProgramNotes'
         Press 'Restore Now'
         Wait-For { Find-Text 'Restore Complete' } 'Restore did not complete' 60 | Out-Null
@@ -704,10 +719,13 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         Need ($listEntry.before_restore_count -eq 1 -and $listEntry.before_restore_files -eq 1) 'lr list did not report 1 kept file'
 
         # Capture new picture of the main window showing the orange dot on Versions.
+        Scroll-ListDown
         Press 'ProgramNotes'  # deselect row for clean main picture
+        Start-Sleep -Milliseconds 500
         Look 'kept-dot'
 
         # Open Versions, capture new picture showing Before restore + Delete button.
+        Scroll-ListDown
         Press 'Versions' -row 'ProgramNotes'
         $brDisplay = (Json versions $appDir).versions[0].display
         Need ($brDisplay -like 'Before restore*1 file*') "Unexpected Before restore label: $brDisplay"
@@ -731,6 +749,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
 
         # Delete every Before restore entry via the Versions Delete button.
         while (@((Json versions $appDir).versions | Where-Object { $_.is_before_restore }).Count -gt 0) {
+            Scroll-ListDown
             Press 'Versions' -row 'ProgramNotes'
             $brItem = @((Json versions $appDir).versions | Where-Object { $_.is_before_restore })[0].display
             Press $brItem

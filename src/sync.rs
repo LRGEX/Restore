@@ -75,14 +75,18 @@ pub fn sweep_orphaned_restore_dirs(cfg: &crate::config::Config) {
                         }
                     }
                 } else if !leaf.is_empty() && name.starts_with(&bak_prefix) {
-                    if let Ok(pid) = name[bak_prefix.len()..].parse::<u32>() {
-                        if pid != std::process::id() && !crate::synclog::is_pid_alive(pid) {
-                            if !dest.exists() {
-                                // Crash happened between rename(dest, bak) and rename(temp, dest):
-                                // recover the customer's original folder untouched.
-                                let _ = std::fs::rename(entry.path(), dest);
-                            } else {
-                                remove_tree_readonly_safe(&entry.path());
+                    if let Some(pid_str) = name[bak_prefix.len()..].split('_').next() {
+                        if let Ok(pid) = pid_str.parse::<u32>() {
+                            if pid != std::process::id() && !crate::synclog::is_pid_alive(pid) {
+                                if !dest.exists() {
+                                    // Crash happened between rename(dest, bak) and rename(temp, dest):
+                                    // recover the customer's original folder untouched.
+                                    let _ = std::fs::rename(entry.path(), dest);
+                                } else {
+                                    // Never blindly delete bak: prove every file is in dest or
+                                    // save unaccounted files to Before restore first.
+                                    let _ = retire_dest_bak(&j.source_path, dest, &entry.path());
+                                }
                             }
                         }
                     }
@@ -1213,23 +1217,99 @@ impl std::io::Read for CountingReader {
 }
 
 #[cfg(windows)]
-fn mark_hidden_temp(dir: &Path) {
-    use std::os::windows::ffi::OsStrExt;
+const SETTABLE_FILE_ATTRS: u32 = {
     use windows_sys::Win32::Storage::FileSystem::{
-        SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_TEMPORARY,
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
     };
-    let wide: Vec<u16> = dir
+    FILE_ATTRIBUTE_READONLY
+        | FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_SYSTEM
+        | FILE_ATTRIBUTE_ARCHIVE
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+};
+
+#[cfg(windows)]
+fn get_settable_attrs(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    unsafe {
-        SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY);
+    let raw = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if raw == INVALID_FILE_ATTRIBUTES {
+        None
+    } else {
+        Some(raw & SETTABLE_FILE_ATTRS)
     }
 }
 
 #[cfg(not(windows))]
-fn mark_hidden_temp(_dir: &Path) {}
+fn get_settable_attrs(_path: &Path) -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn set_file_attrs(path: &Path, attrs: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let eff = if attrs == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        attrs & SETTABLE_FILE_ATTRS
+    };
+    unsafe {
+        SetFileAttributesW(wide.as_ptr(), eff);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_file_attrs(_path: &Path, _attrs: u32) {}
+
+/// Mark a staging directory HIDDEN (note: FILE_ATTRIBUTE_TEMPORARY is invalid on
+/// directories and causes SetFileAttributesW to fail silently). Cleared/restored
+/// to the original destination folder attributes right before the swap.
+#[cfg(windows)]
+fn mark_hidden(dir: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+    set_file_attrs(dir, FILE_ATTRIBUTE_HIDDEN);
+}
+
+#[cfg(not(windows))]
+fn mark_hidden(_dir: &Path) {}
+
+/// Fast O(1) check whether two paths point to the exact same NTFS file (hard link).
+#[cfg(windows)]
+fn same_ntfs_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let (Ok(fa), Ok(fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut ia: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut ib: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok_a = unsafe { GetFileInformationByHandle(fa.as_raw_handle() as _, &mut ia) };
+    let ok_b = unsafe { GetFileInformationByHandle(fb.as_raw_handle() as _, &mut ib) };
+    ok_a != 0
+        && ok_b != 0
+        && ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber
+        && ia.nFileIndexHigh == ib.nFileIndexHigh
+        && ia.nFileIndexLow == ib.nFileIndexLow
+}
+
+#[cfg(not(windows))]
+fn same_ntfs_file(_a: &Path, _b: &Path) -> bool {
+    false
+}
 
 /// Remove a directory tree safely even when it contains read-only files or
 /// symlinks/junctions (never follows links into their targets).
@@ -1261,42 +1341,136 @@ pub(crate) fn remove_tree_readonly_safe(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
 }
 
+/// Create a Windows NTFS directory junction directly via `DeviceIoControl(FSCTL_SET_REPARSE_POINT)`
+/// without invoking `cmd.exe` (immune to `&`, `%`, `^`, command injection, and requires no admin).
+#[cfg(windows)]
+pub(crate) fn create_directory_junction(link_path: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            hdevice: windows_sys::Win32::Foundation::HANDLE,
+            dwiocontrolcode: u32,
+            lpinbuffer: *const std::ffi::c_void,
+            ninbuffersize: u32,
+            lpoutbuffer: *mut std::ffi::c_void,
+            noutbuffersize: u32,
+            lpbytesreturned: *mut u32,
+            lpoverlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+    let target_str = target.to_string_lossy();
+    let clean_target = target_str.strip_prefix(r"\\?\").unwrap_or(&target_str);
+    let substitute_str = format!(r"\??\{}", clean_target);
+
+    let sub_u16: Vec<u16> = std::ffi::OsStr::new(&substitute_str).encode_wide().collect();
+    let print_u16: Vec<u16> = std::ffi::OsStr::new(clean_target).encode_wide().collect();
+
+    let sub_bytes = (sub_u16.len() * 2) as u16;
+    let print_bytes = (print_u16.len() * 2) as u16;
+    let reparse_data_len: u16 = 8u16
+        .checked_add(sub_bytes)
+        .and_then(|v| v.checked_add(2))
+        .and_then(|v| v.checked_add(print_bytes))
+        .and_then(|v| v.checked_add(2))
+        .ok_or_else(|| format!("junction target path too long: '{}'", clean_target))?;
+
+    let mut buf: Vec<u8> = Vec::with_capacity(8 + reparse_data_len as usize);
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&reparse_data_len.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buf.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buf.extend_from_slice(&sub_bytes.to_le_bytes());
+    buf.extend_from_slice(&(sub_bytes + 2).to_le_bytes()); // PrintNameOffset
+    buf.extend_from_slice(&print_bytes.to_le_bytes());
+    for w in &sub_u16 {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    for w in &print_u16 {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    std::fs::create_dir_all(link_path)
+        .map_err(|e| format!("create junction dir '{}': {}", link_path.display(), e))?;
+
+    let link_wide: Vec<u16> = link_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            link_wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(link_path);
+        return Err(format!("open junction dir '{}': {}", link_path.display(), err));
+    }
+
+    let mut returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buf.as_ptr() as *const std::ffi::c_void,
+            buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    let last_err = std::io::Error::last_os_error();
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        let _ = std::fs::remove_dir(link_path);
+        return Err(format!(
+            "set junction reparse point on '{}': {}",
+            link_path.display(),
+            last_err
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn recreate_link(link_path: &Path, target: &Path, is_junction: bool, is_dir_link: bool) -> Result<(), String> {
     if let Some(parent) = link_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create parent for link '{}': {}", link_path.display(), e))?;
     }
-    // Strip leading \\?\ prefix when creating junctions via mklink /J.
     let target_str = target.to_string_lossy();
     let clean_target = target_str.strip_prefix(r"\\?\").unwrap_or(&target_str);
 
     if is_junction {
-        let out = Command::new("cmd.exe")
-            .args([
-                "/C",
-                "mklink",
-                "/J",
-                &link_path.to_string_lossy(),
-                clean_target,
-            ])
-            .creation_flags(0x08000000u32)
-            .output()
-            .map_err(|e| format!("mklink /J failed for '{}': {}", link_path.display(), e))?;
-        if !out.status.success() {
-            return Err(format!(
-                "mklink /J failed for '{}': {}",
-                link_path.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        return Ok(());
+        return create_directory_junction(link_path, Path::new(clean_target));
     }
     if is_dir_link {
         if let Err(e) = std::os::windows::fs::symlink_dir(clean_target, link_path) {
             if e.raw_os_error() == Some(1314) {
-                // Non-admin fallback for directory links: create a junction.
-                return recreate_link(link_path, Path::new(clean_target), true, false);
+                return create_directory_junction(link_path, Path::new(clean_target));
             }
             return Err(format!("symlink_dir failed for '{}': {}", link_path.display(), e));
         }
@@ -1369,40 +1543,8 @@ fn new_staging_dir(dest: &Path) -> PathBuf {
         }));
     remove_tree_readonly_safe(&temp_dir);
     let _ = std::fs::create_dir_all(&temp_dir);
-    mark_hidden_temp(&temp_dir);
+    mark_hidden(&temp_dir);
     temp_dir
-}
-
-fn recover_or_sweep_dest_baks(dest: &Path) {
-    if let Some(parent) = dest.parent() {
-        let name = dest
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        if name.is_empty() {
-            return;
-        }
-        let bak_prefix = format!("{}.lrgex_bak.", name);
-        if !dest.exists() {
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    let en = entry.file_name().to_string_lossy().to_string();
-                    if en.starts_with(&bak_prefix) {
-                        let _ = std::fs::rename(entry.path(), dest);
-                        break;
-                    }
-                }
-            }
-        } else if let Ok(entries) = std::fs::read_dir(parent) {
-            let own_suffix = format!(".{}", std::process::id());
-            for entry in entries.flatten() {
-                let en = entry.file_name().to_string_lossy().to_string();
-                if en.starts_with(&bak_prefix) && !en.ends_with(&own_suffix) {
-                    remove_tree_readonly_safe(&entry.path());
-                }
-            }
-        }
-    }
 }
 
 fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<(), String> {
@@ -1450,7 +1592,7 @@ fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<(), String> {
         );
         remove_tree_readonly_safe(temp_dir);
         let _ = std::fs::create_dir_all(temp_dir);
-        mark_hidden_temp(temp_dir);
+        mark_hidden(temp_dir);
         unpack_result = unpack_fresh(archive, temp_dir, false, bytes_read.clone());
     }
     stop.store(true, Ordering::Relaxed);
@@ -1467,42 +1609,16 @@ fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Pure archive unpack into `dest` (used by Preview and unit unpack tests).
+/// Every real customer restore goes through `restore_payload_safe` (one swap path only).
 pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
-    let _ = std::fs::create_dir_all(dest);
-    let temp_dir = new_staging_dir(dest);
-
-    if let Err(e) = unpack_into_staging(archive, &temp_dir) {
-        remove_tree_readonly_safe(&temp_dir);
-        return (false, e);
+    if let Err(e) = std::fs::create_dir_all(dest) {
+        return (false, format!("cannot create destination: {}", e));
     }
-
-    recover_or_sweep_dest_baks(dest);
-    let backup_name = dest
-        .parent()
-        .map(|p| {
-            p.join(format!(
-                "{}.lrgex_bak.{}",
-                dest.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                std::process::id()
-            ))
-        })
-        .unwrap_or_else(|| dest.with_extension("lrgex_bak"));
-    remove_tree_readonly_safe(&backup_name);
-    if dest.exists() && std::fs::rename(dest, &backup_name).is_err() {
-        remove_tree_readonly_safe(&temp_dir);
-        return (false, "cannot swap destination (locked?)".into());
+    match unpack_into_staging(archive, dest) {
+        Ok(()) => (true, String::new()),
+        Err(e) => (false, e),
     }
-    if let Err(e) = std::fs::rename(&temp_dir, dest) {
-        if backup_name.exists() {
-            let _ = std::fs::rename(&backup_name, dest);
-        }
-        remove_tree_readonly_safe(&temp_dir);
-        return (false, format!("swap failed: {}", e));
-    }
-    remove_tree_readonly_safe(&backup_name);
-    (true, String::new())
 }
 
 // compute_stats removed — merged into walk_tree (single shared walk for change-detection + compression)
@@ -2062,21 +2178,43 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
                 continue;
             }
         }
-        // 3. Destination is writable? (report ACTUAL error, not generic)
+        // 3. Destination is writable? (NEVER create `dest` itself here — if an
+        //    earlier restore was killed mid-swap, `dest` is missing and `*.lrgex_bak.*`
+        //    must be recovered into `dest` first! Test the nearest existing ancestor.)
         let dest = std::path::Path::new(path);
-        let can_write = if dest.exists() {
-            let test = dest.join(".lrgex_write_test");
-            match std::fs::File::create(&test) {
-                Ok(_) => { let _ = std::fs::remove_file(&test); true }
-                Err(e) => { failures.push((path.clone(), format!("write test failed: {}", e))); continue; }
-            }
+        let probe_dir = if dest.exists() {
+            Some(dest)
         } else {
-            match std::fs::create_dir_all(dest) {
-                Ok(_) => true,
-                Err(e) => { failures.push((path.clone(), format!("cannot create folder: {}", e))); continue; }
+            let mut cur = dest.parent();
+            while let Some(p) = cur {
+                if p.exists() {
+                    break;
+                }
+                cur = p.parent();
             }
+            cur
         };
-        let _ = can_write;
+        match probe_dir {
+            Some(dir) => {
+                let test = dir.join(format!(".lrgex_write_test_{}", std::process::id()));
+                match std::fs::File::create(&test) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&test);
+                    }
+                    Err(e) => {
+                        failures.push((path.clone(), format!("write test failed: {}", e)));
+                        continue;
+                    }
+                }
+            }
+            None => {
+                failures.push((
+                    path.clone(),
+                    "cannot create folder: drive or parent folder does not exist".into(),
+                ));
+                continue;
+            }
+        }
     }
 
     failures
@@ -2145,11 +2283,26 @@ pub enum TestRestoreFault {
 thread_local! {
     static TEST_RESTORE_FAULT: std::cell::Cell<Option<TestRestoreFault>> =
         const { std::cell::Cell::new(None) };
+    static TEST_BEFORE_SWAP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub fn set_test_restore_fault(fault: Option<TestRestoreFault>) {
     TEST_RESTORE_FAULT.with(|c| c.set(fault));
+}
+
+#[cfg(test)]
+pub fn set_test_before_swap_hook(hook: Option<Box<dyn FnOnce(&Path)>>) {
+    TEST_BEFORE_SWAP_HOOK.with(|c| *c.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_test_before_swap_hook(dest: &Path) {
+    let hook = TEST_BEFORE_SWAP_HOOK.with(|c| c.borrow_mut().take());
+    if let Some(f) = hook {
+        f(dest);
+    }
 }
 
 #[cfg(test)]
@@ -2196,13 +2349,45 @@ struct TreeEntry {
 }
 
 fn norm_rel_key(rel: &Path) -> String {
-    rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase()
+    rel.to_string_lossy().replace('\\', "/").to_lowercase()
 }
 
-fn path_key_conflicts(a_key: &str, b_key: &str) -> bool {
-    let a_pref = format!("{}/", a_key);
-    let b_pref = format!("{}/", b_key);
-    b_key.starts_with(&a_pref) || a_key.starts_with(&b_pref)
+/// Build an O(N) clash index for a set of normalized relative keys:
+/// `(non_empty_keys, ancestor_dirs)` so checking whether any path clashes
+/// (file vs directory in either direction) is O(depth) instead of O(N * M).
+pub(crate) fn build_clash_index<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut non_empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ancestors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for k in keys {
+        non_empty.insert(k.to_string());
+        for (idx, ch) in k.char_indices() {
+            if ch == '/' && idx > 0 {
+                ancestors.insert(k[..idx].to_string());
+            }
+        }
+    }
+    (non_empty, ancestors)
+}
+
+pub(crate) fn key_clashes_with_index(
+    key: &str,
+    non_empty_keys: &std::collections::HashSet<String>,
+    ancestor_dirs: &std::collections::HashSet<String>,
+) -> bool {
+    if ancestor_dirs.contains(key) {
+        return true;
+    }
+    for (idx, ch) in key.char_indices() {
+        if ch == '/' && idx > 0 && non_empty_keys.contains(&key[..idx]) {
+            return true;
+        }
+    }
+    false
 }
 
 fn walk_tree_exact(root: &Path) -> Result<Vec<TreeEntry>, String> {
@@ -2215,7 +2400,7 @@ fn walk_tree_exact(root: &Path) -> Result<Vec<TreeEntry>, String> {
             let entry = res.map_err(|e| format!("could not read entry in '{}': {}", cur.display(), e))?;
             items.push(entry);
         }
-        items.sort_by_key(|e| e.file_name().to_string_lossy().to_ascii_lowercase());
+        items.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
         for entry in items {
             has_children = true;
             let p = entry.path();
@@ -2309,6 +2494,7 @@ fn copy_file_preserve(src: &Path, dst: &Path) -> Result<(), String> {
     }
     let src_meta = std::fs::metadata(src)
         .map_err(|e| format!("read metadata '{}': {}", src.display(), e))?;
+    let src_attrs = get_settable_attrs(src);
     let was_readonly = src_meta.permissions().readonly();
     let mtime = src_meta.modified().ok();
 
@@ -2325,7 +2511,9 @@ fn copy_file_preserve(src: &Path, dst: &Path) -> Result<(), String> {
         fout.flush()
             .map_err(|e| format!("flush '{}': {}", dst.display(), e))?;
     }
-    if was_readonly {
+    if let Some(attrs) = src_attrs {
+        set_file_attrs(dst, attrs);
+    } else if was_readonly {
         if let Ok(m) = std::fs::metadata(dst) {
             let mut perm = m.permissions();
             perm.set_readonly(true);
@@ -2333,6 +2521,225 @@ fn copy_file_preserve(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Place a PC-only file into the same-volume staging folder:
+/// - For non-read-only files: hard-link (0 extra disk space, preserves ALL NTFS
+///   attributes/times/ACLs; unlinking `bak` afterwards never needs to clear any bit).
+/// - For read-only files (where clearing read-only on `bak` would also alter `dest`
+///   if hard-linked!) or when hard-link is unsupported (FAT32/exFAT/network/link limit):
+///   fall back to a real copy that preserves all Windows attributes and mtime.
+fn place_pc_only_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir '{}': {}", parent.display(), e))?;
+    }
+    let is_ro = std::fs::metadata(src)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(true);
+    if !is_ro && std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_file_preserve(src, dst)
+}
+
+#[derive(Debug)]
+enum ArchivedEntry {
+    File(Vec<u8>),
+    Link(PathBuf),
+}
+
+fn load_all_before_restore_entries(
+    versions_dir: &Path,
+) -> std::collections::HashMap<String, Vec<ArchivedEntry>> {
+    let mut map: std::collections::HashMap<String, Vec<ArchivedEntry>> =
+        std::collections::HashMap::new();
+    let Ok(rd) = std::fs::read_dir(versions_dir) else {
+        return map;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !is_before_restore_name(&name) || !e.path().is_dir() {
+            continue;
+        }
+        let Ok(inner) = std::fs::read_dir(e.path()) else {
+            continue;
+        };
+        for f in inner.flatten() {
+            if f.path().extension().and_then(|x| x.to_str()) != Some("zst") {
+                continue;
+            }
+            let Ok(file) = std::fs::File::open(f.path()) else {
+                continue;
+            };
+            let Ok(dec) = zstd::Decoder::new(file) else {
+                continue;
+            };
+            let mut tar = tar::Archive::new(dec);
+            let Ok(entries) = tar.entries() else {
+                continue;
+            };
+            for entry_res in entries.flatten() {
+                let mut entry = entry_res;
+                let Ok(rel) = entry.path().map(|p| p.into_owned()) else {
+                    continue;
+                };
+                let key = norm_rel_key(&rel);
+                if entry.header().entry_type().is_symlink() {
+                    if let Ok(Some(tgt)) = entry.link_name() {
+                        map.entry(key)
+                            .or_default()
+                            .push(ArchivedEntry::Link(tgt.into_owned()));
+                    }
+                } else if entry.header().entry_type().is_file() {
+                    let mut buf = Vec::new();
+                    if entry.read_to_end(&mut buf).is_ok() {
+                        map.entry(key).or_default().push(ArchivedEntry::File(buf));
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// THE ONE shared function allowed to delete any `*.lrgex_bak.*` directory.
+/// Proves that every file/link in `bak` is already present with identical content
+/// in `dest` OR in an existing `"Before restore"` archive. Any entry not proven
+/// safe (for example from a mid-swap crash where another program recreated `dest`,
+/// or a file written/edited in `dest` between classification and swap) is saved
+/// to `"Before restore"` FIRST. If saving fails, `bak` stays intact on disk.
+fn retire_dest_bak(source: &str, dest: &Path, bak: &Path) -> Result<usize, String> {
+    if !bak.exists() {
+        return Ok(0);
+    }
+    let bak_entries = walk_tree_exact(bak)?;
+    let dest_entries = walk_tree_exact(dest)?;
+    let mut dest_by_key: std::collections::HashMap<String, &TreeEntry> =
+        std::collections::HashMap::with_capacity(dest_entries.len());
+    for de in &dest_entries {
+        dest_by_key.insert(de.key.clone(), de);
+    }
+
+    let versions_dir = config::trash_path_for(source);
+    let mut br_cache: Option<std::collections::HashMap<String, Vec<ArchivedEntry>>> = None;
+    let mut unaccounted: Vec<TreeEntry> = Vec::new();
+
+    for be in bak_entries {
+        if matches!(be.kind, TreeEntryKind::EmptyDir) {
+            continue;
+        }
+        // 1. Proven present in `dest` with exact same content/target?
+        let in_dest_same = match (dest_by_key.get(&be.key).copied(), &be.kind) {
+            (Some(de), TreeEntryKind::File) if matches!(de.kind, TreeEntryKind::File) => {
+                if same_ntfs_file(&be.abs, &de.abs) {
+                    true
+                } else {
+                    files_identical(&be.abs, &de.abs)?
+                }
+            }
+            (
+                Some(TreeEntry {
+                    kind: TreeEntryKind::Link { target: dt, .. },
+                    ..
+                }),
+                TreeEntryKind::Link { target: bt, .. },
+            ) => dt == bt,
+            _ => false,
+        };
+        if in_dest_same {
+            continue;
+        }
+
+        // 2. Proven present in an existing `"Before restore"` archive with exact same content?
+        let cache = br_cache.get_or_insert_with(|| load_all_before_restore_entries(&versions_dir));
+        let in_br_same = if let Some(cands) = cache.get(&be.key) {
+            match &be.kind {
+                TreeEntryKind::File => {
+                    let bytes = std::fs::read(&be.abs)
+                        .map_err(|e| format!("read bak file '{}': {}", be.rel.display(), e))?;
+                    cands.iter().any(|c| matches!(c, ArchivedEntry::File(b) if b == &bytes))
+                }
+                TreeEntryKind::Link { target, .. } => cands
+                    .iter()
+                    .any(|c| matches!(c, ArchivedEntry::Link(t) if t == target)),
+                TreeEntryKind::EmptyDir => true,
+            }
+        } else {
+            false
+        };
+        if in_br_same {
+            continue;
+        }
+
+        // 3. Not proven safe in either place -> MUST be saved to Before restore first!
+        unaccounted.push(be);
+    }
+
+    let newly_kept = if !unaccounted.is_empty() {
+        let pair_key = config::pair_key(source);
+        let (_, _, count) = save_before_restore(&versions_dir, &pair_key, &unaccounted, false)?;
+        crate::synclog::write(&format!(
+            "  [RECOVER-KEEP] {} file(s) from '{}' saved to Before restore before cleanup",
+            count,
+            bak.display()
+        ));
+        count
+    } else {
+        0
+    };
+
+    // Every single file in `bak` is now proven safe in `dest` or `"Before restore"`.
+    remove_tree_readonly_safe(bak);
+    Ok(newly_kept)
+}
+
+/// Recover or safely retire any pre-existing `<name>.lrgex_bak.*` directories
+/// before reading `dest` (handles mid-swap crashes even if a program or pre-check
+/// recreated `dest`). Never deletes a `bak` without `retire_dest_bak` proof.
+fn recover_or_retire_dest_baks(source: &str, dest: &Path) -> Result<usize, String> {
+    let Some(parent) = dest.parent() else {
+        return Ok(0);
+    };
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if name.is_empty() {
+        return Ok(0);
+    }
+    let bak_prefix = format!("{}.lrgex_bak.", name);
+    let mut baks: Vec<PathBuf> = std::fs::read_dir(parent)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&bak_prefix)
+                        && e.path().is_dir()
+                })
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    baks.sort();
+
+    let mut total_kept = 0usize;
+    for bak in baks {
+        if !dest.exists() {
+            if let Err(e) = std::fs::rename(&bak, dest) {
+                return Err(format!(
+                    "could not recover interrupted restore backup '{}': {}",
+                    bak.display(),
+                    e
+                ));
+            }
+        } else {
+            total_kept += retire_dest_bak(source, dest, &bak)?;
+        }
+    }
+    Ok(total_kept)
 }
 
 fn stage_raw_dir(src_raw: &Path, temp_dir: &Path) -> Result<(), String> {
@@ -2555,8 +2962,11 @@ fn restore_payload_safe(
         before_restore_id: None,
     };
 
-    // Step 1: recover a crashed swap before reading `dest`.
-    recover_or_sweep_dest_baks(dest);
+    // Step 1: recover or safely retire any prior crash `*.lrgex_bak.*` BEFORE reading `dest`.
+    let pre_recovered_kept = match recover_or_retire_dest_baks(source, dest) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
 
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -2566,7 +2976,13 @@ fn restore_payload_safe(
         }
     }
 
-    // Step 2: stage backup into hidden+temp dir on the same volume as `dest`.
+    let orig_dest_attrs = if dest.exists() {
+        get_settable_attrs(dest)
+    } else {
+        None
+    };
+
+    // Step 2: stage backup into hidden dir on the same volume as `dest`.
     let temp_dir = new_staging_dir(dest);
     let stage_res = match payload {
         RestorePayload::Archive(arch) => unpack_into_staging(arch, &temp_dir),
@@ -2598,6 +3014,12 @@ fn restore_payload_safe(
     for be in &backup_entries {
         backup_by_key.insert(be.key.clone(), be);
     }
+    let (backup_non_empty_keys, backup_ancestor_dirs) = build_clash_index(
+        backup_entries
+            .iter()
+            .filter(|be| !matches!(be.kind, TreeEntryKind::EmptyDir))
+            .map(|be| be.key.as_str()),
+    );
 
     // Database companions: whenever a file `P` is in the backup, any PC file
     // `P-wal`, `P-shm`, or `P-journal` belongs with it and goes to Before restore
@@ -2629,9 +3051,7 @@ fn restore_payload_safe(
     for pe in &pc_entries {
         let is_empty_dir = matches!(pe.kind, TreeEntryKind::EmptyDir);
         let in_backup = backup_by_key.get(&pe.key).copied();
-        let clashes = backup_entries.iter().any(|be| {
-            !matches!(be.kind, TreeEntryKind::EmptyDir) && path_key_conflicts(&pe.key, &be.key)
-        });
+        let clashes = key_clashes_with_index(&pe.key, &backup_non_empty_keys, &backup_ancestor_dirs);
         let is_db_comp = db_comp_keys.contains(&pe.key);
         let is_db_main_forced = db_main_with_comp.contains(&pe.key);
 
@@ -2680,7 +3100,6 @@ fn restore_payload_safe(
                         to_keep.push(pe.clone());
                     }
                 } else {
-                    // Normal version restore removes PC-only files too -> keep them first!
                     to_keep.push(pe.clone());
                 }
             }
@@ -2721,7 +3140,8 @@ fn restore_payload_safe(
         }
     };
 
-    // Step 5: copy PC-only files/links into `temp_dir` BEFORE the swap.
+    // Step 5: place PC-only files/links into `temp_dir` BEFORE the swap
+    // (hard links for non-read-only files on same disk, attribute-preserving copy fallback).
     if !pc_only_to_copy.is_empty() {
         #[cfg(test)]
         if take_test_restore_fault(TestRestoreFault::FailCopyingPcOnly) {
@@ -2732,14 +3152,22 @@ fn restore_payload_safe(
         for pe in &pc_only_to_copy {
             let dst_in_stage = temp_dir.join(&pe.rel);
             let res = match &pe.kind {
-                TreeEntryKind::File => copy_file_preserve(&pe.abs, &dst_in_stage),
+                TreeEntryKind::File => place_pc_only_file(&pe.abs, &dst_in_stage),
                 TreeEntryKind::Link {
                     target,
                     is_junction,
                     is_dir_link,
                 } => recreate_link(&dst_in_stage, target, *is_junction, *is_dir_link),
-                TreeEntryKind::EmptyDir => std::fs::create_dir_all(&dst_in_stage)
-                    .map_err(|e| format!("create dir '{}': {}", dst_in_stage.display(), e)),
+                TreeEntryKind::EmptyDir => {
+                    let r = std::fs::create_dir_all(&dst_in_stage)
+                        .map_err(|e| format!("create dir '{}': {}", dst_in_stage.display(), e));
+                    if r.is_ok() {
+                        if let Some(a) = get_settable_attrs(&pe.abs) {
+                            set_file_attrs(&dst_in_stage, a);
+                        }
+                    }
+                    r
+                }
             };
             if let Err(e) = res {
                 remove_tree_readonly_safe(&temp_dir);
@@ -2750,25 +3178,43 @@ fn restore_payload_safe(
     }
 
     // Step 6: atomic swap `dest` <-> `temp_dir`.
+    // Unique bak name per swap — NEVER overwrites or blindly deletes an existing bak.
+    let bak_seq = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static BAK_SEQ: AtomicU64 = AtomicU64::new(0);
+        BAK_SEQ.fetch_add(1, Ordering::SeqCst)
+    };
     let backup_name = dest
         .parent()
         .map(|p| {
             p.join(format!(
-                "{}.lrgex_bak.{}",
+                "{}.lrgex_bak.{}_{}",
                 dest.file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default(),
-                std::process::id()
+                std::process::id(),
+                bak_seq
             ))
         })
         .unwrap_or_else(|| dest.with_extension("lrgex_bak"));
-    remove_tree_readonly_safe(&backup_name);
 
     #[cfg(test)]
     if take_test_restore_fault(TestRestoreFault::FailBeforeSwapRenameDest) {
         remove_tree_readonly_safe(&temp_dir);
         rollback_new_br(&created_br);
         return fail("simulated failure before swap".into());
+    }
+
+    #[cfg(test)]
+    run_test_before_swap_hook(dest);
+
+    // Clear the staging HIDDEN bit and restore the original folder's non-readonly
+    // attributes on `temp_dir` BEFORE the rename so `dest` is never hidden.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+        let pre_attrs = orig_dest_attrs.unwrap_or(0) & !FILE_ATTRIBUTE_READONLY;
+        set_file_attrs(&temp_dir, pre_attrs);
     }
 
     if dest.exists() && std::fs::rename(dest, &backup_name).is_err() {
@@ -2779,9 +3225,6 @@ fn restore_payload_safe(
 
     #[cfg(test)]
     if take_test_restore_fault(TestRestoreFault::FailAfterRenameDestBeforeRenameTemp) {
-        // Simulates an abrupt process kill right after `rename(dest, bak)` and
-        // BEFORE `rename(temp_dir, dest)`: leaves `bak` and `temp_dir` on disk
-        // without rolling back, so the test can verify crash recovery!
         return fail("simulated kill during swap window".into());
     }
 
@@ -2794,6 +3237,15 @@ fn restore_payload_safe(
         return fail(format!("swap failed: {}", e));
     }
 
+    // Restore original folder read-only bit if the folder had it (e.g. customized Windows folders).
+    #[cfg(windows)]
+    if let Some(attrs) = orig_dest_attrs {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+        if attrs & FILE_ATTRIBUTE_READONLY != 0 {
+            set_file_attrs(dest, attrs);
+        }
+    }
+
     #[cfg(test)]
     if take_test_restore_fault(TestRestoreFault::FailAfterSwapBeforeCleanupBak) {
         let (br_id, kept_count) = match created_br {
@@ -2803,28 +3255,42 @@ fn restore_payload_safe(
         return RestoreDetails {
             ok: true,
             message: String::new(),
-            kept_count,
+            kept_count: kept_count + pre_recovered_kept,
             before_restore_id: br_id,
         };
     }
 
-    remove_tree_readonly_safe(&backup_name);
+    // Retire `backup_name` through the ONE proof-before-delete function:
+    // any file added or edited in `dest` between Step 3 and Step 6 is saved to
+    // Before restore before `backup_name` is removed! If saving fails, `backup_name` stays.
+    let race_kept = match retire_dest_bak(source, dest, &backup_name) {
+        Ok(n) => n,
+        Err(e) => {
+            crate::synclog::write(&format!(
+                "  [WARN] kept backup dir '{}' because verifying/saving failed: {}",
+                backup_name.display(),
+                e
+            ));
+            0
+        }
+    };
 
     let (br_id, kept_count) = match created_br {
         Some((id, _, count)) => (Some(id), count),
         None => (None, 0),
     };
-    if kept_count > 0 {
+    let total_kept = kept_count + pre_recovered_kept + race_kept;
+    if total_kept > 0 {
         crate::synclog::write(&format!(
             "  [KEEP] {} file(s) saved to Before restore ({})",
-            kept_count,
+            total_kept,
             br_id.as_deref().unwrap_or("")
         ));
     }
     RestoreDetails {
         ok: true,
         message: String::new(),
-        kept_count,
+        kept_count: total_kept,
         before_restore_id: br_id,
     }
 }

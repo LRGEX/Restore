@@ -2024,6 +2024,13 @@ pub fn run() -> Option<std::path::PathBuf> {
                         })
                     );
                     let is_empty = updated.is_empty();
+                    let br_count = updated.iter().filter(|v| v.is_before_restore).count() as i32;
+                    let br_files: i32 = updated
+                        .iter()
+                        .filter(|v| v.is_before_restore)
+                        .map(|v| v.file_count.unwrap_or(0) as i32)
+                        .sum();
+                    set_cached_before_restore_dot(&source, br_count, br_files);
                     *vs.borrow_mut() = (updated, source);
                     a.set_versions_has_before_restore(has_br);
                     a.set_versions_list(slint::ModelRc::new(model));
@@ -2842,17 +2849,82 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
     None
 }
 
+fn before_restore_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (i32, i32)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (i32, i32)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn dot_cache_key(path: &str) -> String {
+    crate::pathutil::expand(path).to_lowercase()
+}
+
+fn set_cached_before_restore_dot(path: &str, count: i32, files: i32) {
+    if let Ok(mut map) = before_restore_cache().lock() {
+        map.insert(dot_cache_key(path), (count, files));
+    }
+}
+
+/// Refresh the orange `"Before restore"` dots on a background worker thread so
+/// the GUI thread never blocks waiting on the cloud drive's `_versions` folder.
+fn spawn_refresh_before_restore_dots(w: slint::Weak<App>, paths: Vec<String>) {
+    static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if paths.is_empty()
+        || RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let summaries = ops::before_restore_summaries(&paths);
+        if let Ok(mut map) = before_restore_cache().lock() {
+            for (p, count, files) in &summaries {
+                map.insert(dot_cache_key(p), (*count as i32, *files as i32));
+            }
+        }
+        let updates: std::collections::HashMap<String, (i32, i32)> = summaries
+            .into_iter()
+            .map(|(p, c, f)| (dot_cache_key(&p), (c as i32, f as i32)))
+            .collect();
+        let _ = w.upgrade_in_event_loop(move |a| {
+            let model = a.get_folders();
+            for i in 0..model.row_count() {
+                if let Some(mut entry) = model.row_data(i) {
+                    let k = dot_cache_key(&entry.path.to_string());
+                    if let Some(&(c, f)) = updates.get(&k) {
+                        if entry.before_restore_count != c || entry.before_restore_files != f {
+                            entry.before_restore_count = c;
+                            entry.before_restore_files = f;
+                            model.set_row_data(i, entry);
+                        }
+                    }
+                }
+            }
+        });
+        RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
 fn refresh_folders(app: &App) {
     let folders = ops::list_folders_basic();
-    let model = VecModel::from_iter(folders.into_iter().map(|f| FolderEntry {
-        path: f.path.into(),
-        name: f.name.into(),
-        auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
-        is_game: f.is_game,
-        before_restore_count: f.before_restore_count.unwrap_or(0) as i32,
-        before_restore_files: f.before_restore_files.unwrap_or(0) as i32,
+    let paths: Vec<String> = folders.iter().map(|f| f.path.clone()).collect();
+    let cached = before_restore_cache()
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let model = VecModel::from_iter(folders.into_iter().map(|f| {
+        let (c, files) = cached.get(&dot_cache_key(&f.path)).copied().unwrap_or((0, 0));
+        FolderEntry {
+            path: f.path.into(),
+            name: f.name.into(),
+            auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
+            is_game: f.is_game,
+            before_restore_count: c,
+            before_restore_files: files,
+        }
     }));
     app.set_folders(slint::ModelRc::new(model));
+    spawn_refresh_before_restore_dots(app.as_weak(), paths);
 }
 
 fn update_rc_label(app: &App) {

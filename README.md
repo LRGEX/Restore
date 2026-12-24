@@ -133,7 +133,7 @@ Your folders are now backed up automatically on your sync schedule.
 2. Open `LRGEXRestore.exe` from your home folder
 3. Click **"Restore Now"** — or enable auto-restore per folder to make it automatic
 
-Every folder goes back to its exact original path.
+Every folder goes back to its exact original path. Best is to restore first and then install your programs — if they are already installed that is fine too, your new files stay.
 
 ## Moving to a new PC
 
@@ -141,7 +141,7 @@ Every folder goes back to its exact original path.
 2. Run LRGEX Restore and pick that same backup folder — first setup recognizes an existing backup folder and connects it automatically without creating a new subfolder
 3. Press **"Restore Now"**
 
-The files come from your backup, not from the old disk:
+Best is to restore first and then install your programs — if they are already installed that is fine too, your new files stay. The files come from your backup, not from the old disk:
 
 - **Folders on the Windows drive** always restore to the Windows drive of the new PC — even if you plugged your old Windows disk in under another drive letter, and even if your Windows user name changed.
 - **Folders on a data disk** follow that disk to its new drive letter automatically when the disk is in the new PC. If the disk is not in the PC (or was replaced), use **Tools → Repair Missing Folders…** to pick the new location.
