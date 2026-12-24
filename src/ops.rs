@@ -8616,4 +8616,304 @@ mod tests {
         }
         let _ = std::fs::remove_dir(&link_in_src);
     }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_bug_a_locked_backup_rename_never_overwrites_old_versions() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fn read_archive_file(arch: &Path, name: &str) -> Vec<u8> {
+            let f = std::fs::File::open(arch).expect("open archive");
+            let dec = zstd::Decoder::new(f).expect("zstd decoder");
+            let mut tar = tar::Archive::new(dec);
+            for entry in tar.entries().expect("tar entries") {
+                let mut e = entry.expect("entry");
+                if e.header().entry_type().is_file()
+                    && e.path().unwrap().to_string_lossy().replace('\\', "/") == name
+                {
+                    let mut out = Vec::new();
+                    std::io::Read::read_to_end(&mut e, &mut out).unwrap();
+                    return out;
+                }
+            }
+            panic!("file '{}' not found in {}", name, arch.display());
+        }
+
+        let th = TempHome::new("bug_a_locked_rename");
+        let src = th.sources.join("VerTarget");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        add_folder_config(&src_str, true, false).unwrap();
+
+        let backup_file = config::backup_file_for(&src_str);
+
+        // Backup v1
+        std::fs::write(src.join("save.txt"), b"version-1-content").unwrap();
+        let (ok1, msg1) = sync::sync_pair_to_cloud(&src_str, &[], 5, false);
+        assert!(ok1, "v1 backup failed: {}", msg1);
+
+        // Wait 1.1s so v1 and v2 have distinct snapshot timestamps on current code too.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        // Backup v2 -> v1 becomes a snapshot in _versions
+        std::fs::write(src.join("save.txt"), b"version-2-content-longer").unwrap();
+        let (ok2, msg2) = sync::sync_pair_to_cloud(&src_str, &[], 5, false);
+        assert!(ok2, "v2 backup failed: {}", msg2);
+
+        let vers_before = list_versions_for_source(&src_str);
+        assert_eq!(vers_before.len(), 1, "expected 1 version after v2 backup");
+        let v1_arch = std::fs::read_dir(&vers_before[0].path)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().and_then(|x| x.to_str()) == Some("zst"))
+            .unwrap()
+            .path();
+        assert_eq!(read_archive_file(&v1_arch, "save.txt"), b"version-1-content");
+        assert_eq!(read_archive_file(&backup_file, "save.txt"), b"version-2-content-longer");
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+
+        // Edit to v3, then lock backup_file against rename (FILE_SHARE_READ | FILE_SHARE_WRITE,
+        // NO FILE_SHARE_DELETE — the exact lock shape where MoveFileExW fails and fs::copy would
+        // write into the existing inode and overwrite every hard-linked version!).
+        std::fs::write(src.join("save.txt"), b"version-3-content-newest-overwrite").unwrap();
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE (no FILE_SHARE_DELETE!)
+            .open(&backup_file)
+            .expect("open backup with no-delete lock");
+
+        let (ok3, _msg3) = sync::sync_pair_to_cloud(&src_str, &[], 5, false);
+        drop(lock_handle);
+
+        assert!(
+            !ok3,
+            "sync must FAIL when backup file is locked against rename (must NEVER fs::copy into existing backup!)"
+        );
+        // Live backup must still be v2, NOT v3; v1 snapshot must still be v1; no extra snapshot left behind!
+        assert_eq!(
+            read_archive_file(&backup_file, "save.txt"),
+            b"version-2-content-longer",
+            "locked backup file must stay untouched as v2"
+        );
+        assert_eq!(
+            read_archive_file(&v1_arch, "save.txt"),
+            b"version-1-content",
+            "v1 snapshot must NEVER be overwritten!"
+        );
+        let vers_after_fail = list_versions_for_source(&src_str);
+        assert_eq!(
+            vers_after_fail.len(),
+            1,
+            "failed swap must roll back any snapshot just created, found {}",
+            vers_after_fail.len()
+        );
+
+        // Once unlocked, next sync succeeds cleanly and preserves all 3 distinct versions!
+        let (ok4, msg4) = sync::sync_pair_to_cloud(&src_str, &[], 5, false);
+        assert!(ok4, "sync after unlock must succeed: {}", msg4);
+        assert_eq!(
+            read_archive_file(&backup_file, "save.txt"),
+            b"version-3-content-newest-overwrite"
+        );
+        let vers_final = list_versions_for_source(&src_str);
+        assert_eq!(vers_final.len(), 2, "expected 2 versions (v2 and v1)");
+        let mut contents: Vec<Vec<u8>> = vers_final
+            .iter()
+            .map(|v| {
+                let arch = std::fs::read_dir(&v.path)
+                    .unwrap()
+                    .flatten()
+                    .find(|e| e.path().extension().and_then(|x| x.to_str()) == Some("zst"))
+                    .unwrap()
+                    .path();
+                read_archive_file(&arch, "save.txt")
+            })
+            .collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec![
+                b"version-1-content".to_vec(),
+                b"version-2-content-longer".to_vec()
+            ],
+            "each saved version must keep the exact content of its day"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_bug_b_changing_or_locked_big_file_never_breaks_backup() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                hfile: windows_sys::Win32::Foundation::HANDLE,
+                dwflags: u32,
+                dwreserved: u32,
+                nnumberofbytestolocklow: u32,
+                nnumberofbytestolockhigh: u32,
+                lpoverlapped: *mut Overlapped,
+            ) -> i32;
+            fn UnlockFileEx(
+                hfile: windows_sys::Win32::Foundation::HANDLE,
+                dwreserved: u32,
+                nnumberofbytestounlocklow: u32,
+                nnumberofbytestounlockhigh: u32,
+                lpoverlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: windows_sys::Win32::Foundation::HANDLE,
+        }
+
+        const NINE_MB: usize = 9 * 1024 * 1024;
+        let payload_9mb = vec![0x5Au8; NINE_MB];
+
+        // --- Sub-case 1: File > BIG_FILE GROWS while streaming ---
+        {
+            let th = TempHome::new("bug_b_grow");
+            let src = th.sources.join("GrowFolder");
+            std::fs::create_dir_all(&src).unwrap();
+            let big = src.join("a_big.bin");
+            let after = src.join("z_after.txt");
+            std::fs::write(&big, &payload_9mb).unwrap();
+            std::fs::write(&after, b"after-grow-ok").unwrap();
+
+            let big_clone = big.clone();
+            sync::set_test_big_file_read_hook(Some(Box::new(move || {
+                let mut f = std::fs::OpenOptions::new().append(true).open(&big_clone).unwrap();
+                f.write_all(&vec![0xFFu8; 1024 * 1024]).unwrap();
+            })));
+            let arch = th.home.join("grow.tar.zst");
+            let (ok, skipped) = sync::compress_folder(&src, &arch, &[], None);
+            sync::set_test_big_file_read_hook(None);
+            assert!(ok, "compress of growing big file must succeed");
+            assert!(skipped.is_empty(), "growing big file must not be skipped: {:?}", skipped);
+
+            let out = th.sources.join("grow_out");
+            let (dok, dmsg) = sync::decompress_archive(&arch, &out);
+            assert!(dok, "archive after growing big file must unpack cleanly: {}", dmsg);
+            assert_eq!(
+                std::fs::metadata(out.join("a_big.bin")).unwrap().len(),
+                NINE_MB as u64,
+                "growing big file must be saved with exact header size (9 MB)"
+            );
+            assert_eq!(
+                std::fs::read(out.join("z_after.txt")).unwrap(),
+                b"after-grow-ok",
+                "file after growing big file must remain readable"
+            );
+        }
+
+        // --- Sub-case 2: File > BIG_FILE SHRINKS while streaming ---
+        {
+            let th = TempHome::new("bug_b_shrink");
+            let src = th.sources.join("ShrinkFolder");
+            std::fs::create_dir_all(&src).unwrap();
+            let big = src.join("a_big.bin");
+            let after = src.join("z_after.txt");
+            std::fs::write(&big, &payload_9mb).unwrap();
+            std::fs::write(&after, b"after-shrink-ok").unwrap();
+
+            let big_clone = big.clone();
+            sync::set_test_big_file_read_hook(Some(Box::new(move || {
+                let f = std::fs::OpenOptions::new().write(true).open(&big_clone).unwrap();
+                f.set_len(4 * 1024 * 1024).unwrap();
+            })));
+            let arch = th.home.join("shrink.tar.zst");
+            let (ok, skipped) = sync::compress_folder(&src, &arch, &[], None);
+            sync::set_test_big_file_read_hook(None);
+            assert!(ok, "compress with shrinking big file must still back up other files");
+            assert!(
+                skipped.iter().any(|s| s.ends_with("a_big.bin")),
+                "shrinking big file must be reported in skipped list, got {:?}",
+                skipped
+            );
+
+            let out = th.sources.join("shrink_out");
+            let (dok, dmsg) = sync::decompress_archive(&arch, &out);
+            assert!(dok, "archive after shrinking big file must unpack cleanly: {}", dmsg);
+            assert!(
+                !out.join("a_big.bin").exists(),
+                "shrinking big file must be left out (never saved half/corrupt)"
+            );
+            assert_eq!(
+                std::fs::read(out.join("z_after.txt")).unwrap(),
+                b"after-shrink-ok",
+                "file after shrinking big file must be preserved"
+            );
+        }
+
+        // --- Sub-case 3: File > BIG_FILE has a LOCKED BYTE RANGE in the middle ---
+        {
+            let th = TempHome::new("bug_b_mid_lock");
+            let src = th.sources.join("MidLockFolder");
+            std::fs::create_dir_all(&src).unwrap();
+            let big = src.join("a_big.bin");
+            let after = src.join("z_after.txt");
+            std::fs::write(&big, &payload_9mb).unwrap();
+            std::fs::write(&after, b"after-mid-lock-ok").unwrap();
+
+            let locker = std::fs::OpenOptions::new().read(true).write(true).open(&big).unwrap();
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: (4 * 1024 * 1024) as u32,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            };
+            const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+            let locked = unsafe {
+                LockFileEx(
+                    locker.as_raw_handle() as _,
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    (1024 * 1024) as u32,
+                    0,
+                    &mut ov,
+                )
+            };
+            assert_ne!(locked, 0, "LockFileEx failed");
+
+            let arch = th.home.join("midlock.tar.zst");
+            let (ok, skipped) = sync::compress_folder(&src, &arch, &[], None);
+
+            unsafe {
+                UnlockFileEx(locker.as_raw_handle() as _, 0, (1024 * 1024) as u32, 0, &mut ov);
+            }
+            drop(locker);
+
+            assert!(
+                ok,
+                "one big file with a locked byte range must NOT fail the whole folder backup"
+            );
+            assert!(
+                skipped.iter().any(|s| s.ends_with("a_big.bin")),
+                "mid-locked big file must be reported in skipped list, got {:?}",
+                skipped
+            );
+
+            let out = th.sources.join("midlock_out");
+            let (dok, dmsg) = sync::decompress_archive(&arch, &out);
+            assert!(dok, "archive after mid-locked big file must unpack cleanly: {}", dmsg);
+            assert!(
+                !out.join("a_big.bin").exists(),
+                "mid-locked big file must be left out (never saved half/corrupt)"
+            );
+            assert_eq!(
+                std::fs::read(out.join("z_after.txt")).unwrap(),
+                b"after-mid-lock-ok",
+                "file after mid-locked big file must be preserved"
+            );
+        }
+    }
 }

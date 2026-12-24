@@ -1224,9 +1224,25 @@ mod tests {
     }
 }
 
-/// Compress a source directory to a .tar.zst. Files are read in parallel batches
-/// (rayon) and written to the tar stream in order. `prewalked` lets the caller
-/// share the change-detection walk (one walk total).
+#[cfg(test)]
+thread_local! {
+    static TEST_BIG_FILE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_big_file_read_hook(hook: Option<Box<dyn FnOnce()>>) {
+    TEST_BIG_FILE_READ_HOOK.with(|c| *c.borrow_mut() = hook);
+}
+
+#[cfg(test)]
+fn run_test_big_file_read_hook() {
+    let hook = TEST_BIG_FILE_READ_HOOK.with(|c| c.borrow_mut().take());
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 struct ByteReader<R: std::io::Read> {
     inner: R,
     progress: crate::synclog::Progress,
@@ -1234,12 +1250,17 @@ struct ByteReader<R: std::io::Read> {
 
 impl<R: std::io::Read> std::io::Read for ByteReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        run_test_big_file_read_hook();
         let n = self.inner.read(buf)?;
         if n > 0 { self.progress.tick_bytes(n as u64); }
         Ok(n)
     }
 }
 
+/// Compress a source directory to a .tar.zst. Files are read in parallel batches
+/// (rayon) and written to the tar stream in order. `prewalked` lets the caller
+/// share the change-detection walk (one walk total).
 pub fn compress_folder(
     source: &Path,
     dest: &Path,
