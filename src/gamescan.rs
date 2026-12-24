@@ -384,6 +384,59 @@ fn known(protect: &Path, seen: &Path, game: &Game, place: Place) -> FoundSave {
     }
 }
 
+/// For each folder: does the games list know it as a game save on this PC?
+/// Reuses the same `known_games` search as Find Game Saves. A folder counts when
+/// it is the folder Find Game Saves would offer (`protect`), the folder where the
+/// save was seen (`found`), or any folder between those two — never a parent like
+/// `Documents`, `My Games`, or a shared company folder.
+#[cfg(windows)]
+pub fn are_known_game_saves(folders: &[PathBuf]) -> Vec<bool> {
+    if folders.is_empty() {
+        return Vec::new();
+    }
+    let places = Places::of_this_pc();
+    if !folders.iter().any(|f| could_be_known_save(f, &places)) {
+        return vec![false; folders.len()];
+    }
+    let games = games_list::load(places.local.as_deref());
+    are_known_game_saves_in(folders, &places, &games)
+}
+
+fn could_be_known_save(folder: &Path, places: &Places) -> bool {
+    if is_too_big(folder, places) {
+        return false;
+    }
+    let dir = comparable(&folder.to_string_lossy());
+    places
+        .roots()
+        .any(|root| is_inside(&dir, &comparable(&root.to_string_lossy())))
+}
+
+fn are_known_game_saves_in(folders: &[PathBuf], places: &Places, games: &[Game]) -> Vec<bool> {
+    if folders.is_empty() || !folders.iter().any(|f| could_be_known_save(f, places)) {
+        return vec![false; folders.len()];
+    }
+    let mut hits = Vec::new();
+    known_games(places, games, &mut hits);
+    hits.retain(|f| !is_too_big(&f.protect, places));
+    let ranges: Vec<(String, String)> = hits
+        .iter()
+        .map(|f| (comparable(&f.protect.to_string_lossy()), comparable(&f.found.to_string_lossy())))
+        .collect();
+    folders
+        .iter()
+        .map(|folder| {
+            if is_too_big(folder, places) {
+                return false;
+            }
+            let dir = comparable(&folder.to_string_lossy());
+            ranges
+                .iter()
+                .any(|(protect, found)| is_inside(&dir, protect) && is_inside(found, &dir))
+        })
+        .collect()
+}
+
 /// For each folder: does the list say that the folders in it are the IDs of players?
 #[cfg(windows)]
 pub fn are_player_id_folders(parents: &[PathBuf]) -> Vec<bool> {
@@ -1136,5 +1189,93 @@ mod tests {
         let dir = "AppData/Local/ReadyOrNot/Saved/SaveGames";
         assert_eq!(search_with_list(&t, &[], &list, &[]), one(dir, "Ready or Not", true));
         assert_eq!(search_with_list(&t, &[], &list, &["AppData/Local/ReadyOrNot"]), []);
+    }
+
+    #[test]
+    fn test_are_known_game_saves_matches_games_and_rejects_parents_and_programs() {
+        let t = TestDir::new("known_circle");
+        // Known game whose protect folder (Thing) is above an ID and found folder (765/data)
+        t.file("AppData/Local/Thing/765/data/slot.x", "x");
+        t.file("AppData/Local/Thing/765/data/extra/misc.txt", "x");
+        // Shared company parent with multiple games inside
+        t.file("Documents/Company/One/a.x", "x");
+        t.file("Documents/Company/Two/a.x", "x");
+        t.file("Documents/My Games/Skyrim/a.x", "x");
+        // Program & unknown folder
+        t.file("AppData/Roaming/RobotProgram/settings.json", "x");
+        t.file("Documents/Work/Notes/todo.txt", "x");
+
+        let places = Places::of_profile(&t.path(""));
+        let list = [
+            listed("The Thing", &[(Place::Local, "thing/*/data")]),
+            listed("Wrong", &[(Place::Documents, "company")]),
+            listed("One", &[(Place::Documents, "company/one")]),
+            listed("Two", &[(Place::Documents, "company/two")]),
+            listed("Skyrim", &[(Place::Documents, "my games/skyrim")]),
+            listed("Fallout", &[(Place::Documents, "my games/fallout")]),
+            listed("Oblivion", &[(Place::Documents, "my games/oblivion")]),
+        ];
+
+        assert!(are_known_game_saves_in(&[], &places, &list).is_empty());
+
+        let cases = [
+            // Offered folder (`protect`), folder between `protect` and `found`, and `found`
+            (t.path("AppData/Local/Thing"), true),
+            (t.path("AppData/Local/Thing/765"), true),
+            (t.path("AppData/Local/Thing/765/data"), true),
+            // Below `found`: does not count
+            (t.path("AppData/Local/Thing/765/data/extra"), false),
+            // Known game inside shared parent counts, but the shared parents never do
+            (t.path("Documents/Company/One"), true),
+            (t.path("Documents/Company"), false),
+            (t.path("Documents/My Games"), false),
+            (t.path("Documents"), false),
+            (t.path("AppData/Roaming"), false),
+            // Program and unknown folders never count
+            (t.path("AppData/Roaming/RobotProgram"), false),
+            (t.path("Documents/Work/Notes"), false),
+            (PathBuf::from(r"C:\Completely\Outside\Folder"), false),
+        ];
+        let inputs: Vec<PathBuf> = cases.iter().map(|(p, _)| p.clone()).collect();
+        let got = are_known_game_saves_in(&inputs, &places, &list);
+        for ((path, expected), actual) in cases.iter().zip(got) {
+            assert_eq!(actual, *expected, "path={}", path.display());
+        }
+    }
+
+    #[test]
+    fn test_are_known_game_saves_with_built_in_list_recognizes_sekiro() {
+        let t = TestDir::new("known_circle_builtin");
+        t.file("AppData/Roaming/Sekiro/76561190000000001/S0000.sl2", "x");
+        t.file("AppData/Roaming/RobotProgram/settings.json", "x");
+        t.file("Documents/My Games/Something/a.txt", "x");
+        t.file("Documents/UnknownFolder/a.txt", "x");
+
+        let places = Places::of_profile(&t.path(""));
+        let t0 = std::time::Instant::now();
+        let games = games_list::load(None);
+        let load_ms = t0.elapsed().as_millis();
+        let cases = [
+            (t.path("AppData/Roaming/Sekiro"), true),
+            (t.path("AppData/Roaming/Sekiro/76561190000000001"), true),
+            (t.path("AppData/Roaming/RobotProgram"), false),
+            (t.path("Documents/My Games"), false),
+            (t.path("Documents"), false),
+            (t.path("Documents/UnknownFolder"), false),
+        ];
+        let inputs: Vec<PathBuf> = cases.iter().map(|(p, _)| p.clone()).collect();
+        let t1 = std::time::Instant::now();
+        let got = are_known_game_saves_in(&inputs, &places, &games);
+        let match_ms = t1.elapsed().as_millis();
+        println!(
+            "list check timing: load={}ms, match={}ms, total={}ms ({} games)",
+            load_ms,
+            match_ms,
+            load_ms + match_ms,
+            games.len()
+        );
+        for ((path, expected), actual) in cases.iter().zip(got) {
+            assert_eq!(actual, *expected, "path={}", path.display());
+        }
     }
 }

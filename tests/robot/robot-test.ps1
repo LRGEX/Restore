@@ -337,6 +337,20 @@ Test 'After a restore the save moves to the new player ID' {
     'both games found their save, the old IDs are unchanged'
 }
 
+Test 'Adding a known game by hand lights up its game circle' {
+    $sekiro = "$env:APPDATA\Sekiro"
+    $before = Get-Protected
+    try {
+        Good add $sekiro --no-sync | Out-Null
+        $entry = @((Json list).folders | Where-Object path -eq $sekiro)
+        Need ($entry.Count -eq 1 -and $entry[0].is_game -eq $true) "Sekiro was not marked as a game: $($entry | ConvertTo-Json -Compress)"
+        'Sekiro added by hand has is_game = true'
+    } finally {
+        Good remove $sekiro --delete-backup --yes | Out-Null
+        Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    }
+}
+
 # ==================== WHEN SOMETHING GOES WRONG ====================
 
 Write-Host "`n== When something goes wrong" -ForegroundColor Cyan

@@ -53,6 +53,7 @@ impl TempCliEnv {
         Command::new(BIN)
             .args(args)
             .env("LRGEX_RESTORE_HOME", &self.home)
+            .env("LRGEX_TEST_SCAN_PROFILE", self.root.join("scan_profile"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -64,6 +65,7 @@ impl TempCliEnv {
         let mut c = Command::new(BIN);
         c.args(args)
             .env("LRGEX_RESTORE_HOME", &self.home)
+            .env("LRGEX_TEST_SCAN_PROFILE", self.root.join("scan_profile"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

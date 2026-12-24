@@ -981,6 +981,12 @@ pub fn run() -> Option<std::path::PathBuf> {
 
     // Initial state
     refresh_folders(&app);
+    // Check still-grey folders once against the games list on a worker thread.
+    // Any newly detected IsGame flag is persisted to config and picked up by the
+    // 500ms config-fingerprint timer automatically.
+    if !cfg0.unread {
+        std::thread::spawn(ops::mark_known_game_folders);
+    }
     let h = health::get_health();
     let init_health_text: slint::SharedString = if h.reason.is_empty() {
         format!(" {} ", h.label).into()
@@ -1098,24 +1104,30 @@ pub fn run() -> Option<std::path::PathBuf> {
                 }
                 let leaf = ops::leaf_name(&path);
                 let prompt = format!("Enable auto-restore for '{}'?", leaf);
-                let Some(add_res) = prompt_and_add_folder(&path, cfg.unread, "Auto-Restore", &prompt) else {
-                    return;
-                };
-                let outcome = match add_res {
-                    Ok(o) => o,
-                    Err(err) => {
-                        rfd::MessageDialog::new()
-                            .set_title("Error")
-                            .set_description(&err)
-                            .set_buttons(rfd::MessageButtons::Ok)
-                            .show();
-                        return;
-                    }
-                };
-                a.set_operation_running(true);
-                a.set_status_text(format!("Compressing {}...", outcome.name).into());
+                let unread = cfg.unread;
                 let w3 = w.clone();
+                // Run the dialog, config save (which may consult the games list), and
+                // initial sync on a worker thread so the window is never blocked.
                 std::thread::spawn(move || {
+                    let Some(add_res) = prompt_and_add_folder(&path, unread, "Auto-Restore", &prompt) else {
+                        return;
+                    };
+                    let outcome = match add_res {
+                        Ok(o) => o,
+                        Err(err) => {
+                            rfd::MessageDialog::new()
+                                .set_title("Error")
+                                .set_description(&err)
+                                .set_buttons(rfd::MessageButtons::Ok)
+                                .show();
+                            return;
+                        }
+                    };
+                    let status = format!("Compressing {}...", outcome.name);
+                    let _ = w3.upgrade_in_event_loop(move |a| {
+                        a.set_operation_running(true);
+                        a.set_status_text(status.into());
+                    });
                     let msg = match ops::sync_one(&outcome.path, true) {
                         Ok(r) => r.message,
                         Err(e) => e,
