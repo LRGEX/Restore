@@ -2857,9 +2857,10 @@ fn next_snapshot_dir(versions_folder: &Path) -> PathBuf {
     versions_folder.join(compact_timestamp())
 }
 
-/// Shared hard-link (0 extra data bytes) with atomic copy-to-temp-then-rename
-/// fallback (for virtual cloud drives without hard links). NEVER writes into an
-/// existing file. Used by both `create_snapshot` and `create_before_this_windows_snapshot`.
+/// Shared hard-link (shares local NTFS extents; cloud sync uploads it as a separate
+/// backup copy until deleted) with atomic copy-to-temp-then-rename fallback (for
+/// virtual cloud drives without hard links). NEVER writes into an existing file.
+/// Used by both `create_snapshot` and `create_before_this_windows_snapshot`.
 fn link_or_copy_archive(backup_7z: &Path, dest_7z: &Path, staging_dir: &Path) -> Result<(), String> {
     #[cfg(test)]
     let force_copy = TEST_FORCE_SNAPSHOT_COPY.with(|c| c.get());
@@ -2939,14 +2940,15 @@ fn create_snapshot(backup_7z: &Path, versions_folder: &Path) -> Result<PathBuf, 
     Ok(snapshot_dir)
 }
 
-/// Preserve `backup_7z` as a permanent `"From before this Windows"` entry in
-/// `_versions/<key>/before_this_windows_<timestamp>/` using the same staging,
-/// `meta.json`, and hard-link-with-copy-fallback mechanism as `Before restore`
-/// and `create_snapshot`. Never pruned by `clean_versions`.
+/// Preserve `backup_7z` as a permanent `"From before this Windows"` entry under
+/// the exact pre-reserved `entry_id` (`_versions/<key>/<entry_id>/`), using the
+/// same staging, `meta.json`, and hard-link-with-copy-fallback mechanism as
+/// `Before restore` and `create_snapshot`. Never pruned by `clean_versions`.
 fn create_before_this_windows_snapshot(
     backup_7z: &Path,
     versions_folder: &Path,
     stored_file_count: usize,
+    entry_id: &str,
 ) -> Result<PathBuf, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2998,27 +3000,14 @@ fn create_before_this_windows_snapshot(
         return Err(format!("could not write metadata: {}", e));
     }
 
-    let base_id = format!(
-        "{}{}",
-        BEFORE_THIS_WINDOWS_PREFIX,
-        now.format("%Y%m%d_%H%M%S")
-    );
-    let mut final_dir = versions_folder.join(&base_id);
-    let mut suffix = 1usize;
-    while final_dir.exists() {
-        final_dir = versions_folder.join(format!("{}_{}", base_id, suffix));
-        suffix += 1;
-    }
+    let final_dir = versions_folder.join(entry_id);
     if let Err(e) = std::fs::rename(&tmp_dir, &final_dir) {
         remove_tree_readonly_safe(&tmp_dir);
         return Err(format!("could not publish From before this Windows: {}", e));
     }
     crate::synclog::write(&format!(
         "  [KEEP-OLD] preserved existing backup in Versions -> \"From before this Windows\" ({})",
-        final_dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()
+        entry_id
     ));
     Ok(final_dir)
 }
@@ -3065,7 +3054,7 @@ fn publish_verified_archive(
     backup_7z: &Path,
     versions_folder: Option<&Path>,
     written_entries: &[(bool, u64)],
-    preserve_before_this_windows: Option<usize>,
+    preserve_before_this_windows: Option<(&str, usize)>,
 ) -> Result<bool, String> {
     #[cfg(test)]
     if TEST_CORRUPT_TEMP_BEFORE_VERIFY.with(|c| c.get()) {
@@ -3092,12 +3081,17 @@ fn publish_verified_archive(
         _ => Vec::new(),
     };
 
+    let mut snapshotted_this_or_prev = false;
     let created_snapshot = match versions_folder {
         Some(vf) if backup_7z.exists() => {
-            if let Some(old_count) = preserve_before_this_windows {
-                if !has_before_this_windows(vf) {
-                    match create_before_this_windows_snapshot(backup_7z, vf, old_count) {
-                        Ok(dir) => Some(dir),
+            if let Some((entry_id, old_count)) = preserve_before_this_windows {
+                let target_dir = vf.join(entry_id);
+                if !target_dir.exists() {
+                    match create_before_this_windows_snapshot(backup_7z, vf, old_count, entry_id) {
+                        Ok(dir) => {
+                            snapshotted_this_or_prev = true;
+                            Some(dir)
+                        }
                         Err(e) => {
                             let _ = std::fs::remove_file(temp_7z);
                             crate::synclog::write(&format!(
@@ -3111,26 +3105,41 @@ fn publish_verified_archive(
                         }
                     }
                 } else {
-                    // Never create more than one "From before this Windows" per folder
-                    // (e.g. crash recovery after swap, or pre-existing entry from earlier format).
-                    match create_snapshot(backup_7z, vf) {
-                        Ok(dir) => Some(dir),
-                        Err(e) => {
-                            let _ = std::fs::remove_file(temp_7z);
-                            crate::synclog::write(&format!(
-                                "  [SNAP-FAIL] could not save previous version ({}) — backup NOT swapped",
-                                e
-                            ));
-                            return Err(format!(
-                                "could not save previous version ({}) — previous backup kept untouched",
-                                e
-                            ));
+                    // Crash recovery: `target_dir` for THIS reserved entry_id already exists.
+                    // Never create a double entry and never delete `target_dir` on swap failure.
+                    snapshotted_this_or_prev = true;
+                    let already_holds_current = backup_7z
+                        .file_name()
+                        .map(|n| is_same_hardlinked_file(&target_dir.join(n), backup_7z))
+                        .unwrap_or(false);
+                    if already_holds_current {
+                        // Crash happened after creating `target_dir` and BEFORE swapping `backup_7z`.
+                        None
+                    } else {
+                        // Crash happened AFTER swapping `backup_7z` and BEFORE clearing the list:
+                        // `target_dir` safely holds the pre-format backup; snapshot current `backup_7z` normally.
+                        match create_snapshot(backup_7z, vf) {
+                            Ok(dir) => Some(dir),
+                            Err(e) => {
+                                let _ = std::fs::remove_file(temp_7z);
+                                crate::synclog::write(&format!(
+                                    "  [SNAP-FAIL] could not save previous version ({}) — backup NOT swapped",
+                                    e
+                                ));
+                                return Err(format!(
+                                    "could not save previous version ({}) — previous backup kept untouched",
+                                    e
+                                ));
+                            }
                         }
                     }
                 }
             } else {
                 match create_snapshot(backup_7z, vf) {
-                    Ok(dir) => Some(dir),
+                    Ok(dir) => {
+                        snapshotted_this_or_prev = true;
+                        Some(dir)
+                    }
                     Err(e) => {
                         let _ = std::fs::remove_file(temp_7z);
                         crate::synclog::write(&format!(
@@ -3178,7 +3187,7 @@ fn publish_verified_archive(
         ));
     }
 
-    Ok(created_snapshot.is_some())
+    Ok(snapshotted_this_or_prev)
 }
 
 /// Delete old versioning snapshots
@@ -3495,14 +3504,31 @@ pub fn sync_pair_to_cloud_detailed(
             }
         }
 
-        let preserve_old = if old_backup_protected
+        // Choose and persist the exact `before_this_windows_*` entry ID in the per-PC
+        // list FIRST (before creating the entry dir) so any lock or mid-step crash is
+        // idempotent and never creates a double entry, while a second format gets a new ID.
+        let reserved_btw_id = if old_backup_protected
             && backup_7z.exists()
             && (content_changed || !unchanged_unreadable.is_empty())
         {
-            Some(stored_count)
+            match config::reserve_before_this_windows_id(&pair_key, &versions_folder) {
+                Ok(id) => Some(id),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&temp_7z);
+                    crate::synclog::write(&format!(
+                        "  [OLD-BACKUP-LIST-FAIL] {} — could not reserve entry ID ({}): backup NOT swapped",
+                        leaf, e
+                    ));
+                    return fail(format!(
+                        "could not update this PC's old-backup list ({}) — previous backup kept untouched",
+                        e
+                    ));
+                }
+            }
         } else {
             None
         };
+        let preserve_old = reserved_btw_id.as_deref().map(|id| (id, stored_count));
 
         // Verify completely -> snapshot previous backup (or From before this Windows)
         // -> atomic swap (retry ~60s on lock). Never copies into `backup_7z`; on any
@@ -3743,15 +3769,6 @@ pub fn is_before_this_windows_name(name: &str) -> bool {
 
 pub fn is_kept_snapshot_name(name: &str) -> bool {
     is_before_restore_name(name) || is_before_this_windows_name(name)
-}
-
-pub fn has_before_this_windows(versions_dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(versions_dir) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        e.path().is_dir() && is_before_this_windows_name(&e.file_name().to_string_lossy())
-    })
 }
 
 pub fn read_before_restore_meta(dir: &Path) -> Option<BeforeRestoreMeta> {
@@ -5197,63 +5214,39 @@ pub fn restore_snapshot_detailed(snapshot_dir: &Path, source: &str) -> RestoreDe
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let (policy, is_complete_restore) = if is_before_restore_name(&snap_name) {
+    let policy = if is_before_restore_name(&snap_name) {
         let replace_whole = read_before_restore_meta(snapshot_dir)
             .map(|m| m.replace_whole)
             .unwrap_or_else(|| is_source_known_game(source));
         if replace_whole {
-            (RestorePolicy::ReplaceWholeGame, true)
+            RestorePolicy::ReplaceWholeGame
         } else {
-            // Partial restore of kept files only — does NOT clear old-backup protection.
-            (RestorePolicy::MergeKeepNew, false)
+            RestorePolicy::MergeKeepNew
         }
     } else if is_before_this_windows_name(&snap_name) {
-        let p = if is_source_known_game(source) {
+        if is_source_known_game(source) {
             RestorePolicy::ReplaceWholeGame
         } else {
             RestorePolicy::ReplaceVersionKeepReplaced
-        };
-        (p, true)
+        }
     } else if is_source_known_game(source) {
-        (RestorePolicy::ReplaceWholeGame, true)
+        RestorePolicy::ReplaceWholeGame
     } else {
-        (RestorePolicy::ReplaceVersionKeepReplaced, true)
+        RestorePolicy::ReplaceVersionKeepReplaced
     };
 
-    // Look for .tar.zst file in the snapshot directory
-    let mut zst_archive: Option<PathBuf> = None;
+    // Restoring ANY snapshot (normal version, Before restore, or an earlier
+    // From before this Windows) does NOT contain the newest live backup, so it
+    // NEVER removes the folder from this PC's old-backups protection list.
     if let Ok(entries) = std::fs::read_dir(snapshot_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|e| e == "zst").unwrap_or(false) {
-                zst_archive = Some(path);
-                break;
+                return restore_payload_safe(source, RestorePayload::Archive(&path), policy);
             }
         }
     }
-    let det = match zst_archive {
-        Some(ref path) => restore_payload_safe(source, RestorePayload::Archive(path), policy),
-        None => restore_payload_safe(source, RestorePayload::RawDir(snapshot_dir), policy),
-    };
-
-    if det.ok && is_complete_restore {
-        let pair_key = config::pair_key(source);
-        if let Err(e) = config::remove_old_backup_key(&pair_key) {
-            crate::synclog::write(&format!(
-                "  [OLD-BACKUP-LIST-FAIL] could not update old-backups list after version restore: {}",
-                e
-            ));
-            return RestoreDetails {
-                ok: false,
-                message: format!(
-                    "folder was restored, but could not update this PC's old-backup list ({})",
-                    e
-                ),
-                ..det
-            };
-        }
-    }
-    det
+    restore_payload_safe(source, RestorePayload::RawDir(snapshot_dir), policy)
 }
 
 #[cfg(test)]

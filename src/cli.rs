@@ -518,6 +518,18 @@ fn require_home(json: bool) -> Result<(), i32> {
     }
 }
 
+/// Resolve the active home AND connect this Windows through `config::connect_home`
+/// before any mutating CLI command runs (e.g. `LRGEXRestore.exe sync`, `add`,
+/// `restore` started directly inside a backup folder on an unconnected Windows).
+/// If connecting fails, emits the error and touches nothing.
+fn require_connected_home(json: bool) -> Result<(), i32> {
+    require_home(json)?;
+    if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir()) {
+        return Err(emit_error(&err, EXIT_ERR, json));
+    }
+    Ok(())
+}
+
 // ==================== SINGLE-SOURCE HELP TABLE ====================
 
 struct HelpOption {
@@ -2141,7 +2153,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_restore(target.as_deref(), all, yes, json, quiet)
@@ -2158,7 +2170,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             yes,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_versions_restore(&target, &version_id, yes, json)
@@ -2169,7 +2181,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             yes,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_versions_delete(&target, &version_id, yes, json)
@@ -2187,7 +2199,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_add(&path, sync_now, auto_restore, json, quiet)
@@ -2198,7 +2210,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             yes,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_remove(&target, delete_backup, yes, json)
@@ -2209,7 +2221,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_sync(target.as_deref(), force, json, quiet)
@@ -2219,7 +2231,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             new_path,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_repair(&target, &new_path, json)
@@ -2231,19 +2243,19 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             cmd_config_show(json)
         }
         ParsedCommand::ConfigSetInterval { minutes, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_interval(minutes, json)
         }
         ParsedCommand::ConfigSetMaxVersions { n, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_max_versions(n, json)
         }
         ParsedCommand::ConfigSetExclusions { names, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_exclusions(names, json)
@@ -2253,7 +2265,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             enabled,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_auto_restore(&target, enabled, json)
@@ -2265,7 +2277,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             cmd_config_export(&file, json)
         }
         ParsedCommand::ConfigImport { file, yes, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_import(&file, yes, json)
@@ -2276,12 +2288,15 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
-                return code;
-            }
             if add {
+                if let Err(code) = require_connected_home(json) {
+                    return code;
+                }
                 cmd_scan_add(yes, json, quiet)
             } else {
+                if let Err(code) = require_home(json) {
+                    return code;
+                }
                 cmd_scan(json)
             }
         }

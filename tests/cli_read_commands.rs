@@ -1023,10 +1023,13 @@ fn test_corrupt_config_exits_1_without_touching_file_and_missing_config_is_empty
     std::fs::create_dir_all(&keep_backup).unwrap();
     std::fs::write(keep_backup.join("KeepMe.tar.zst"), b"keep").unwrap();
 
+    let os_state_broken = broken.root.join("os_state.json");
+    std::fs::write(&os_state_broken, "{}").unwrap();
     for flag in ["-sync", "-autorestore"] {
         let out = Command::new(&copied_exe)
             .arg(flag)
             .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &os_state_broken)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
@@ -1092,9 +1095,12 @@ fn test_legacy_autorestore_flag_stays_on_legacy_path() {
     let copied_exe = env.home.join("LRGEXRestore.exe");
     std::fs::copy(BIN, &copied_exe).unwrap();
 
+    let os_state_ar = env.root.join("os_state.json");
+    std::fs::write(&os_state_ar, "{}").unwrap();
     let out = Command::new(&copied_exe)
         .arg("-autorestore")
         .env_remove("LRGEX_RESTORE_HOME")
+        .env("LRGEX_TEST_OS_STATE", &os_state_ar)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

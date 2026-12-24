@@ -976,9 +976,14 @@ pub fn run() -> Option<std::path::PathBuf> {
         return setup_home(moved_from);
     }
 
-    // Starting the exe directly inside a backup folder when this Windows is not
-    // connected to it yet: go through the ONE shared connect_home path.
-    if config::canonical_home().is_none() {
+    // Starting the exe directly inside a backup folder:
+    // - When not connected yet, connects through the ONE shared connect_home path.
+    // - When already connected to this exact folder (e.g. first start after a 1.7.5
+    //   update), stamps `.lrgex/home-id` and `connected-home-id` without creating a list.
+    let already_this_home = config::canonical_home()
+        .map(|c| config::same_path(&config::script_dir().to_string_lossy(), &c.to_string_lossy()))
+        .unwrap_or(false);
+    if config::canonical_home().is_none() || already_this_home {
         if let Err(err) = config::connect_home(&config::script_dir(), None) {
             rfd::MessageDialog::new()
                 .set_title("Cannot Connect Backup Folder")

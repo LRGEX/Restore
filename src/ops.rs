@@ -11571,11 +11571,18 @@ mod tests {
                         }
                     }
                     6 => {
-                        // Simulate crash right AFTER creating From before this Windows (before clearing list):
-                        // re-inject the newest entry's exact ID into old-backups list.
-                        let kept = from_before_windows_entries(&src);
-                        if let Some(last) = kept.first() {
-                            let key = config::pair_key(&src);
+                        // Simulate realistic mid-step crashes:
+                        // (a) If key is currently protected (pending), simulate crash right AFTER
+                        //     reserving an entry ID in the list and BEFORE creating the dir.
+                        // (b) If key was just cleared (not protected), simulate crash right AFTER
+                        //     creating the newest entry + swap and BEFORE removing the key from list.
+                        let key = config::pair_key(&src);
+                        if config::is_old_backup_protected(&key).unwrap_or(false) {
+                            let _ = config::reserve_before_this_windows_id(
+                                &key,
+                                &config::trash_path_for(&src),
+                            );
+                        } else if let Some(last) = from_before_windows_entries(&src).first() {
                             let _ = std::fs::write(
                                 config::old_backups_list_path(),
                                 serde_json::json!({ "entries": { key: last.id } }).to_string(),

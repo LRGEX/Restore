@@ -191,17 +191,73 @@ pub fn remove_last_sync_marker() {
     let _ = std::fs::remove_file(old_shared_last_sync_marker_path());
 }
 
-// ==================== OLD-BACKUP PROTECTION LIST (PER PC) ====================
+// ==================== OLD-BACKUP PROTECTION LIST & HOME ID (PER PC) ====================
 // When this Windows connects to a backup folder it was not connected to before
-// and existing backups are already inside, we remember their pair keys here
-// (`%LOCALAPPDATA%\LRGEX\Restore\old-backups-<home_hash>.json`). Until a folder
-// is completely restored, verified unchanged, or safely preserved as
-// "From before this Windows", a backup on this PC will never overwrite it.
+// and existing backups are already inside, we remember their pair keys (and any
+// reserved `before_this_windows_*` entry ID) here:
+//   - `%LOCALAPPDATA%\LRGEX\Restore\old-backups-<home_hash>.json`
+//   - `%LOCALAPPDATA%\LRGEX\Restore\connected-home-id`
+//   - `<home>\.lrgex\home-id` (small random 32-hex ID proving a real folder move)
+// Until a folder's live backup is completely restored, verified unchanged, or
+// safely preserved under its reserved "From before this Windows" ID, a backup on
+// this PC will never overwrite it.
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct OldBackupsList {
     #[serde(default)]
+    entries: std::collections::BTreeMap<String, Option<String>>,
+    /// Legacy v1 list field accepted transparently on read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keys: Vec<String>,
+}
+
+/// Path of the random per-backup-folder ID stored inside `<home>\.lrgex\home-id`.
+pub fn home_id_path(home: &Path) -> PathBuf {
+    home.join(".lrgex").join("home-id")
+}
+
+/// Path of the connected home ID remembered on this PC (`%LOCALAPPDATA%\LRGEX\Restore\connected-home-id`).
+pub fn pc_connected_home_id_path() -> PathBuf {
+    crate::health::pc_state_dir().join("connected-home-id")
+}
+
+fn generate_home_id() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn read_trimmed_id(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read '{}': {}", path.display(), e)),
+    }
+}
+
+/// Ensure `<home>\.lrgex\home-id` exists and return `(id, created_now)`.
+fn ensure_home_id_in_folder(home: &Path) -> Result<(String, bool), String> {
+    let p = home_id_path(home);
+    if let Some(existing) = read_trimmed_id(&p)? {
+        return Ok((existing, false));
+    }
+    let id = generate_home_id();
+    write_atomic(&p, &id, false)
+        .map_err(|e| format!("cannot write '{}': {}", p.display(), e))?;
+    Ok((id, true))
+}
+
+/// Remove this PC's remembered connected-home-id. Called on Unlink from Windows.
+pub fn remove_pc_connected_home_id() {
+    let _ = std::fs::remove_file(pc_connected_home_id_path());
 }
 
 /// Path of this PC's protected old-backups list for `home`.
@@ -235,30 +291,41 @@ pub fn scan_existing_backup_keys(home_dir: &Path) -> Vec<String> {
     keys
 }
 
-fn load_old_backups_list_at(path: &Path) -> Result<Option<Vec<String>>, String> {
+fn load_old_backups_map_at(
+    path: &Path,
+) -> Result<Option<std::collections::BTreeMap<String, Option<String>>>, String> {
     match std::fs::read_to_string(path) {
         Ok(raw) => {
             let parsed: OldBackupsList = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid JSON in '{}': {}", path.display(), e))?;
-            Ok(Some(parsed.keys))
+            let mut map = parsed.entries;
+            for k in parsed.keys {
+                if !map.keys().any(|ek| ek.eq_ignore_ascii_case(&k)) {
+                    map.insert(k, None);
+                }
+            }
+            Ok(Some(map))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read '{}': {}", path.display(), e)),
     }
 }
 
-fn save_old_backups_list_at(path: &Path, keys: &[String]) -> Result<(), String> {
-    if keys.is_empty() {
+fn save_old_backups_map_at(
+    path: &Path,
+    entries: &std::collections::BTreeMap<String, Option<String>>,
+) -> Result<(), String> {
+    if entries.is_empty() {
         return match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("cannot remove '{}': {}", path.display(), e)),
         };
     }
-    let mut sorted = keys.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    let payload = OldBackupsList { keys: sorted };
+    let payload = OldBackupsList {
+        entries: entries.clone(),
+        keys: Vec::new(),
+    };
     let json = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("cannot serialize old-backups list: {}", e))?;
     write_atomic(path, json, false)
@@ -270,10 +337,50 @@ fn save_old_backups_list_at(path: &Path, keys: &[String]) -> Result<(), String> 
 /// but cannot be read or parsed (callers must refuse to overwrite the backup).
 pub fn is_old_backup_protected(key: &str) -> Result<bool, String> {
     let path = old_backups_list_path();
-    match load_old_backups_list_at(&path)? {
-        Some(keys) => Ok(keys.iter().any(|k| k.eq_ignore_ascii_case(key))),
+    match load_old_backups_map_at(&path)? {
+        Some(entries) => Ok(entries.keys().any(|k| k.eq_ignore_ascii_case(key))),
         None => Ok(false),
     }
+}
+
+/// Choose and persist a deterministic `before_this_windows_*` entry ID for `key`
+/// BEFORE creating the snapshot folder. If an ID is already reserved for `key`
+/// (e.g. after a lock failure or mid-step crash), returns that exact same ID so
+/// retries never create a double entry while a second format gets a brand-new ID.
+pub fn reserve_before_this_windows_id(key: &str, versions_folder: &Path) -> Result<String, String> {
+    let path = old_backups_list_path();
+    let Some(mut entries) = load_old_backups_map_at(&path)? else {
+        return Err("old-backups list disappeared before reserving entry ID".into());
+    };
+    let Some(stored_key) = entries
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(key))
+        .cloned()
+    else {
+        return Err(format!("key '{}' is not in the old-backups list", key));
+    };
+    if let Some(Some(existing_id)) = entries.get(&stored_key) {
+        if !existing_id.is_empty() {
+            return Ok(existing_id.clone());
+        }
+    }
+
+    let now = chrono::Local::now();
+    let base_id = format!(
+        "{}{}",
+        crate::sync::BEFORE_THIS_WINDOWS_PREFIX,
+        now.format("%Y%m%d_%H%M%S")
+    );
+    let mut chosen = base_id.clone();
+    let mut suffix = 1usize;
+    while versions_folder.join(&chosen).exists() {
+        chosen = format!("{}_{}", base_id, suffix);
+        suffix += 1;
+    }
+
+    entries.insert(stored_key, Some(chosen.clone()));
+    save_old_backups_map_at(&path, &entries)?;
+    Ok(chosen)
 }
 
 /// Remove `key` from this PC's protected old-backups list.
@@ -281,15 +388,15 @@ pub fn is_old_backup_protected(key: &str) -> Result<bool, String> {
 /// Returns `Err` if the list exists and cannot be read or updated.
 pub fn remove_old_backup_key(key: &str) -> Result<bool, String> {
     let path = old_backups_list_path();
-    let Some(mut keys) = load_old_backups_list_at(&path)? else {
+    let Some(mut entries) = load_old_backups_map_at(&path)? else {
         return Ok(false);
     };
-    let before = keys.len();
-    keys.retain(|k| !k.eq_ignore_ascii_case(key));
-    if keys.len() == before {
+    let before = entries.len();
+    entries.retain(|k, _| !k.eq_ignore_ascii_case(key));
+    if entries.len() == before {
         return Ok(false);
     }
-    save_old_backups_list_at(&path, &keys)?;
+    save_old_backups_map_at(&path, &entries)?;
     Ok(true)
 }
 
@@ -300,19 +407,21 @@ pub fn rename_old_backup_key(old_key: &str, new_key: &str) -> Result<(), String>
         return Ok(());
     }
     let path = old_backups_list_path();
-    let Some(mut keys) = load_old_backups_list_at(&path)? else {
+    let Some(mut entries) = load_old_backups_map_at(&path)? else {
         return Ok(());
     };
-    let mut changed = false;
-    for k in &mut keys {
-        if k.eq_ignore_ascii_case(old_key) {
-            *k = new_key.to_string();
-            changed = true;
-        }
+    let Some(matched_key) = entries
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(old_key))
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let val = entries.remove(&matched_key).flatten();
+    if !entries.keys().any(|k| k.eq_ignore_ascii_case(new_key)) {
+        entries.insert(new_key.to_string(), val);
     }
-    if changed {
-        save_old_backups_list_at(&path, &keys)?;
-    }
+    save_old_backups_map_at(&path, &entries)?;
     Ok(())
 }
 
@@ -323,45 +432,74 @@ pub fn remove_old_backups_list() {
 
 /// ONE shared entry point for connecting this Windows to a backup folder
 /// (first setup in the window, starting the exe in the backup folder, `lr init`,
-/// or connecting to another existing backup folder).
+/// connecting to another existing backup folder, or direct mutating CLI / legacy
+/// `-sync`/`-link`/`-autorestore` commands on an unconnected Windows).
 ///
-/// - Already connected to `new_home` (e.g. update from 1.7.5 on same PC): does
-///   NOT create an old-backups list.
-/// - Moving this PC's own backup folder (`prev_home` existed in registry and its
-///   exe is now gone): does NOT seed a new list (carries over any existing list).
-/// - Fresh connection or switching to another existing backup folder that has
-///   backups: writes the per-PC list atomically BEFORE setting `HomePath`. If
-///   writing the list fails, refuses to connect and leaves `HomePath` untouched.
+/// - Already connected to `new_home` (e.g. update from 1.7.5 on same PC): stamps
+///   `.lrgex/home-id` and `connected-home-id` WITHOUT creating an old-backups list.
+/// - Proven real move (`prev_home` existed in registry, its exe is now gone, AND
+///   `<new_home>\.lrgex\home-id` matches this PC's `connected-home-id`): carries
+///   over any existing old-backups list and does NOT seed a new list.
+/// - Everything else (fresh Windows, old drive disconnected + another folder,
+///   old home deleted + another folder, or switching to another existing folder):
+///   writes the per-PC list + home ID atomically BEFORE setting `HomePath`. If
+///   writing fails, rolls back cleanly and refuses to connect.
 pub fn connect_home(new_home: &Path, moved_from: Option<&Path>) -> Result<(), String> {
     let prev_home = moved_from.map(PathBuf::from).or_else(canonical_home);
     let new_str = new_home.to_string_lossy();
+    let pc_id_path = pc_connected_home_id_path();
 
     // 1. Already connected to this exact folder (e.g. 1.7.5 update or repeat init)
     if let Some(ref prev) = prev_home {
         if same_path(&prev.to_string_lossy(), &new_str) {
+            let (hid, created_hid) = ensure_home_id_in_folder(new_home).map_err(|e| {
+                format!(
+                    "Could not save backup folder ID ({}). Nothing was changed.",
+                    e
+                )
+            })?;
+            let prev_pc_id = read_trimmed_id(&pc_id_path).ok().flatten();
+            if prev_pc_id.as_deref() != Some(hid.as_str()) {
+                if let Err(e) = write_atomic(&pc_id_path, &hid, false) {
+                    if created_hid {
+                        let _ = std::fs::remove_file(home_id_path(new_home));
+                    }
+                    return Err(format!(
+                        "Could not save the connected backup folder ID on this PC ({}). Nothing was changed.",
+                        e
+                    ));
+                }
+            }
             return try_set_canonical_home(new_home);
         }
     }
 
-    // 2. Moving this PC's own backup folder (previous home's exe is gone)
-    let is_move = prev_home
+    // 2. Proven real move: previous home's exe is gone AND `<new_home>\.lrgex\home-id`
+    //    matches this PC's remembered `connected-home-id` (both non-empty).
+    let prev_exe_gone = prev_home
         .as_ref()
         .map(|prev| !prev.join("LRGEXRestore.exe").exists())
         .unwrap_or(false);
+    let pc_known_id = read_trimmed_id(&pc_id_path).ok().flatten();
+    let new_folder_id = read_trimmed_id(&home_id_path(new_home)).ok().flatten();
+    let is_proven_move = prev_exe_gone
+        && matches!((pc_known_id.as_deref(), new_folder_id.as_deref()), (Some(a), Some(b)) if a == b);
 
-    if is_move {
+    if is_proven_move {
         let old_path = old_backups_list_path_for_home(prev_home.as_ref().unwrap());
         let new_path = old_backups_list_path_for_home(new_home);
-        let carried = load_old_backups_list_at(&old_path).map_err(|e| {
+        let carried = load_old_backups_map_at(&old_path).map_err(|e| {
             format!(
                 "Could not read the existing backup list while moving home ({}). Nothing was changed.",
                 e
             )
         })?;
         let mut wrote_new = false;
-        if let Some(ref keys) = carried {
-            if !keys.is_empty() && !same_path(&old_path.to_string_lossy(), &new_path.to_string_lossy()) {
-                save_old_backups_list_at(&new_path, keys).map_err(|e| {
+        if let Some(ref entries) = carried {
+            if !entries.is_empty()
+                && !same_path(&old_path.to_string_lossy(), &new_path.to_string_lossy())
+            {
+                save_old_backups_map_at(&new_path, entries).map_err(|e| {
                     format!(
                         "Could not save the list of existing backups on this PC ({}). Nothing was changed.",
                         e
@@ -382,25 +520,32 @@ pub fn connect_home(new_home: &Path, moved_from: Option<&Path>) -> Result<(), St
         return Ok(());
     }
 
-    // 3. New connection (fresh Windows or connecting to another existing backup folder)
-    let existing_keys = scan_existing_backup_keys(new_home);
+    // 3. New connection (fresh Windows, disconnected/deleted old home + another folder,
+    //    or switching to another existing backup folder).
     let list_path = old_backups_list_path_for_home(new_home);
-    let prior_bytes = std::fs::read(&list_path).ok();
-    let mut wrote_list = false;
+    let prior_list_bytes = std::fs::read(&list_path).ok();
+    let prior_pc_id_bytes = std::fs::read(&pc_id_path).ok();
 
-    if !existing_keys.is_empty() {
-        save_old_backups_list_at(&list_path, &existing_keys).map_err(|e| {
-            format!(
-                "Could not save the list of existing backups on this PC ({}). Nothing was changed.",
-                e
-            )
-        })?;
-        wrote_list = true;
-    }
+    let (hid, created_hid) = ensure_home_id_in_folder(new_home).map_err(|e| {
+        format!(
+            "Could not save backup folder ID ({}). Nothing was changed.",
+            e
+        )
+    })?;
 
-    if let Err(e) = try_set_canonical_home(new_home) {
+    let rollback_new = |wrote_list: bool, wrote_pc_id: bool| {
+        if wrote_pc_id {
+            match prior_pc_id_bytes.as_ref() {
+                Some(b) => {
+                    let _ = write_atomic(&pc_id_path, b, false);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&pc_id_path);
+                }
+            }
+        }
         if wrote_list {
-            match prior_bytes {
+            match prior_list_bytes.as_ref() {
                 Some(b) => {
                     let _ = write_atomic(&list_path, b, false);
                 }
@@ -409,10 +554,62 @@ pub fn connect_home(new_home: &Path, moved_from: Option<&Path>) -> Result<(), St
                 }
             }
         }
+        if created_hid {
+            let _ = std::fs::remove_file(home_id_path(new_home));
+        }
+    };
+
+    let existing_keys = scan_existing_backup_keys(new_home);
+    let mut wrote_list = false;
+    if !existing_keys.is_empty() {
+        let mut entries = std::collections::BTreeMap::new();
+        for k in existing_keys {
+            entries.insert(k, None);
+        }
+        if let Err(e) = save_old_backups_map_at(&list_path, &entries) {
+            rollback_new(false, false);
+            return Err(format!(
+                "Could not save the list of existing backups on this PC ({}). Nothing was changed.",
+                e
+            ));
+        }
+        wrote_list = true;
+    }
+
+    if let Err(e) = write_atomic(&pc_id_path, &hid, false) {
+        rollback_new(wrote_list, false);
+        return Err(format!(
+            "Could not save the connected backup folder ID on this PC ({}). Nothing was changed.",
+            e
+        ));
+    }
+
+    if let Err(e) = try_set_canonical_home(new_home) {
+        rollback_new(wrote_list, true);
         return Err(e);
     }
 
     Ok(())
+}
+
+/// Ensure this Windows has connected `home` through `connect_home` before any
+/// mutating CLI command (`sync`, `add`, `restore`, etc.) or legacy `-sync`,
+/// `-link`, `-autorestore` runs directly from a backup folder.
+/// Never touches the host PC's real registry when `LRGEX_RESTORE_HOME` is used by tests.
+pub fn ensure_home_connected_for_command(home: &Path) -> Result<(), String> {
+    if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
+        #[cfg(debug_assertions)]
+        let seam_active = test_os_seam::active_path().is_some();
+        #[cfg(not(debug_assertions))]
+        let seam_active = false;
+        if !seam_active {
+            return Ok(());
+        }
+    }
+    if !is_home_dir(home) {
+        return Ok(());
+    }
+    connect_home(home, None)
 }
 
 /// True ONLY when less than half of `interval_minutes` has passed since the START
@@ -1253,10 +1450,6 @@ pub fn resolve_cli_home() -> Option<PathBuf> {
         }
         let p = PathBuf::from(env_val);
         return if is_home_dir(&p) { Some(p) } else { None };
-    }
-    #[cfg(debug_assertions)]
-    if test_os_seam::active_path().is_some() {
-        return canonical_home().filter(|h| is_home_dir(h));
     }
     let exe = exe_dir();
     if is_home_dir(&exe) {

@@ -1476,10 +1476,16 @@ fn test_direct_exe_commands_on_unconnected_windows_protect_old_backup() {
         assert_eq!(btw, 1, "direct -sync must preserve From before this Windows: {}", vj);
     }
 
-    // 3. Direct `LRGEXRestore.exe add` (re-adding a folder whose backup already exists)
-    //    on unconnected Windows must connect first and preserve!
+    // 3. Direct `LRGEXRestore.exe add` (re-adding a folder removed from the list whose
+    //    backup already exists) on unconnected Windows must connect first and preserve!
     {
-        let (env, _home, home_exe, src) = make_existing_home("direct_add");
+        let (env, home, home_exe, src) = make_existing_home("direct_add");
+        // Remove from junction-config.json only (keeping backup/<key> intact) so `add` actually backs up.
+        let cfg_p = home.join(".lrgex").join("junction-config.json");
+        let empty_cfg = r#"{"Format":1,"Junctions":[],"SyncIntervalMinutes":1440,"ExcludedNames":[],"MaxVersions":2}"#;
+        std::fs::write(&cfg_p, empty_cfg).unwrap();
+        let _ = std::fs::remove_file(cfg_p.with_file_name("junction-config.json.bak"));
+
         let out = Command::new(&home_exe)
             .args(["add", src.to_str().unwrap(), "--json"])
             .env_remove("LRGEX_RESTORE_HOME")

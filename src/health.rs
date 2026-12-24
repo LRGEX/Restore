@@ -243,6 +243,7 @@ pub fn remove_pc_state_file() {
     let _ = std::fs::remove_file(pc_state_path());
     crate::config::remove_last_sync_marker();
     crate::config::remove_old_backups_list();
+    crate::config::remove_pc_connected_home_id();
 }
 
 pub fn load_pc_state() -> PcHealthState {

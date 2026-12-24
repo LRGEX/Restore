@@ -1367,22 +1367,46 @@ Test 'After a real format, new small files and 5 backups never overwrite the old
 
         $keepList = @((Json list).folders | Where-Object path -eq $fmtKeep)[0]
         Need ($keepList.from_before_windows -eq $true) 'FormatKeepOld must report from_before_windows = true after 5 backups'
-        $keepBtw = @((Json versions $fmtKeep).versions | Where-Object { $_.kind -eq 'before_this_windows' })
-        Need ($keepBtw.Count -eq 1) "Expected exactly 1 From before this Windows entry after 5 backups, got $($keepBtw.Count)"
-        Need ($keepBtw[0].display -like 'From before this Windows*') "Unexpected display label: $($keepBtw[0].display)"
+        $keepBtw1 = @((Json versions $fmtKeep).versions | Where-Object { $_.kind -eq 'before_this_windows' })
+        Need ($keepBtw1.Count -eq 1) "Expected exactly 1 From before this Windows entry after format 1, got $($keepBtw1.Count)"
+        Need ($keepBtw1[0].display -like 'From before this Windows*') "Unexpected display label: $($keepBtw1[0].display)"
+        $win1EntryId = $keepBtw1[0].id
+        $win2KeepFiles = Get-Files $fmtKeep
 
-        # 6. Restore 'From before this Windows': EVERY old file must come back!
-        Good versions restore $fmtKeep $keepBtw[0].id --yes | Out-Null
-        Need-Same $oldKeepFiles (Get-Files $fmtKeep) $fmtKeep
+        # 6. SECOND format without restoring or deleting entry 1: Windows 2's backup must ALSO be preserved!
+        Remove-Item $homeKey, $menuKey -Recurse -Force -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item $stateDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $fmtKeep -Recurse -Force
+        Good init $cloud --direct --yes | Out-Null
 
-        # 7. Customer can delete 'From before this Windows' (and Before restore) cleanly.
-        Good versions delete $fmtKeep $keepBtw[0].id --yes | Out-Null
+        New-Item -ItemType Directory $fmtKeep -Force | Out-Null
+        [IO.File]::WriteAllText("$fmtKeep\win3_only.ini", 'win3-0')
+        for ($n = 1; $n -le 3; $n++) {
+            [IO.File]::WriteAllText("$fmtKeep\win3_only.ini", "win3-$n")
+            Good sync $fmtKeep | Out-Null
+        }
+
+        $keepBtw2 = @((Json versions $fmtKeep).versions | Where-Object { $_.kind -eq 'before_this_windows' })
+        Need ($keepBtw2.Count -eq 2) "Expected 2 From before this Windows entries after 2 formats, got $($keepBtw2.Count)"
+        $win2Entry = @($keepBtw2 | Where-Object { $_.id -ne $win1EntryId })[0]
+        Need ($null -ne $win2Entry) 'Missing second From before this Windows entry'
+
+        # 7. Restore BOTH entries: entry 1 gives back all 25 Windows-1 files, entry 2 gives back Windows-2 files!
+        Good versions restore $fmtKeep $win1EntryId --yes | Out-Null
+        Need-Same $oldKeepFiles (Get-Files $fmtKeep) "$fmtKeep (Windows 1)"
+        Good versions restore $fmtKeep $win2Entry.id --yes | Out-Null
+        Need-Same $win2KeepFiles (Get-Files $fmtKeep) "$fmtKeep (Windows 2)"
+
+        # 8. Customer can delete both 'From before this Windows' entries cleanly.
+        Good versions delete $fmtKeep $win1EntryId --yes | Out-Null
+        Good versions delete $fmtKeep $win2Entry.id --yes | Out-Null
         $keepAfter = @((Json list).folders | Where-Object path -eq $fmtKeep)[0]
-        Need (-not $keepAfter.from_before_windows) 'From before this Windows was not deleted'
+        Need (-not $keepAfter.from_before_windows) 'From before this Windows entries were not deleted'
 
         # Leave a clean sync so unchanged $protected folders clear their old-backups list entries.
         Good sync | Out-Null
-        '25 old files survived 5 new-Windows backups and restored identically; restore-first left no dot or entry'
+        'both formats kept their own From before this Windows entry and restored identically; restore-first left no dot or entry'
     } finally {
         if (-not (Get-ItemProperty $homeKey -ErrorAction SilentlyContinue).HomePath) {
             Good init $cloud --direct --yes | Out-Null
@@ -1401,9 +1425,9 @@ Write-Host "`n== Remove and install again" -ForegroundColor Cyan
 
 Test 'Uninstall keeps every file and backup' {
     $files = Get-Files $data; $backups = Get-Backups
-    # Ensure uninstall also cleans any remaining old-backups-*.json list file.
+    # Ensure uninstall also cleans any remaining old-backups-*.json and connected-home-id files.
     New-Item -ItemType Directory "$env:LOCALAPPDATA\LRGEX\Restore" -Force | Out-Null
-    Set-Content "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-uninstallcheck.json" '{"keys":["Test_12345678"]}' -Encoding utf8NoBOM
+    Set-Content "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-uninstallcheck.json" '{"entries":{"Test_12345678":null}}' -Encoding utf8NoBOM
     Uninstall $userApp
     Need-Same $files (Get-Files $data) 'the files'
     Need-Same $backups (Get-Backups) 'the backups'
@@ -1412,6 +1436,7 @@ Test 'Uninstall keeps every file and backup' {
     Need (-not (Test-Path 'HKCU:\Software\Classes\lrgex-restore')) 'Notification protocol registry key was not removed on uninstall'
     Need (@(Get-ChildItem "$env:LOCALAPPDATA\LRGEX\Restore\last-sync-*" -ErrorAction SilentlyContinue).Count -eq 0) 'Per-PC last-sync marker was not removed on uninstall'
     Need (@(Get-ChildItem "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-*.json" -ErrorAction SilentlyContinue).Count -eq 0) 'Per-PC old-backups list was not removed on uninstall'
+    Need (-not (Test-Path "$env:LOCALAPPDATA\LRGEX\Restore\connected-home-id")) 'Per-PC connected-home-id was not removed on uninstall'
     'the program is gone, everything of the customer is still there, notification keys and local markers removed'
 }
 
