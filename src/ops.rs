@@ -2518,7 +2518,7 @@ pub fn read_exe_version(_path: &Path) -> Option<(u16, u16, u16, u16)> {
     None
 }
 
-fn should_copy_exe(cur_exe: &Path, dest_exe: &Path) -> bool {
+pub(crate) fn should_copy_exe(cur_exe: &Path, dest_exe: &Path) -> bool {
     if config::same_path(&cur_exe.to_string_lossy(), &dest_exe.to_string_lossy()) {
         return false;
     }
@@ -2574,7 +2574,7 @@ fn move_file_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// rename. If `dest_exe` already exists (an older exe being updated), keeps a
 /// temporary backup copy so the caller can restore it verbatim if a later init
 /// step fails. Never leaves a stray `.tmp` file behind on failure.
-fn copy_exe_atomic(cur_exe: &Path, dest_exe: &Path) -> Result<Option<PathBuf>, String> {
+pub(crate) fn copy_exe_atomic(cur_exe: &Path, dest_exe: &Path) -> Result<Option<PathBuf>, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
 

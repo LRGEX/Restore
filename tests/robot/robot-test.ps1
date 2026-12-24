@@ -732,8 +732,7 @@ Test 'Unlink from Windows, and the first setup by hand' {
         $script:app = Start-Process "$userApp\$exeName" -PassThru
         Answer 'First Run Setup' 'OK'
         Choose-Path 'Select destination folder' $cloud
-        Answer 'How to use this folder?' 'No' "*$cloud*"
-        Answer 'Setup Complete' 'OK' "*$cloud*"
+        Answer 'Setup Complete' 'OK' "*found and connected*$cloud*"
         $script:app = Wait-For { Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) | Where-Object Path -eq "$cloud\$exeName" } 'The app did not start from the backup folder'
         Use-OpenWindow
         Wait-For { Find-Text "✓ $($protected.Count) folders protected" } 'The folders are not in the window' | Out-Null
@@ -743,6 +742,51 @@ Test 'Unlink from Windows, and the first setup by hand' {
     } finally {
         Close-Window
         if (-not (Get-ItemProperty $homeKey -ErrorAction SilentlyContinue).HomePath) { Good init $cloud --direct --yes | Out-Null }
+    }
+}
+
+Test 'First setup on an empty folder asks, creates LRGEX-Restore, and reconnects the real backup folder' {
+    $before = Get-Protected; $backups = Get-Backups
+    $empty = "$work\EmptyDestination"
+    $created = "$empty\LRGEX-Restore"
+    Remove-Item $empty -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory $empty -Force | Out-Null
+    try {
+        Open-Window
+        Press-Tool 'Unlink from Windows...'; Write-Box 'yes'; Press 'OK'; Answer 'Unlinked' 'OK'
+        Need ($script:app.WaitForExit(10000)) 'The app still runs after the unlink'
+        Wait-For { -not (Test-Path $menuKey) -and -not (Get-ScheduledTask $taskName -ErrorAction SilentlyContinue) } 'The schedule or the right-click entry is still there' 30 | Out-Null
+
+        $script:app = Start-Process "$userApp\$exeName" -PassThru
+        Answer 'First Run Setup' 'OK'
+        Choose-Path 'Select destination folder' $empty
+        Answer 'How to use this folder?' 'Yes' "*$empty*"
+        Answer 'Setup Complete' 'OK' "*$created*"
+        $script:app = Wait-For { Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) | Where-Object Path -eq "$created\$exeName" } 'The app did not start from the new LRGEX-Restore subfolder'
+        Use-OpenWindow
+        Wait-For { Find-Text 'No folders protected yet' } 'The empty home did not open cleanly' | Out-Null
+        Need (Test-Path "$created\.lrgex\home") 'The new LRGEX-Restore subfolder was not created'
+
+        Press-Tool 'Unlink from Windows...'; Write-Box 'yes'; Press 'OK'; Answer 'Unlinked' 'OK'
+        Need ($script:app.WaitForExit(10000)) 'The temporary app still runs after the unlink'
+        Wait-For { -not (Test-Path $menuKey) -and -not (Get-ScheduledTask $taskName -ErrorAction SilentlyContinue) } 'The temporary schedule or right-click entry is still there' 30 | Out-Null
+
+        $script:app = Start-Process "$userApp\$exeName" -PassThru
+        Answer 'First Run Setup' 'OK'
+        Choose-Path 'Select destination folder' $cloud
+        Answer 'Setup Complete' 'OK' "*found and connected*$cloud*"
+        $script:app = Wait-For { Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) | Where-Object Path -eq "$cloud\$exeName" } 'The app did not start from the real backup folder'
+        Use-OpenWindow
+        Wait-For { Find-Text "✓ $($protected.Count) folders protected" } 'The folders are not back in the window' | Out-Null
+        Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+        Need-Same $backups (Get-Backups) 'the backups'
+        Need-OneOfEverything
+    } finally {
+        Close-Window
+        Remove-Item $empty -Recurse -Force -ErrorAction SilentlyContinue
+        if ((Get-ItemProperty $homeKey -ErrorAction SilentlyContinue).HomePath -ne $cloud) {
+            Good init $cloud --direct --yes | Out-Null
+        }
     }
 }
 
