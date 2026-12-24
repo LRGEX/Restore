@@ -11,6 +11,7 @@ using System; using System.Collections.Generic; using System.Runtime.InteropServ
 public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint flags);
@@ -29,7 +30,6 @@ public static class Win {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder name, int size);
     [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint what, IntPtr size, StringBuilder text);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint what, IntPtr zero, string text);
 
     // A question of Windows, or one part of it: a button, a text or a box.
     public class Part { public IntPtr Handle; public string Kind, Text; public int Id; }
@@ -53,7 +53,6 @@ public static class Win {
         EnumChildWindows(question, (h, _) => { found.Add(Read(h)); return true; }, IntPtr.Zero);
         return found;
     }
-    public static void Write(IntPtr box, string text) { SendMessage(box, 0x0C, IntPtr.Zero, text); }
 
     // Counts the pixels that are clearly different, and paints them red in `b`.
     public static int Different(byte[] a, byte[] b) {
@@ -203,9 +202,14 @@ function Scroll-ListDown {
 function Write-Box([string]$text) {
     $box = Wait-For { @(Get-Shown | Where-Object IsBox)[-1] } 'There is no box to write in'
     Press-Mouse $box.X $box.Y
+    Write-Keys $text
+}
+
+# Replaces the text of the box that has the cursor.
+function Write-Keys([string]$text) {
     [Windows.Forms.SendKeys]::SendWait('^a{DEL}')
     [Windows.Forms.SendKeys]::SendWait(($text -replace '[+^%~(){}\[\]]', '{$0}'))
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 500
 }
 
 # ==================== QUESTIONS AND FILE WINDOWS OF WINDOWS ====================
@@ -238,7 +242,10 @@ function Choose-Path([string]$title, [string]$path) {
     Start-Sleep 2    # Windows fills the window and writes its own proposal first
     # The only box for a name. The search box and the address are of another kind
     $box = Wait-For { [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Edit' -and $_.Id -in 1001, 1148, 1152 } | Select-Object -First 1 } "'$title' has no box for the name, only: $(([Win]::Parts($question.Handle) | ForEach-Object { "$($_.Kind) $($_.Id)" }) -join ', ')"
-    [Win]::Write($box.Handle, $path)
+    $place = [Win+Rect]::new()
+    [Win]::GetWindowRect($box.Handle, [ref]$place) | Out-Null
+    Press-Mouse (($place.Left + $place.Right) / 2) (($place.Top + $place.Bottom) / 2)
+    Write-Keys $path
     Press-DialogButton $question ([Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Button' -and $_.Id -eq 1 } | Select-Object -First 1)
 }
 
