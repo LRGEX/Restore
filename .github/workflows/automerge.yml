@@ -31,7 +31,7 @@ jobs:
           RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           BASE_BRANCH: dev
-          APPROVER: LRGEX
+          APPROVERS: LRGEX,n1a1b1
         run: |
           set -euo pipefail
 
@@ -181,26 +181,47 @@ jobs:
             echo "N/A  [guard e]: author is '${PR_AUTHOR}' (not dependabot[bot])"
           fi
 
-          # Guard (c) + Guard (g): Latest non-comment review by APPROVER is APPROVED on LIVE HEAD_SHA
+          # Guard (c) + Guard (g): Approved by LRGEX or n1a1b1 on LIVE HEAD_SHA,
+          # and NEITHER has CHANGES_REQUESTED as their latest non-comment review.
           if ! REVIEWS_JSON="$(gh api --paginate --slurp "repos/${REPO}/pulls/${PR_NUM}/reviews?per_page=100")"; then
             skip "guard c/g: failed to paginate PR reviews API"
           else
-            if ! LATEST_REVIEW="$(printf '%s' "$REVIEWS_JSON" | jq -r --arg approver "$APPROVER" '[.[][] | select((.user.login // "") == $approver and (.state != "COMMENTED"))] | last | if . == null then "" else [(.state // ""), (.commit_id // "")] | @tsv end')"; then
+            if ! REVIEW_SUMMARY="$(printf '%s' "$REVIEWS_JSON" | jq -r --arg approvers "$APPROVERS" --arg head "$HEAD_SHA" '
+              ($approvers | split(",")) as $list |
+              [.[][]] as $all |
+              [
+                $list[] as $u |
+                ($all | map(select((.user.login // "") == $u and (.state != "COMMENTED"))) | last) as $last |
+                select($last != null) |
+                { user: $u, state: ($last.state // ""), commit: ($last.commit_id // "") }
+              ] as $latest |
+              ($latest | map(select(.state == "CHANGES_REQUESTED"))) as $blockers |
+              ($latest | map(select(.state == "APPROVED" and .commit == $head))) as $live_ok |
+              ($latest | map(select(.state == "APPROVED"))) as $any_approved |
+              [
+                ($blockers | map(.user) | join(",")),
+                ($live_ok | map(.user) | join(",")),
+                ($any_approved | map("\(.user)@\(.commit)") | join(",")),
+                ($latest | map("\(.user):\(.state)") | join(","))
+              ] | join("|")
+            ')"; then
               skip "guard c/g: failed to parse PR reviews"
-            elif [ -z "$LATEST_REVIEW" ]; then
-              skip "guard c: no approval review found from '${APPROVER}'"
-              skip "guard g: no approved commit_id from '${APPROVER}'"
             else
-              IFS=$'\t' read -r REV_STATE REV_COMMIT <<< "$LATEST_REVIEW"
-              if [ "$REV_STATE" = "APPROVED" ]; then
-                echo "PASS [guard c]: latest review by '${APPROVER}' is APPROVED"
+              IFS='|' read -r BLOCKERS LIVE_APPROVERS ANY_APPROVED ALL_STATES <<< "$REVIEW_SUMMARY"
+              if [ -n "$BLOCKERS" ]; then
+                skip "guard c: latest review by '${BLOCKERS}' is CHANGES_REQUESTED"
+              elif [ -n "$LIVE_APPROVERS" ]; then
+                echo "PASS [guard c]: latest review by '${LIVE_APPROVERS}' is APPROVED (approvers: ${APPROVERS})"
+                echo "PASS [guard g]: approved commit matches live head '${HEAD_SHA}'"
+              elif [ -n "$ANY_APPROVED" ]; then
+                echo "PASS [guard c]: APPROVED review found (${ANY_APPROVED}), checking commit..."
+                skip "guard g: approved commit(s) '${ANY_APPROVED}' do not match live head '${HEAD_SHA}'"
+              elif [ -n "$ALL_STATES" ]; then
+                skip "guard c: latest review state(s) '${ALL_STATES}' (required APPROVED by one of ${APPROVERS})"
+                skip "guard g: no live approval on '${HEAD_SHA}'"
               else
-                skip "guard c: latest review by '${APPROVER}' is '${REV_STATE}' (required APPROVED)"
-              fi
-              if [ "$REV_STATE" = "APPROVED" ] && [ -n "$REV_COMMIT" ] && [ "$REV_COMMIT" = "$HEAD_SHA" ]; then
-                echo "PASS [guard g]: approved commit '${REV_COMMIT}' matches live head '${HEAD_SHA}'"
-              else
-                skip "guard g: review commit '${REV_COMMIT}' != live head '${HEAD_SHA}'"
+                skip "guard c: no approval review found from any of '${APPROVERS}'"
+                skip "guard g: no approved commit_id from any of '${APPROVERS}'"
               fi
             fi
           fi

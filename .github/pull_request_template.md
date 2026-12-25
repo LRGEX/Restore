@@ -11,3 +11,5 @@
 
 ## Notes
 <!-- Optional: edge cases, follow-ups, or screenshots -->
+<!-- If you intentionally removed or renamed a test, add one line per test: Removed test: <name> - <reason> -->
+<!-- If you changed code in src/ without adding or updating a test, add: No test: <reason> -->

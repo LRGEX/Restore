@@ -42,6 +42,27 @@ Hours of progress and years of customization disappear because Windows doesn't p
 
 ---
 
+## A format takes two things from you
+
+**Your files. And where they belonged.**
+
+Game saves and app settings live deep inside your Windows drive, in folders you never chose and won't remember. A copy alone doesn't save you if you don't know where to put it back.
+
+**LRGEX Restore remembers both: what you had, and exactly where it was.**
+
+| | |
+|---|---|
+| 🎮 **Game saves** | Continue where you stopped |
+| ⚙️ **App settings folders** | Back where your programs expect them |
+| 🤖 **AI agent folders** | Skills, memory and chats of tools like Claude Code and Antigravity |
+| 📁 **Any folder you'd miss** | Back in its original place |
+
+**Format Windows. Keep what's yours.**
+
+*Made for the folders that matter, not for full-disk backups.*
+
+---
+
 ## How it works
 
 1. **Choose a folder** — game saves, app settings, projects, or anything important.
