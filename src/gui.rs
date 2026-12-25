@@ -8,8 +8,8 @@ slint::slint! {
         name: string,
         auto_restore: string,
         is_game: bool,
-        before_restore_count: int,
-        before_restore_files: int,
+        has_kept: bool,
+        kept_tooltip: string,
     }
 
     export struct GameSaveEntry {
@@ -21,7 +21,7 @@ slint::slint! {
 
     export struct VersionEntry {
         display: string,
-        is_before_restore: bool,
+        is_kept: bool,
     }
 
     component MenuItem inherits Rectangle {
@@ -266,7 +266,7 @@ slint::slint! {
                                 background: vbtn.has-hover ? #3a3a3a : #2d2d2d;
                                 border-radius: 3px;
                                 Text { text: "Versions"; color: #cb803c; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
-                                if entry.before_restore_count > 0 : Rectangle {
+                                if entry.has_kept : Rectangle {
                                     x: parent.width - 7px;
                                     y: 2px;
                                     width: 6px;
@@ -275,7 +275,7 @@ slint::slint! {
                                     background: #ff9800;
                                 }
                                 vbtn := TouchArea { clicked => { root.versions-clicked(i); } }
-                                if vbtn.has-hover && entry.before_restore_count > 0 : Rectangle {
+                                if vbtn.has-hover && entry.has_kept : Rectangle {
                                     x: -170px;
                                     y: -26px;
                                     width: 238px;
@@ -285,7 +285,7 @@ slint::slint! {
                                     border-width: 1px;
                                     border-color: #ff9800;
                                     Text {
-                                        text: "Before restore: " + entry.before_restore_files + (entry.before_restore_files == 1 ? " file kept" : " files kept");
+                                        text: entry.kept_tooltip;
                                         color: #ffcc80;
                                         font-size: 10px;
                                         horizontal-alignment: center;
@@ -474,7 +474,7 @@ slint::slint! {
                                 vta := TouchArea { clicked => { root.selected-version = i; } }
                                 Text {
                                     text: entry.display;
-                                    color: i == root.selected-version ? white : (entry.is_before_restore ? #ffb74d : #f0f0f0);
+                                    color: i == root.selected-version ? white : (entry.is_kept ? #ffb74d : #f0f0f0);
                                     vertical-alignment: center;
                                     overflow: elide;
                                 }
@@ -935,6 +935,7 @@ pub fn run() -> Option<std::path::PathBuf> {
 
     // First-run: relocate to home folder if needed
     if !config::is_home() {
+        let mut moved_from: Option<std::path::PathBuf> = None;
         // Check if already installed elsewhere
         if health::task_exists() || config::canonical_home().is_some() {
             let existing = config::canonical_home();
@@ -953,6 +954,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                     .show();
                 return None;
             } else {
+                moved_from = existing;
                 // Old home is gone — clean up ALL stale references (full cascade):
                 use std::os::windows::process::CommandExt;
                 // 1. Registry canonical home
@@ -971,22 +973,45 @@ pub fn run() -> Option<std::path::PathBuf> {
                 // New exe on next launch registers fresh task (register_sync_task at line ~708).
             }
         }
-        return setup_home();
+        return setup_home(moved_from);
     }
 
-    // Migration: if canonical home not in registry yet, promote current home
-    if config::canonical_home().is_none() {
-        config::set_canonical_home(&config::script_dir());
+    // Starting the exe directly inside a backup folder:
+    // - When not connected yet, connects through the ONE shared connect_home path.
+    // - When already connected to this exact folder (e.g. first start after a 1.7.5
+    //   update), stamps `.lrgex/home-id` and `connected-home-id` without creating a list.
+    let already_this_home = config::canonical_home()
+        .map(|c| config::same_path(&config::script_dir().to_string_lossy(), &c.to_string_lossy()))
+        .unwrap_or(false);
+    if config::canonical_home().is_none() || already_this_home {
+        if let Err(err) = config::connect_home(&config::script_dir(), None) {
+            rfd::MessageDialog::new()
+                .set_title("Cannot Connect Backup Folder")
+                .set_description(&format!("{}\n\nYour existing backups were not changed.", err))
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return None;
+        }
     }
 
     // Verify: this exe IS the canonical home exe
     if let Some(canonical) = config::canonical_home() {
-        if config::script_dir() != canonical {
+        if !config::same_path(
+            &config::script_dir().to_string_lossy(),
+            &canonical.to_string_lossy(),
+        ) {
             // Self-heal: if the old canonical home is GONE (folder moved),
-            // re-register here instead of trapping the user.
+            // re-register here via connect_home instead of trapping the user.
             let old_exe = canonical.join("LRGEXRestore.exe");
             if !old_exe.exists() {
-                config::set_canonical_home(&config::script_dir());
+                if let Err(err) = config::connect_home(&config::script_dir(), Some(&canonical)) {
+                    rfd::MessageDialog::new()
+                        .set_title("Cannot Connect Backup Folder")
+                        .set_description(&format!("{}\n\nYour existing backups were not changed.", err))
+                        .set_buttons(rfd::MessageButtons::Ok)
+                        .show();
+                    return None;
+                }
                 use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("schtasks.exe")
                     .args(["/Delete", "/TN", "LRGEX-Restore-Rust", "/F"])
@@ -1920,17 +1945,17 @@ pub fn run() -> Option<std::path::PathBuf> {
             }
 
             // Populate Slint model
-            let has_before_restore = snapshots.iter().any(|v| v.is_before_restore);
+            let has_kept = snapshots.iter().any(|v| v.is_kept());
             let model = slint::VecModel::from_iter(
                 snapshots.iter().map(|v| VersionEntry {
                     display: v.display.clone().into(),
-                    is_before_restore: v.is_before_restore,
+                    is_kept: v.is_kept(),
                 })
             );
             *vs.borrow_mut() = (snapshots, source);
 
             a.set_versions_title(format!("Versions ({})", leaf).into());
-            a.set_versions_has_before_restore(has_before_restore);
+            a.set_versions_has_before_restore(has_kept);
             a.set_versions_list(slint::ModelRc::new(model));
             a.set_selected_version(-1);
             a.set_versions_visible(true);
@@ -1956,7 +1981,9 @@ pub fn run() -> Option<std::path::PathBuf> {
             let i = idx as usize;
             if i >= versions.len() { return; }
 
-            let confirm_desc = if versions[i].is_before_restore {
+            let confirm_desc = if versions[i].is_from_before_windows() {
+                "Restore entire folder from 'From before this Windows'?\nReplaced or removed files will be kept in Versions -> \"Before restore\"."
+            } else if versions[i].is_before_restore {
                 "Restore the kept files from this 'Before restore' copy?\nAny replaced files will also be kept in Versions -> \"Before restore\"."
             } else {
                 "Restore entire folder from this version?\nReplaced or removed files will be kept in Versions -> \"Before restore\"."
@@ -2018,20 +2045,28 @@ pub fn run() -> Option<std::path::PathBuf> {
             let (versions, source) = vs.borrow().clone();
             let i = idx as usize;
             if i >= versions.len() { return; }
-            if !versions[i].is_before_restore {
+            if !versions[i].is_kept() {
                 rfd::MessageDialog::new()
                     .set_title("Delete")
-                    .set_description("Delete works only on 'Before restore' entries. Normal saved versions cannot be deleted here.")
+                    .set_description("Delete works only on kept entries ('Before restore' or 'From before this Windows'). Normal saved versions cannot be deleted here.")
                     .set_buttons(rfd::MessageButtons::Ok)
                     .show();
                 return;
             }
-            let confirm = rfd::MessageDialog::new()
-                .set_title("Delete Kept Files")
-                .set_description(&format!(
+            let del_prompt = if versions[i].is_from_before_windows() {
+                format!(
+                    "Delete this 'From before this Windows' backup?\n\n{}\n\nThis kept backup will be permanently deleted.",
+                    versions[i].display
+                )
+            } else {
+                format!(
                     "Delete this 'Before restore' copy?\n\n{}\n\nThese kept files will be permanently deleted.",
                     versions[i].display
-                ))
+                )
+            };
+            let confirm = rfd::MessageDialog::new()
+                .set_title("Delete Kept Files")
+                .set_description(&del_prompt)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show() == rfd::MessageDialogResult::Yes;
             if !confirm { return; }
@@ -2039,23 +2074,18 @@ pub fn run() -> Option<std::path::PathBuf> {
             match ops::delete_before_restore(&source, &versions[i].id) {
                 Ok(_) => {
                     let updated = ops::list_versions_for_source(&source);
-                    let has_br = updated.iter().any(|v| v.is_before_restore);
+                    let has_kept = updated.iter().any(|v| v.is_kept());
                     let model = slint::VecModel::from_iter(
                         updated.iter().map(|v| VersionEntry {
                             display: v.display.clone().into(),
-                            is_before_restore: v.is_before_restore,
+                            is_kept: v.is_kept(),
                         })
                     );
                     let is_empty = updated.is_empty();
-                    let br_count = updated.iter().filter(|v| v.is_before_restore).count() as i32;
-                    let br_files: i32 = updated
-                        .iter()
-                        .filter(|v| v.is_before_restore)
-                        .map(|v| v.file_count.unwrap_or(0) as i32)
-                        .sum();
-                    set_cached_before_restore_dot(&source, br_count, br_files);
+                    let ks = sync::kept_summary(&config::trash_path_for(&source));
+                    set_cached_kept_dot(&source, ks);
                     *vs.borrow_mut() = (updated, source);
-                    a.set_versions_has_before_restore(has_br);
+                    a.set_versions_has_before_restore(has_kept);
                     a.set_versions_list(slint::ModelRc::new(model));
                     a.set_selected_version(-1);
                     if is_empty {
@@ -2617,7 +2647,7 @@ fn base64_utf16le(data: &[u8]) -> String {
     out
 }
 
-fn setup_home() -> Option<std::path::PathBuf> {
+fn setup_home(moved_from: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
     rfd::MessageDialog::new()
         .set_title("First Run Setup")
         .set_description("Pick the folder where LRGEX Restore will live.
@@ -2772,8 +2802,16 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
                 }
             }
 
-            // Set canonical home in registry — ONE source of truth
-            config::set_canonical_home(&home);
+            // Connect home via the ONE shared path (writes per-PC old-backups list
+            // before setting HomePath; refuses to proceed if the list cannot be written).
+            if let Err(err) = config::connect_home(&home, moved_from.as_deref()) {
+                rfd::MessageDialog::new()
+                    .set_title("Setup Failed")
+                    .set_description(&err)
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                return None;
+            }
 
             // Clean up any stray .lrgex created in the ORIGINAL location (Desktop/Downloads),
             // using case-insensitive path comparison and never deleting any real home.
@@ -2874,9 +2912,9 @@ RECOMMENDED: a folder inside a cloud service (OneDrive, Google Drive, etc.) so y
     None
 }
 
-fn before_restore_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, (i32, i32)>> {
+fn kept_dot_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, sync::KeptSummary>> {
     static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (i32, i32)>>,
+        std::sync::Mutex<std::collections::HashMap<String, sync::KeptSummary>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -2885,9 +2923,35 @@ fn dot_cache_key(path: &str) -> String {
     crate::pathutil::expand(path).to_lowercase()
 }
 
-fn set_cached_before_restore_dot(path: &str, count: i32, files: i32) {
-    if let Ok(mut map) = before_restore_cache().lock() {
-        map.insert(dot_cache_key(path), (count, files));
+fn format_kept_tooltip(ks: sync::KeptSummary) -> String {
+    match (ks.from_before_windows_count > 0, ks.before_restore_count > 0) {
+        (false, false) => String::new(),
+        (false, true) => format!(
+            "Before restore: {} {} kept",
+            ks.before_restore_files,
+            if ks.before_restore_files == 1 { "file" } else { "files" }
+        ),
+        (true, false) => {
+            if ks.from_before_windows_files > 0 {
+                format!(
+                    "From before this Windows ({} {})",
+                    ks.from_before_windows_files,
+                    if ks.from_before_windows_files == 1 { "file" } else { "files" }
+                )
+            } else {
+                "From before this Windows".into()
+            }
+        }
+        (true, true) => format!(
+            "From before this Windows + {} kept",
+            ks.before_restore_files
+        ),
+    }
+}
+
+fn set_cached_kept_dot(path: &str, ks: sync::KeptSummary) {
+    if let Ok(mut map) = kept_dot_cache().lock() {
+        map.insert(dot_cache_key(path), ks);
     }
 }
 
@@ -2931,10 +2995,10 @@ fn dot_refresh_queue() -> &'static std::sync::Mutex<PendingRefreshQueue<(slint::
     QUEUE.get_or_init(|| std::sync::Mutex::new(PendingRefreshQueue::new()))
 }
 
-/// Refresh the orange `"Before restore"` dots on a background worker thread so
-/// the GUI thread never blocks waiting on the cloud drive's `_versions` folder.
-/// If another refresh is requested while one is running, remember the latest
-/// request and run once more as soon as the active pass finishes.
+/// Refresh the orange kept-entry dots (`Before restore` and `From before this Windows`)
+/// on a background worker thread so the GUI thread never blocks waiting on the cloud
+/// drive's `_versions` folder. If another refresh is requested while one is running,
+/// remember the latest request and run once more as soon as the active pass finishes.
 fn spawn_refresh_before_restore_dots(w: slint::Weak<App>, paths: Vec<String>) {
     if paths.is_empty() {
         return;
@@ -2950,25 +3014,27 @@ fn spawn_refresh_before_restore_dots(w: slint::Weak<App>, paths: Vec<String>) {
     };
     std::thread::spawn(move || {
         loop {
-            let summaries = ops::before_restore_summaries(&cur_paths);
-            if let Ok(mut map) = before_restore_cache().lock() {
-                for (p, count, files) in &summaries {
-                    map.insert(dot_cache_key(p), (*count as i32, *files as i32));
+            let summaries = ops::kept_summaries(&cur_paths);
+            if let Ok(mut map) = kept_dot_cache().lock() {
+                for (p, ks) in &summaries {
+                    map.insert(dot_cache_key(p), *ks);
                 }
             }
-            let updates: std::collections::HashMap<String, (i32, i32)> = summaries
+            let updates: std::collections::HashMap<String, sync::KeptSummary> = summaries
                 .into_iter()
-                .map(|(p, c, f)| (dot_cache_key(&p), (c as i32, f as i32)))
+                .map(|(p, ks)| (dot_cache_key(&p), ks))
                 .collect();
             let _ = cur_w.upgrade_in_event_loop(move |a| {
                 let model = a.get_folders();
                 for i in 0..model.row_count() {
                     if let Some(mut entry) = model.row_data(i) {
                         let k = dot_cache_key(&entry.path.to_string());
-                        if let Some(&(c, f)) = updates.get(&k) {
-                            if entry.before_restore_count != c || entry.before_restore_files != f {
-                                entry.before_restore_count = c;
-                                entry.before_restore_files = f;
+                        if let Some(&ks) = updates.get(&k) {
+                            let has_kept = ks.has_any();
+                            let tooltip = format_kept_tooltip(ks);
+                            if entry.has_kept != has_kept || entry.kept_tooltip.as_str() != tooltip {
+                                entry.has_kept = has_kept;
+                                entry.kept_tooltip = tooltip.into();
                                 model.set_row_data(i, entry);
                             }
                         }
@@ -2993,19 +3059,19 @@ fn spawn_refresh_before_restore_dots(w: slint::Weak<App>, paths: Vec<String>) {
 fn refresh_folders(app: &App) {
     let folders = ops::list_folders_basic();
     let paths: Vec<String> = folders.iter().map(|f| f.path.clone()).collect();
-    let cached = before_restore_cache()
+    let cached = kept_dot_cache()
         .lock()
         .map(|m| m.clone())
         .unwrap_or_default();
     let model = VecModel::from_iter(folders.into_iter().map(|f| {
-        let (c, files) = cached.get(&dot_cache_key(&f.path)).copied().unwrap_or((0, 0));
+        let ks = cached.get(&dot_cache_key(&f.path)).copied().unwrap_or_default();
         FolderEntry {
             path: f.path.into(),
             name: f.name.into(),
             auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
             is_game: f.is_game,
-            before_restore_count: c,
-            before_restore_files: files,
+            has_kept: ks.has_any(),
+            kept_tooltip: format_kept_tooltip(ks).into(),
         }
     }));
     app.set_folders(slint::ModelRc::new(model));

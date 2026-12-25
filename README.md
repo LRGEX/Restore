@@ -140,6 +140,8 @@ Every folder goes back to its exact original path. Best is to restore first and 
 
 ## Moving to a new PC
 
+> Use one backup folder per PC — two PCs in the same backup folder overwrite each other.
+
 1. Install **LRGEX Restore** on the new PC and let your cloud backup folder finish downloading
 2. Run LRGEX Restore and pick that same backup folder — first setup recognizes an existing backup folder and connects it automatically without creating a new subfolder
 3. Press **"Restore Now"**

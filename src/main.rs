@@ -76,12 +76,22 @@ fn main() {
         i += 1;
     }
     if sync_mode {
+        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir(), false) {
+            synclog::write(&format!("[SYNC-ABORT] {}", err));
+            eprintln!("{}", err);
+            std::process::exit(1);
+        }
         if matches!(ops::run_scheduled_sync(), ops::ScheduledSyncOutcome::Aborted) {
             std::process::exit(1);
         }
         return;
     }
     if auto_restore {
+        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir(), false) {
+            synclog::write(&format!("[AUTORESTORE-ABORT] {}", err));
+            eprintln!("{}", err);
+            std::process::exit(1);
+        }
         if ops::try_run_auto_restore().is_err() {
             std::process::exit(1);
         }
@@ -96,6 +106,15 @@ fn main() {
             .set_buttons(rfd::MessageButtons::YesNo)
             .show() == rfd::MessageDialogResult::Yes;
         if !confirm { return; }
+
+        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir(), false) {
+            rfd::MessageDialog::new()
+                .set_title("Error")
+                .set_description(&err.to_string())
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return;
+        }
 
         match ops::link_folder(&link_path) {
             Ok(res) if res.sync_ok => {

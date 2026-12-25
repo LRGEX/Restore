@@ -518,6 +518,19 @@ fn require_home(json: bool) -> Result<(), i32> {
     }
 }
 
+/// Resolve the active home AND connect this Windows through `config::connect_home`
+/// before any mutating CLI command runs (e.g. `LRGEXRestore.exe sync`, `add`,
+/// `restore` started directly inside a backup folder on an unconnected Windows).
+/// If connecting fails, emits the error and touches nothing.
+fn require_connected_home(json: bool) -> Result<(), i32> {
+    require_home(json)?;
+    match config::ensure_home_connected_for_command(&config::script_dir(), true) {
+        Ok(()) => Ok(()),
+        Err(config::CommandHomeError::WrongHome(err)) => Err(emit_error(&err, EXIT_USAGE, json)),
+        Err(config::CommandHomeError::ConnectFailed(err)) => Err(emit_error(&err, EXIT_ERR, json)),
+    }
+}
+
 // ==================== SINGLE-SOURCE HELP TABLE ====================
 
 struct HelpOption {
@@ -922,14 +935,14 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Restore",
         short_usage: "versions delete <target> <id>",
         usage: "lr versions delete <target> <id>",
-        summary: "Delete a 'Before restore' entry",
-        description: "Permanently delete one 'Before restore' copy shown by 'lr versions\n<target>'. Works only on 'Before restore' entries, never on normal\nolder versions.",
+        summary: "Delete a kept version entry",
+        description: "Permanently delete a 'Before restore' or 'From before this Windows'\nentry shown by 'lr versions <target>'. Works only on kept entries,\nnever on normal older versions.",
         options: &[HelpOption {
             flag: "--yes, -y",
             description: "Skip the confirmation prompt before deleting",
         }],
         warning: Some(
-            "Permanently deletes the kept files in that 'Before restore' entry.\nOnly 'Before restore' entries can be deleted here. Passing --yes skips\nthe confirmation prompt.",
+            "Permanently deletes the kept files in that 'Before restore' or\n'From before this Windows' entry. Normal saved versions cannot be\ndeleted here. Passing --yes skips the confirmation prompt.",
         ),
         good_to_know: None,
         uses_target: true,
@@ -2141,7 +2154,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_restore(target.as_deref(), all, yes, json, quiet)
@@ -2158,7 +2171,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             yes,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_versions_restore(&target, &version_id, yes, json)
@@ -2169,7 +2182,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             yes,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_versions_delete(&target, &version_id, yes, json)
@@ -2187,7 +2200,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_add(&path, sync_now, auto_restore, json, quiet)
@@ -2198,7 +2211,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             yes,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_remove(&target, delete_backup, yes, json)
@@ -2209,7 +2222,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_sync(target.as_deref(), force, json, quiet)
@@ -2219,7 +2232,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             new_path,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_repair(&target, &new_path, json)
@@ -2231,19 +2244,19 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             cmd_config_show(json)
         }
         ParsedCommand::ConfigSetInterval { minutes, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_interval(minutes, json)
         }
         ParsedCommand::ConfigSetMaxVersions { n, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_max_versions(n, json)
         }
         ParsedCommand::ConfigSetExclusions { names, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_exclusions(names, json)
@@ -2253,7 +2266,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             enabled,
             json,
         } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_set_auto_restore(&target, enabled, json)
@@ -2265,7 +2278,7 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             cmd_config_export(&file, json)
         }
         ParsedCommand::ConfigImport { file, yes, json } => {
-            if let Err(code) = require_home(json) {
+            if let Err(code) = require_connected_home(json) {
                 return code;
             }
             cmd_config_import(&file, yes, json)
@@ -2276,12 +2289,15 @@ pub fn run(args: &[String], unsure: &[String], via_lr: bool) -> i32 {
             json,
             quiet,
         } => {
-            if let Err(code) = require_home(json) {
-                return code;
-            }
             if add {
+                if let Err(code) = require_connected_home(json) {
+                    return code;
+                }
                 cmd_scan_add(yes, json, quiet)
             } else {
+                if let Err(code) = require_home(json) {
+                    return code;
+                }
                 cmd_scan(json)
             }
         }
@@ -2681,12 +2697,21 @@ fn cmd_list(json: bool, quiet: bool) -> i32 {
                 Some(false) => "source MISSING",
                 None => "source unchecked",
             };
-            let kept_tag = match (f.before_restore_count.unwrap_or(0), f.before_restore_files.unwrap_or(0)) {
-                (0, _) => String::new(),
-                (_, files) => format!(
+            let has_btw = f.from_before_windows.unwrap_or(false);
+            let br_count = f.before_restore_count.unwrap_or(0);
+            let br_files = f.before_restore_files.unwrap_or(0);
+            let kept_tag = match (has_btw, br_count > 0) {
+                (false, false) => String::new(),
+                (false, true) => format!(
                     "  [Before restore: {} {} kept]",
-                    files,
-                    if files == 1 { "file" } else { "files" }
+                    br_files,
+                    if br_files == 1 { "file" } else { "files" }
+                ),
+                (true, false) => "  [From before this Windows]".into(),
+                (true, true) => format!(
+                    "  [From before this Windows; Before restore: {} {} kept]",
+                    br_files,
+                    if br_files == 1 { "file" } else { "files" }
                 ),
             };
             out.push_str(&format!(
@@ -3531,14 +3556,17 @@ fn cmd_versions_delete(target: &str, version_id: &str, yes: bool, json: bool) ->
     let Some(snap) = versions.iter().find(|v| v.id == needle) else {
         let available: Vec<&str> = versions
             .iter()
-            .filter(|v| v.is_before_restore)
+            .filter(|v| v.is_kept())
             .map(|v| v.id.as_str())
             .collect();
         let msg = if available.is_empty() {
-            format!("No 'Before restore' entries found for '{}'.", name)
+            format!(
+                "No kept entries ('Before restore' or 'From before this Windows') found for '{}'.",
+                name
+            )
         } else {
             format!(
-                "'Before restore' entry '{}' not found for '{}'. Available: {}",
+                "Kept entry '{}' not found for '{}'. Available: {}",
                 version_id,
                 name,
                 available.join(", ")
@@ -3546,18 +3574,23 @@ fn cmd_versions_delete(target: &str, version_id: &str, yes: bool, json: bool) ->
         };
         return emit_error(&msg, EXIT_ERR, json);
     };
-    if !snap.is_before_restore {
+    if !snap.is_kept() {
         return emit_error(
-            "Delete works only on 'Before restore' entries — normal saved versions cannot be deleted here.",
+            "Delete works only on kept entries ('Before restore' or 'From before this Windows') — normal saved versions cannot be deleted here.",
             EXIT_ERR,
             json,
         );
     }
 
     if !yes {
+        let kind_label = if snap.is_from_before_windows() {
+            "From before this Windows"
+        } else {
+            "Before restore"
+        };
         let prompt = format!(
-            "Permanently delete 'Before restore' entry '{}' ({}) for '{}' ({})?",
-            snap.id, snap.display, name, source
+            "Permanently delete '{}' entry '{}' ({}) for '{}' ({})?",
+            kind_label, snap.id, snap.display, name, source
         );
         if json || !is_stdin_tty() {
             return emit_error(

@@ -202,6 +202,13 @@ pub fn pc_state_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
+    #[cfg(debug_assertions)]
+    if let Some(seam_path) = crate::config::test_os_seam::active_path() {
+        return seam_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(".lrgex-test-pc-state");
+    }
     // `LRGEX_RESTORE_HOME` is test-only: keep test runs out of the host PC's %LOCALAPPDATA%.
     if let Some(test_home) = std::env::var_os("LRGEX_RESTORE_HOME") {
         if !test_home.is_empty() {
@@ -235,6 +242,8 @@ pub fn pc_state_path() -> PathBuf {
 pub fn remove_pc_state_file() {
     let _ = std::fs::remove_file(pc_state_path());
     crate::config::remove_last_sync_marker();
+    crate::config::remove_old_backups_list();
+    crate::config::remove_pc_connected_home_id();
 }
 
 pub fn load_pc_state() -> PcHealthState {

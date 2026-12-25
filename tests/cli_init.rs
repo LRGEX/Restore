@@ -1353,3 +1353,514 @@ fn test_init_yes_and_json_note_deeper_existing_backup_folder() {
             .contains("MyBackups"));
     }
 }
+
+#[test]
+fn test_direct_exe_commands_on_unconnected_windows_protect_old_backup() {
+    // Helper: build an isolated existing backup home with a copied LRGEXRestore.exe
+    // and one already-backed-up folder (old Windows files).
+    let make_existing_home = |tag: &str| {
+        let env = InitTestEnv::new(tag);
+        let home = env.root.join("CloudHome");
+        let src = env.root.join("AppSaves");
+        std::fs::create_dir_all(home.join(".lrgex")).unwrap();
+        std::fs::write(home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("old.txt"), b"precious-old-windows").unwrap();
+        let home_exe = home.join("LRGEXRestore.exe");
+        std::fs::copy(BIN, &home_exe).unwrap();
+
+        // Seed initial backup as "old Windows" (connected).
+        env.write_os_state(&OsState {
+            home_path: Some(home.to_string_lossy().to_string()),
+            ..OsState::default()
+        });
+        let add_out = Command::new(&home_exe)
+            .args(["add", src.to_str().unwrap(), "--no-ar"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("seed add");
+        assert_eq!(add_out.status.code(), Some(0), "seed failed: {}", stderr_utf8(&add_out));
+
+        // Format Windows: clear OS state (home_path = None), clear local state dir,
+        // and replace folder with a new small file (reinstalled app before restore).
+        let _ = std::fs::remove_dir_all(env.root.join(".lrgex-test-pc-state"));
+        env.write_os_state(&OsState::default());
+        std::fs::remove_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("fresh.ini"), b"new-small").unwrap();
+        (env, home, home_exe, src)
+    };
+
+    // 1. Direct `LRGEXRestore.exe sync` inside backup folder on an unconnected Windows
+    //    must connect via connect_home first and preserve "From before this Windows"!
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_sync");
+        let out = Command::new(&home_exe)
+            .args(["sync", "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run direct sync");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "direct sync must succeed: stdout={} stderr={}",
+            stdout_utf8(&out),
+            stderr_utf8(&out)
+        );
+        assert!(
+            env.read_os_state()
+                .home_path
+                .as_deref()
+                .map(|p| same_path_ci(p, &home.to_string_lossy()))
+                .unwrap_or(false),
+            "direct sync on unconnected Windows must connect HomePath"
+        );
+        let ver_out = Command::new(&home_exe)
+            .args(["versions", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        let vj = parse_single_json(&ver_out);
+        let btw = vj["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "before_this_windows")
+            .count();
+        assert_eq!(btw, 1, "direct sync must preserve From before this Windows: {}", vj);
+    }
+
+    // 2. Direct `LRGEXRestore.exe -sync` on unconnected Windows must connect first and preserve!
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_legacy_sync");
+        let out = Command::new(&home_exe)
+            .arg("-sync")
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run direct -sync");
+        assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_utf8(&out));
+        assert!(
+            env.read_os_state()
+                .home_path
+                .as_deref()
+                .map(|p| same_path_ci(p, &home.to_string_lossy()))
+                .unwrap_or(false),
+            "direct -sync on unconnected Windows must connect HomePath"
+        );
+        let ver_out = Command::new(&home_exe)
+            .args(["versions", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        let vj = parse_single_json(&ver_out);
+        let btw = vj["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "before_this_windows")
+            .count();
+        assert_eq!(btw, 1, "direct -sync must preserve From before this Windows: {}", vj);
+    }
+
+    // 3. Direct `LRGEXRestore.exe add` (re-adding a folder removed from the list whose
+    //    backup already exists) on unconnected Windows must connect first and preserve!
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_add");
+        // Remove from junction-config.json only (keeping backup/<key> intact) so `add` actually backs up.
+        let cfg_p = home.join(".lrgex").join("junction-config.json");
+        let empty_cfg = r#"{"Format":1,"Junctions":[],"SyncIntervalMinutes":1440,"ExcludedNames":[],"MaxVersions":2}"#;
+        std::fs::write(&cfg_p, empty_cfg).unwrap();
+        let _ = std::fs::remove_file(cfg_p.with_file_name("junction-config.json.bak"));
+
+        let out = Command::new(&home_exe)
+            .args(["add", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "stdout={}", stdout_utf8(&out));
+        let ver_out = Command::new(&home_exe)
+            .args(["versions", src.to_str().unwrap(), "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        let vj = parse_single_json(&ver_out);
+        let btw = vj["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "before_this_windows")
+            .count();
+        assert_eq!(btw, 1, "direct add on unconnected Windows must preserve From before this Windows: {}", vj);
+    }
+
+    // 4. Direct `LRGEXRestore.exe restore` on unconnected Windows connects, restores old files,
+    //    and clears the key so later sync creates NO entry.
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_restore");
+        let out = Command::new(&home_exe)
+            .args(["restore", src.to_str().unwrap(), "--yes", "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "stdout={}", stdout_utf8(&out));
+        assert!(
+            env.read_os_state()
+                .home_path
+                .as_deref()
+                .map(|p| same_path_ci(p, &home.to_string_lossy()))
+                .unwrap_or(false),
+            "direct restore on unconnected Windows must connect HomePath"
+        );
+        assert_eq!(std::fs::read(src.join("old.txt")).unwrap(), b"precious-old-windows");
+    }
+
+    // 5. Direct `LRGEXRestore.exe sync` and `-sync` when connect_home FAILS (unwritable PC state):
+    //    must fail (exit 1), show the error, and change NOTHING!
+    {
+        let (env, home, home_exe, src) = make_existing_home("direct_connect_fail");
+        let blocking_file = env.root.join("blocked_state_dir");
+        std::fs::write(&blocking_file, b"not-a-dir").unwrap();
+        let backup_before = snapshot_tree(&home.join("backup"));
+
+        let out = Command::new(&home_exe)
+            .args(["sync", "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .env("LRGEX_TEST_LOCAL_STATE_DIR", &blocking_file)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "sync must exit 1 when connect fails: stdout={}", stdout_utf8(&out));
+        let j = parse_single_json(&out);
+        assert!(j["error"].as_str().unwrap_or("").contains("list of existing backups"), "json={}", j);
+        assert!(env.read_os_state().home_path.is_none(), "HomePath must remain unset");
+        assert_eq!(snapshot_tree(&home.join("backup")), backup_before, "backup must be untouched");
+
+        let legacy_out = Command::new(&home_exe)
+            .arg("-sync")
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .env("LRGEX_TEST_LOCAL_STATE_DIR", &blocking_file)
+            .output()
+            .unwrap();
+        assert_eq!(legacy_out.status.code(), Some(1), "-sync must exit 1 when connect fails");
+        assert!(env.read_os_state().home_path.is_none());
+        assert_eq!(snapshot_tree(&home.join("backup")), backup_before);
+        let _ = src;
+    }
+}
+
+#[test]
+fn test_hole_e_already_connected_locked_or_unwritable_ids_never_block_sync() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let setup_connected = |tag: &str| {
+        let env = InitTestEnv::new(tag);
+        let home = env.root.join("ConnectedHome");
+        let src = env.root.join("MyFolder");
+        std::fs::create_dir_all(home.join(".lrgex")).unwrap();
+        std::fs::write(home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("v1.txt"), b"initial").unwrap();
+        let home_exe = home.join("LRGEXRestore.exe");
+        std::fs::copy(BIN, &home_exe).unwrap();
+
+        env.write_os_state(&OsState {
+            home_path: Some(home.to_string_lossy().to_string()),
+            ..OsState::default()
+        });
+        let seed = Command::new(&home_exe)
+            .args(["add", src.to_str().unwrap(), "--no-ar"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(seed.status.code(), Some(0), "seed failed: {}", stderr_utf8(&seed));
+        (env, home, home_exe, src)
+    };
+
+    // 1. `.lrgex\home-id` locked exclusively -> `-sync` MUST still back up and exit 0.
+    {
+        let (env, home, home_exe, src) = setup_connected("hole_e_locked_home_id");
+        let hid_path = home.join(".lrgex").join("home-id");
+        assert!(hid_path.is_file());
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&hid_path)
+            .expect("lock home-id exclusively");
+
+        std::fs::write(src.join("new_day.txt"), b"must-be-backed-up").unwrap();
+        let out = Command::new(&home_exe)
+            .arg("-sync")
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "already-connected -sync must exit 0 even when home-id is locked: stderr={}",
+            stderr_utf8(&out)
+        );
+    }
+
+    // 2. `.lrgex\home-id` cannot be read or created (replaced by a directory) -> `-sync` MUST exit 0.
+    {
+        let (env, home, home_exe, src) = setup_connected("hole_e_dir_home_id");
+        let hid_path = home.join(".lrgex").join("home-id");
+        std::fs::remove_file(&hid_path).unwrap();
+        std::fs::create_dir(&hid_path).unwrap();
+
+        std::fs::write(src.join("new_day.txt"), b"must-be-backed-up-2").unwrap();
+        let out = Command::new(&home_exe)
+            .arg("-sync")
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "already-connected -sync must exit 0 even when home-id cannot be created: stderr={}",
+            stderr_utf8(&out)
+        );
+    }
+
+    // 3. Local state folder not writable (file blocking dir) + fail_registry (must NOT rewrite HomePath)
+    //    -> `-sync` MUST still back up and exit 0.
+    {
+        let (env, home, home_exe, src) = setup_connected("hole_e_unwritable_local");
+        let blocked = env.root.join("blocked_local_state");
+        std::fs::write(&blocked, b"not-a-dir").unwrap();
+        env.write_os_state(&OsState {
+            home_path: Some(home.to_string_lossy().to_string()),
+            fail_registry: true, // proves HomePath is NOT written again when already right!
+            ..OsState::default()
+        });
+
+        std::fs::write(src.join("new_day.txt"), b"must-be-backed-up-3").unwrap();
+        let out = Command::new(&home_exe)
+            .arg("-sync")
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .env("LRGEX_TEST_LOCAL_STATE_DIR", &blocked)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "already-connected -sync must exit 0 when local state dir is unwritable and never rewrite HomePath: stderr={}",
+            stderr_utf8(&out)
+        );
+    }
+}
+
+#[test]
+fn test_hole_f_command_on_another_folder_never_switches_home() {
+    let make_usb_copy = |tag: &str, connected_home: String| {
+        let env = InitTestEnv::new(tag);
+        let usb = env.root.join("UsbOldCopy");
+        let src = env.root.join("UsbFolder");
+        std::fs::create_dir_all(usb.join(".lrgex")).unwrap();
+        std::fs::write(usb.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("usb.txt"), b"usb-v1").unwrap();
+        let usb_exe = usb.join("LRGEXRestore.exe");
+        std::fs::copy(BIN, &usb_exe).unwrap();
+
+        // Seed UsbOldCopy while temporarily pointing seam at usb, then switch seam to connected_home.
+        env.write_os_state(&OsState {
+            home_path: Some(usb.to_string_lossy().to_string()),
+            ..OsState::default()
+        });
+        let seed = Command::new(&usb_exe)
+            .args(["add", src.to_str().unwrap(), "--no-ar"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(seed.status.code(), Some(0));
+
+        env.write_os_state(&OsState {
+            home_path: Some(connected_home),
+            ..OsState::default()
+        });
+        std::fs::write(src.join("usb.txt"), b"usb-v2").unwrap();
+        (env, usb, usb_exe, src)
+    };
+
+    // Test BOTH when HomeA exists on disk AND when HomeA is unreachable (disconnected drive Z:).
+    for (tag, unreachable) in [("hole_f_reachable", false), ("hole_f_unreachable", true)] {
+        let home_a_holder = InitTestEnv::new(&format!("{}_a", tag));
+        let home_a = if unreachable {
+            r"Z:\OfflineDrive\RealBackupHome".to_string()
+        } else {
+            let p = home_a_holder.root.join("RealBackupHome");
+            std::fs::create_dir_all(p.join(".lrgex")).unwrap();
+            std::fs::write(p.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+            p.to_string_lossy().to_string()
+        };
+
+        let (env, usb, usb_exe, src) = make_usb_copy(tag, home_a.clone());
+        let usb_backup_before = snapshot_tree(&usb.join("backup"));
+
+        // 1. Mutating CLI commands (`sync`, `add`, `restore`) must STOP with exit 2,
+        //    change NOTHING, name HomeA, and explain how to switch (`lr init` / window).
+        for args in [
+            vec!["sync"],
+            vec!["add", src.to_str().unwrap()],
+            vec!["restore", src.to_str().unwrap(), "--yes"],
+        ] {
+            let out = Command::new(&usb_exe)
+                .args(&args)
+                .env_remove("LRGEX_RESTORE_HOME")
+                .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{:?} on another backup folder must exit 2 (usage), got {:?}: stdout={} stderr={}",
+                args,
+                out.status.code(),
+                stdout_utf8(&out),
+                stderr_utf8(&out)
+            );
+            let err = stderr_utf8(&out);
+            assert!(
+                err.contains(&home_a) && err.contains("lr init"),
+                "error must name connected home '{}' and mention lr init: {}",
+                home_a,
+                err
+            );
+            assert_eq!(
+                env.read_os_state().home_path.as_deref(),
+                Some(home_a.as_str()),
+                "HomePath must NOT switch"
+            );
+            assert_eq!(
+                snapshot_tree(&usb.join("backup")),
+                usb_backup_before,
+                "USB backup must NOT be modified"
+            );
+        }
+
+        // 2. Read-only CLI commands (`status`, `list`) stay working as today and never switch HomePath.
+        let st_out = Command::new(&usb_exe)
+            .args(["status", "--json"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(st_out.status.code(), Some(0));
+        assert_eq!(env.read_os_state().home_path.as_deref(), Some(home_a.as_str()));
+
+        // 3. Legacy `-sync` and `-autorestore` must NOT switch HomePath (same as on dev).
+        for flag in ["-sync", "-autorestore"] {
+            let out = Command::new(&usb_exe)
+                .arg(flag)
+                .env_remove("LRGEX_RESTORE_HOME")
+                .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0), "{} stderr={}", flag, stderr_utf8(&out));
+            assert_eq!(
+                env.read_os_state().home_path.as_deref(),
+                Some(home_a.as_str()),
+                "legacy {} must NOT switch HomePath",
+                flag
+            );
+        }
+    }
+
+    // 4. Same folder written differently (different case + trailing slash + 8.3 short name)
+    //    MUST be recognized as the SAME folder and succeed (exit 0).
+    {
+        let env = InitTestEnv::new("hole_f_same_variants");
+        let home = env.root.join("Long Backup Folder Name");
+        let src = env.root.join("FolderS");
+        std::fs::create_dir_all(home.join(".lrgex")).unwrap();
+        std::fs::write(home.join(".lrgex").join("home"), "LRGEX Restore Home").unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"v1").unwrap();
+        let home_exe = home.join("LRGEXRestore.exe");
+        std::fs::copy(BIN, &home_exe).unwrap();
+
+        // Store HomePath in DIFFERENT case + trailing slash!
+        let alt_case_trailing = format!("{}\\", home.to_string_lossy().to_uppercase());
+        env.write_os_state(&OsState {
+            home_path: Some(alt_case_trailing),
+            ..OsState::default()
+        });
+        let out = Command::new(&home_exe)
+            .args(["add", src.to_str().unwrap(), "--no-ar"])
+            .env_remove("LRGEX_RESTORE_HOME")
+            .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "different case + trailing slash must count as same folder: stderr={}",
+            stderr_utf8(&out)
+        );
+
+        // Also test 8.3 short name (when enabled on this volume) + forward slashes!
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+            let wide: Vec<u16> = home
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sbuf = vec![0u16; 4096];
+            let slen = unsafe {
+                GetShortPathNameW(wide.as_ptr(), sbuf.as_mut_ptr(), sbuf.len() as u32)
+            };
+            let alt_path = if slen > 0 && (slen as usize) < sbuf.len() {
+                std::ffi::OsString::from_wide(&sbuf[..slen as usize])
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            } else {
+                home.to_string_lossy().replace('\\', "/")
+            };
+            env.write_os_state(&OsState {
+                home_path: Some(alt_path.clone()),
+                ..OsState::default()
+            });
+            let out2 = Command::new(&home_exe)
+                .args(["sync"])
+                .env_remove("LRGEX_RESTORE_HOME")
+                .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out2.status.code(),
+                Some(0),
+                "short/forward-slash HomePath '{}' must count as same folder: stderr={}",
+                alt_path,
+                stderr_utf8(&out2)
+            );
+        }
+    }
+}
