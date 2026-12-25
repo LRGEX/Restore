@@ -778,6 +778,25 @@ pub fn format_kept_log_line(count: usize, id: &str) -> String {
     format!("  [KEEP] {} ({})", format_kept_after_restore(count), id)
 }
 
+/// Customer-readable error when saving one file before a restore fails.
+pub fn format_save_file_before_restore_err(name: &dyn std::fmt::Display, err: &dyn std::fmt::Display) -> String {
+    format!("could not save '{}' before the restore: {}", name, err)
+}
+
+/// Customer-readable error when saving existing files before a restore fails.
+pub fn format_save_before_restore_err(err: &dyn std::fmt::Display) -> String {
+    format!("could not save existing files before the restore: {}", err)
+}
+
+/// Customer-readable error when saving the backup from your old Windows fails.
+pub fn format_save_old_windows_err(err: &dyn std::fmt::Display) -> String {
+    format!(
+        "could not save the {} ({}) — previous backup kept untouched",
+        OLD_WINDOWS_BACKUP_LABEL.to_ascii_lowercase().replace("windows", "Windows"),
+        err
+    )
+}
+
 /// Single shared confirmation question before deleting a saved entry (GUI & CLI).
 pub fn format_delete_kept_question(snap: &VersionInfo) -> String {
     if snap.is_from_before_windows() {
@@ -2340,7 +2359,7 @@ pub fn delete_before_restore(target: &str, version_id: &str) -> Result<String, S
     let j = &cfg.junctions[idx];
     if config::pending_move_for_junction(&j.source_path, j.volume_id.as_deref()).is_some() {
         return Err(format!(
-            "Folder '{}' is waiting for a locked backup move — cannot delete kept files now.",
+            "Folder '{}' is waiting for a locked backup move — cannot delete saved entries now.",
             leaf_name(&j.source_path)
         ));
     }
@@ -2373,7 +2392,7 @@ pub fn delete_before_restore(target: &str, version_id: &str) -> Result<String, S
 
     let _pair_lock = sync::acquire_pair_lock(sync::effective_lock_timeout_ms(10_000)).ok_or_else(
         || {
-            "A sync is running — cannot delete kept entries right now. Try again in a moment."
+            "A sync is running — cannot delete saved entries right now. Try again in a moment."
                 .to_string()
         },
     )?;
@@ -7750,10 +7769,36 @@ mod tests {
         let before_pc = snap_dir(&src);
         let versions_dir = config::trash_path_for(&src_str);
 
-        // 1. Real locked file in destination -> rename(dest, bak) fails, folder & versions untouched.
+        // 1. Real locked file in destination -> fails cleanly with new customer-clear message, folder & versions untouched.
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
+            // Lock a replaced file (`shared.txt`) so `save_before_restore` hits the Windows lock
+            // directly and returns the clear per-file error once (not wrapped twice).
+            let _lock_shared = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(src.join("shared.txt"))
+                .unwrap();
+            let det = sync::restore_pair_from_cloud_detailed(&src_str);
+            assert!(!det.ok, "locked replaced file must fail cleanly");
+            assert!(
+                det.message.starts_with("could not save 'shared.txt' before the restore: "),
+                "unexpected locked-file restore message: {}",
+                det.message
+            );
+            assert!(
+                !det.message.contains("Before restore")
+                    && !det.message.contains("could not keep existing files"),
+                "message must not repeat or use old wording: {}",
+                det.message
+            );
+            drop(_lock_shared);
+            assert_eq!(snap_dir(&src), before_pc, "locked replaced file must leave folder unchanged");
+            assert_eq!(sync::before_restore_summary(&versions_dir).0, 0, "no orphan Before restore on locked failure");
+
+            // Also lock a PC-only file (`new_pc.txt`) -> fails cleanly, folder & versions untouched.
             let _lock = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)

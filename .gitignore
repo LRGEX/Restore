@@ -8,6 +8,7 @@
 
 # Private files (NOT for public repo)
 AGENT.md
+AGENTS.md
 deploy.bat
 deploy.ps1
 winget-choco.bat
