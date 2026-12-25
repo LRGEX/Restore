@@ -206,9 +206,6 @@ pub fn remove_last_sync_marker() {
 struct OldBackupsList {
     #[serde(default)]
     entries: std::collections::BTreeMap<String, Option<String>>,
-    /// Legacy v1 list field accepted transparently on read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    keys: Vec<String>,
 }
 
 /// Path of the random per-backup-folder ID stored inside `<home>\.lrgex\home-id`.
@@ -298,13 +295,7 @@ fn load_old_backups_map_at(
         Ok(raw) => {
             let parsed: OldBackupsList = serde_json::from_str(&raw)
                 .map_err(|e| format!("invalid JSON in '{}': {}", path.display(), e))?;
-            let mut map = parsed.entries;
-            for k in parsed.keys {
-                if !map.keys().any(|ek| ek.eq_ignore_ascii_case(&k)) {
-                    map.insert(k, None);
-                }
-            }
-            Ok(Some(map))
+            Ok(Some(parsed.entries))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read '{}': {}", path.display(), e)),
@@ -324,7 +315,6 @@ fn save_old_backups_map_at(
     }
     let payload = OldBackupsList {
         entries: entries.clone(),
-        keys: Vec::new(),
     };
     let json = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("cannot serialize old-backups list: {}", e))?;
@@ -430,47 +420,66 @@ pub fn remove_old_backups_list() {
     let _ = std::fs::remove_file(old_backups_list_path());
 }
 
+/// Best-effort home-id stamping for an ALREADY-connected backup folder (normal day
+/// or first start after a 1.7.5 update). Never fails, never blocks the window or
+/// daily backup, and never rewrites `HomePath` in the registry.
+fn stamp_home_id_best_effort(home: &Path) {
+    let pc_id_path = pc_connected_home_id_path();
+    let hid = match ensure_home_id_in_folder(home) {
+        Ok((id, _)) => id,
+        Err(e) => {
+            crate::synclog::write(&format!(
+                "[HOME-ID-WARN] could not read or write home-id ({}) — continuing normally, will retry next start",
+                e
+            ));
+            return;
+        }
+    };
+    match read_trimmed_id(&pc_id_path) {
+        Ok(Some(existing)) if existing == hid => {}
+        Ok(_) => {
+            if let Err(e) = write_atomic(&pc_id_path, &hid, false) {
+                crate::synclog::write(&format!(
+                    "[HOME-ID-WARN] could not write connected-home-id ({}) — continuing normally, will retry next start",
+                    e
+                ));
+            }
+        }
+        Err(e) => {
+            crate::synclog::write(&format!(
+                "[HOME-ID-WARN] could not read connected-home-id ({}) — continuing normally, will retry next start",
+                e
+            ));
+        }
+    }
+}
+
 /// ONE shared entry point for connecting this Windows to a backup folder
 /// (first setup in the window, starting the exe in the backup folder, `lr init`,
 /// connecting to another existing backup folder, or direct mutating CLI / legacy
 /// `-sync`/`-link`/`-autorestore` commands on an unconnected Windows).
 ///
-/// - Already connected to `new_home` (e.g. update from 1.7.5 on same PC): stamps
-///   `.lrgex/home-id` and `connected-home-id` WITHOUT creating an old-backups list.
+/// - Already connected to `new_home` (normal day / update from 1.7.5 on same PC):
+///   stamps `.lrgex/home-id` and `connected-home-id` best-effort (never fails,
+///   never rewrites `HomePath`, never creates an old-backups list).
 /// - Proven real move (`prev_home` existed in registry, its exe is now gone, AND
 ///   `<new_home>\.lrgex\home-id` matches this PC's `connected-home-id`): carries
 ///   over any existing old-backups list and does NOT seed a new list.
 /// - Everything else (fresh Windows, old drive disconnected + another folder,
 ///   old home deleted + another folder, or switching to another existing folder):
-///   writes the per-PC list + home ID atomically BEFORE setting `HomePath`. If
-///   writing fails, rolls back cleanly and refuses to connect.
+///   strict — writes the per-PC list + home ID atomically BEFORE setting `HomePath`.
+///   If writing fails, rolls back cleanly and refuses to connect.
 pub fn connect_home(new_home: &Path, moved_from: Option<&Path>) -> Result<(), String> {
     let prev_home = moved_from.map(PathBuf::from).or_else(canonical_home);
     let new_str = new_home.to_string_lossy();
     let pc_id_path = pc_connected_home_id_path();
 
-    // 1. Already connected to this exact folder (e.g. 1.7.5 update or repeat init)
+    // 1. Already connected to this exact folder (normal day / 1.7.5 update / repeat init):
+    //    best-effort ID stamp only — never blocks the window or daily backup, never rewrites HomePath.
     if let Some(ref prev) = prev_home {
         if same_path(&prev.to_string_lossy(), &new_str) {
-            let (hid, created_hid) = ensure_home_id_in_folder(new_home).map_err(|e| {
-                format!(
-                    "Could not save backup folder ID ({}). Nothing was changed.",
-                    e
-                )
-            })?;
-            let prev_pc_id = read_trimmed_id(&pc_id_path).ok().flatten();
-            if prev_pc_id.as_deref() != Some(hid.as_str()) {
-                if let Err(e) = write_atomic(&pc_id_path, &hid, false) {
-                    if created_hid {
-                        let _ = std::fs::remove_file(home_id_path(new_home));
-                    }
-                    return Err(format!(
-                        "Could not save the connected backup folder ID on this PC ({}). Nothing was changed.",
-                        e
-                    ));
-                }
-            }
-            return try_set_canonical_home(new_home);
+            stamp_home_id_best_effort(new_home);
+            return Ok(());
         }
     }
 
@@ -592,11 +601,33 @@ pub fn connect_home(new_home: &Path, moved_from: Option<&Path>) -> Result<(), St
     Ok(())
 }
 
-/// Ensure this Windows has connected `home` through `connect_home` before any
-/// mutating CLI command (`sync`, `add`, `restore`, etc.) or legacy `-sync`,
+#[derive(Debug, Clone)]
+pub enum CommandHomeError {
+    WrongHome(String),
+    ConnectFailed(String),
+}
+
+impl std::fmt::Display for CommandHomeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommandHomeError::WrongHome(s) | CommandHomeError::ConnectFailed(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Ensure this Windows has connected `home` when NOT connected at all, before
+/// any mutating CLI command (`sync`, `add`, `restore`, etc.) or legacy `-sync`,
 /// `-link`, `-autorestore` runs directly from a backup folder.
+/// - Not connected at all (`HomePath` missing): connects strictly via `connect_home`.
+/// - Already connected to THIS folder: best-effort home-id stamp only (never fails).
+/// - Already connected to ANOTHER folder: NEVER silently switches!
+///   - `reject_other_home == true` (mutating CLI): returns `WrongHome` (exit 2).
+///   - `reject_other_home == false` (legacy `-sync`, `-link`, `-autorestore`): returns `Ok(())` (as on dev).
 /// Never touches the host PC's real registry when `LRGEX_RESTORE_HOME` is used by tests.
-pub fn ensure_home_connected_for_command(home: &Path) -> Result<(), String> {
+pub fn ensure_home_connected_for_command(
+    home: &Path,
+    reject_other_home: bool,
+) -> Result<(), CommandHomeError> {
     if std::env::var_os("LRGEX_RESTORE_HOME").is_some() {
         #[cfg(debug_assertions)]
         let seam_active = test_os_seam::active_path().is_some();
@@ -609,7 +640,25 @@ pub fn ensure_home_connected_for_command(home: &Path) -> Result<(), String> {
     if !is_home_dir(home) {
         return Ok(());
     }
-    connect_home(home, None)
+    match canonical_home() {
+        None => connect_home(home, None).map_err(CommandHomeError::ConnectFailed),
+        Some(cur) if same_path(&cur.to_string_lossy(), &home.to_string_lossy()) => {
+            stamp_home_id_best_effort(home);
+            Ok(())
+        }
+        Some(cur) => {
+            if reject_other_home {
+                Err(CommandHomeError::WrongHome(format!(
+                    "This PC is connected to a different backup folder:\n  {}\n\nNothing was changed. To switch to '{}' on purpose, run 'lr init \"{}\"' or open LRGEX Restore from that folder.",
+                    cur.display(),
+                    home.display(),
+                    home.display()
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 /// True ONLY when less than half of `interval_minutes` has passed since the START
@@ -1665,7 +1714,8 @@ fn fnv1a_hex(s: &str) -> String {
 pub fn same_path(a: &str, b: &str) -> bool {
     let norm = |p: &str| {
         crate::pathutil::expand_short_path(&crate::pathutil::expand(p))
-            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .trim_end_matches('\\')
             .to_lowercase()
     };
     norm(a) == norm(b)

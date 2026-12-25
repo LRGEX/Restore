@@ -1313,6 +1313,53 @@ Test 'A backup folder of a newer version is never changed' {
     } finally { Close-Window; [IO.File]::WriteAllText($list, $good) }
 }
 
+Test 'Locked home-id files never stop the daily backup or the window' {
+    $stateDir = "$env:LOCALAPPDATA\LRGEX\Restore"
+    $homeIdFile = "$cloud\.lrgex\home-id"
+    $localIdFile = "$stateDir\connected-home-id"
+    $localSyncGlob = "$stateDir\last-sync-*"
+    $lockHomeId = $null
+    $lockLocalId = $null
+    try {
+        # Ensure both home-id files exist on this already-connected PC.
+        Good sync | Out-Null
+        Need (Test-Path $homeIdFile) "Missing $homeIdFile"
+        Need (Test-Path $localIdFile) "Missing $localIdFile"
+
+        # Lock BOTH home-id files exclusively (worst-case cloud drive + local lock).
+        $lockHomeId = [IO.File]::Open($homeIdFile, 'Open', 'ReadWrite', 'None')
+        $lockLocalId = [IO.File]::Open($localIdFile, 'Open', 'ReadWrite', 'None')
+
+        # 1. Real scheduled backup must still run and back up the new file!
+        Remove-Item $localSyncGlob -ErrorAction SilentlyContinue
+        New-RandomFile "$normal\locked_id_day.txt" 3KB
+        Start-ScheduledTask $taskName
+        $marker = $null
+        for ($i = 0; $i -lt 90; $i++) {
+            $marker = Get-ChildItem $localSyncGlob -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($marker -and (Get-ScheduledTask $taskName).State -ne 'Running') { break }
+            Start-Sleep 1
+        }
+        Need ([bool]$marker) "Scheduled backup did not complete while home-id files were locked (LastTaskResult=$((Get-ScheduledTaskInfo $taskName).LastTaskResult))"
+
+        # 2. Opening the window while both ID files are locked must still succeed!
+        Open-Window
+        Wait-For { Find-Text "✓ $($protected.Count) folders protected" } 'Window did not open cleanly while home-id files were locked' | Out-Null
+        Close-Window
+
+        # 3. Verify the new file really made it into the backup!
+        $expected = Get-Files $normal
+        Clear-Folder $normal
+        Good restore $normal --yes | Out-Null
+        Need-Same $expected (Get-Files $normal) $normal
+        'scheduled backup and window both succeeded while home-id and connected-home-id were locked'
+    } finally {
+        Close-Window
+        if ($lockHomeId) { $lockHomeId.Dispose() }
+        if ($lockLocalId) { $lockLocalId.Dispose() }
+    }
+}
+
 Test 'After a real format, new small files and 5 backups never overwrite the old backup' {
     $fmtKeep = "$data\FormatKeepOld"
     $fmtRestoreFirst = "$data\FormatRestoreFirst"

@@ -1822,5 +1822,45 @@ fn test_hole_f_command_on_another_folder_never_switches_home() {
             "different case + trailing slash must count as same folder: stderr={}",
             stderr_utf8(&out)
         );
+
+        // Also test 8.3 short name (when enabled on this volume) + forward slashes!
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::{OsStrExt, OsStringExt};
+            use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+            let wide: Vec<u16> = home
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sbuf = vec![0u16; 4096];
+            let slen = unsafe {
+                GetShortPathNameW(wide.as_ptr(), sbuf.as_mut_ptr(), sbuf.len() as u32)
+            };
+            let alt_path = if slen > 0 && (slen as usize) < sbuf.len() {
+                std::ffi::OsString::from_wide(&sbuf[..slen as usize])
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            } else {
+                home.to_string_lossy().replace('\\', "/")
+            };
+            env.write_os_state(&OsState {
+                home_path: Some(alt_path.clone()),
+                ..OsState::default()
+            });
+            let out2 = Command::new(&home_exe)
+                .args(["sync"])
+                .env_remove("LRGEX_RESTORE_HOME")
+                .env("LRGEX_TEST_OS_STATE", &env.os_state_path)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out2.status.code(),
+                Some(0),
+                "short/forward-slash HomePath '{}' must count as same folder: stderr={}",
+                alt_path,
+                stderr_utf8(&out2)
+            );
+        }
     }
 }

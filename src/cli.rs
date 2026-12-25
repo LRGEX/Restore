@@ -524,10 +524,11 @@ fn require_home(json: bool) -> Result<(), i32> {
 /// If connecting fails, emits the error and touches nothing.
 fn require_connected_home(json: bool) -> Result<(), i32> {
     require_home(json)?;
-    if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir()) {
-        return Err(emit_error(&err, EXIT_ERR, json));
+    match config::ensure_home_connected_for_command(&config::script_dir(), true) {
+        Ok(()) => Ok(()),
+        Err(config::CommandHomeError::WrongHome(err)) => Err(emit_error(&err, EXIT_USAGE, json)),
+        Err(config::CommandHomeError::ConnectFailed(err)) => Err(emit_error(&err, EXIT_ERR, json)),
     }
-    Ok(())
 }
 
 // ==================== SINGLE-SOURCE HELP TABLE ====================

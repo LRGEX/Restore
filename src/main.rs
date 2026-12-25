@@ -76,7 +76,7 @@ fn main() {
         i += 1;
     }
     if sync_mode {
-        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir()) {
+        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir(), false) {
             synclog::write(&format!("[SYNC-ABORT] {}", err));
             eprintln!("{}", err);
             std::process::exit(1);
@@ -87,7 +87,7 @@ fn main() {
         return;
     }
     if auto_restore {
-        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir()) {
+        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir(), false) {
             synclog::write(&format!("[AUTORESTORE-ABORT] {}", err));
             eprintln!("{}", err);
             std::process::exit(1);
@@ -107,10 +107,10 @@ fn main() {
             .show() == rfd::MessageDialogResult::Yes;
         if !confirm { return; }
 
-        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir()) {
+        if let Err(err) = config::ensure_home_connected_for_command(&config::script_dir(), false) {
             rfd::MessageDialog::new()
                 .set_title("Error")
-                .set_description(&err)
+                .set_description(&err.to_string())
                 .set_buttons(rfd::MessageButtons::Ok)
                 .show();
             return;
