@@ -4438,8 +4438,8 @@ fn retire_dest_bak_inner(
         let pair_key = config::pair_key(source);
         let (_, _, count) = save_before_restore(&versions_dir, &pair_key, &unaccounted, false)?;
         crate::synclog::write(&format!(
-            "  [RECOVER-KEEP] {} file(s) from '{}' saved to Before restore before cleanup",
-            count,
+            "  [RECOVER-KEEP] {} from '{}' (before cleanup)",
+            crate::ops::format_kept_after_restore(count),
             bak.display()
         ));
         count
@@ -5086,10 +5086,9 @@ fn restore_payload_safe(
     };
     let total_kept = kept_count + pre_recovered_kept + race_kept;
     if total_kept > 0 {
-        crate::synclog::write(&format!(
-            "  [KEEP] {} file(s) saved to Before restore ({})",
+        crate::synclog::write(&crate::ops::format_kept_log_line(
             total_kept,
-            br_id.as_deref().unwrap_or("")
+            br_id.as_deref().unwrap_or(""),
         ));
     }
     RestoreDetails {

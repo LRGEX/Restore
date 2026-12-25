@@ -189,6 +189,13 @@ function Press([string]$name, [string]$row) {
     Press-Mouse $text.X $text.Y
 }
 
+function Hover([string]$name, [string]$row) {
+    $text = Wait-For { Find-Text $name $row } "'$name' $(if ($row) { "in the line '$row' " })is not in the window"
+    [Win]::SetCursorPos($text.X, $text.Y) | Out-Null
+    Start-Sleep -Milliseconds 350
+    $text
+}
+
 function Press-Tool([string]$name) { Press 'Tools'; Press $name }
 
 # Turns the wheel down over the list of folders.
@@ -284,9 +291,9 @@ function Get-Pixels([Drawing.Bitmap]$picture, [byte[]]$write) {
 }
 
 # Compares the window with the approved picture. Texts that are different every day are covered.
-function Look([string]$name, [string]$changing = '^v\d+\.\d+\.\d+$') {
+function Look([string]$name, [string]$changing = '^v\d+\.\d+\.\d+$', [switch]$KeepCursor) {
     $area = Get-Area
-    [Win]::SetCursorPos($area.Right + 100, $area.Top + 100) | Out-Null    # nothing is lit up by the mouse
+    if (-not $KeepCursor) { [Win]::SetCursorPos($area.Right + 100, $area.Top + 100) | Out-Null }    # nothing is lit up by the mouse
     Start-Sleep -Milliseconds 500
     $picture = Get-Picture
     # It is ready when nothing moves any more

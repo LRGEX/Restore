@@ -764,7 +764,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
             },
         ],
         warning: Some(
-            "Restoring overwrites files from the backup. New files on this PC stay in\nnormal folders, and replaced files are kept in Versions \"Before restore\".\nGame folders are replaced after keeping the current save. When a folder\nhas files, lr lists its full path and asks first; --yes skips this prompt.",
+            "Restoring overwrites files from the backup. New files on this PC stay in\nnormal folders, and replaced files are saved in Versions. Game folders are\nreplaced after saving the current save. When a folder has files, lr lists\nits full path and asks first; --yes skips this prompt.",
         ),
         good_to_know: None,
         uses_target: true,
@@ -776,13 +776,13 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         short_usage: "versions <target>",
         usage: "lr versions <target> | versions restore | versions delete",
         summary: "List older saved versions of a folder",
-        description: "List older saved versions and any 'Before restore' copies kept for a\nfolder, restore one using its exact ID, or delete a 'Before restore'\nentry. Run 'lr help versions restore' or 'lr help versions delete'.",
+        description: "List older versions and any entries saved for you (files from before a\nrestore or a backup from your old Windows), restore one by ID, or delete a\nsaved entry. Run 'lr help versions restore' or 'lr help versions delete'.",
         options: &[HelpOption {
             flag: "--yes, -y",
             description: "Skip the confirmation prompt for restore or delete",
         }],
         warning: Some(
-            "'versions restore' replaces the folder after keeping replaced or removed\nfiles in 'Before restore'. 'versions delete' permanently deletes a\n'Before restore' entry. Passing --yes skips the confirmation prompt.",
+            "'versions restore' replaces the folder after saving replaced or removed\nfiles in Versions. 'versions delete' deletes an entry saved for you for\ngood. Passing --yes skips the confirmation prompt.",
         ),
         good_to_know: None,
         uses_target: true,
@@ -921,7 +921,7 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
             description: "Skip the overwrite prompt when the folder has files",
         }],
         warning: Some(
-            "Restoring an older version makes the folder match that version; any\nreplaced or removed files are kept in Versions -> \"Before restore\".\nPassing --yes skips the confirmation prompt.",
+            "Restoring an older version makes the folder match that version; any\nreplaced or removed files are saved in Versions. Passing --yes skips the\nconfirmation prompt.",
         ),
         good_to_know: None,
         uses_target: true,
@@ -935,14 +935,14 @@ const HELP_SUBCOMMANDS: &[HelpSpec] = &[
         group: "Restore",
         short_usage: "versions delete <target> <id>",
         usage: "lr versions delete <target> <id>",
-        summary: "Delete a kept version entry",
-        description: "Permanently delete a 'Before restore' or 'From before this Windows'\nentry shown by 'lr versions <target>'. Works only on kept entries,\nnever on normal older versions.",
+        summary: "Delete a saved entry from Versions",
+        description: "Delete a saved entry (files from before a restore or a backup from your\nold Windows) shown by 'lr versions <target>'. Works only on saved entries,\nnever on normal older versions.",
         options: &[HelpOption {
             flag: "--yes, -y",
             description: "Skip the confirmation prompt before deleting",
         }],
         warning: Some(
-            "Permanently deletes the kept files in that 'Before restore' or\n'From before this Windows' entry. Normal saved versions cannot be\ndeleted here. Passing --yes skips the confirmation prompt.",
+            "Deletes the files from before a restore or backup from your old Windows\nfor good. Normal older versions cannot be deleted here. Passing --yes\nskips the confirmation prompt.",
         ),
         good_to_know: None,
         uses_target: true,
@@ -2697,22 +2697,17 @@ fn cmd_list(json: bool, quiet: bool) -> i32 {
                 Some(false) => "source MISSING",
                 None => "source unchecked",
             };
-            let has_btw = f.from_before_windows.unwrap_or(false);
-            let br_count = f.before_restore_count.unwrap_or(0);
-            let br_files = f.before_restore_files.unwrap_or(0);
-            let kept_tag = match (has_btw, br_count > 0) {
-                (false, false) => String::new(),
-                (false, true) => format!(
-                    "  [Before restore: {} {} kept]",
-                    br_files,
-                    if br_files == 1 { "file" } else { "files" }
-                ),
-                (true, false) => "  [From before this Windows]".into(),
-                (true, true) => format!(
-                    "  [From before this Windows; Before restore: {} {} kept]",
-                    br_files,
-                    if br_files == 1 { "file" } else { "files" }
-                ),
+            let ks = crate::sync::KeptSummary {
+                before_restore_count: f.before_restore_count.unwrap_or(0),
+                before_restore_files: f.before_restore_files.unwrap_or(0),
+                from_before_windows_count: usize::from(f.from_before_windows.unwrap_or(false)),
+                from_before_windows_files: 0,
+            };
+            let hint = ops::format_kept_hint(ks);
+            let kept_tag = if hint.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", hint)
             };
             out.push_str(&format!(
                 "  {}  [{} | {}]  auto-restore:{}{}{}\n    {}\n",
@@ -3351,8 +3346,9 @@ fn confirm_restore_overwrite(non_empty: &[String], yes: bool, json: bool) -> Res
         .collect::<Vec<_>>()
         .join("\n");
     let warning = format!(
-        "Restore will overwrite files from the backup in:\n{}\nReplaced files are kept in Versions -> \"Before restore\" (new files in normal folders stay).",
-        folder_list
+        "Restore will overwrite files from the backup in:\n{}\n{}",
+        folder_list,
+        ops::RESTORE_OVERWRITE_NOTE
     );
     if json || !is_stdin_tty() {
         return Err(emit_error(
@@ -3444,12 +3440,7 @@ fn cmd_restore(target: Option<&str>, all: bool, yes: bool, json: bool, quiet: bo
                 format!(" — {}", r.message)
             };
             let kept = if r.kept_count > 0 {
-                format!(
-                    " ({} {} kept in Before restore: {})",
-                    r.kept_count,
-                    if r.kept_count == 1 { "file" } else { "files" },
-                    r.before_restore_id.as_deref().unwrap_or("")
-                )
+                ops::format_kept_inline(r.kept_count, r.before_restore_id.as_deref())
             } else {
                 String::new()
             };
@@ -3477,12 +3468,8 @@ fn cmd_restore(target: Option<&str>, all: bool, yes: bool, json: bool, quiet: bo
             report.ok_count, skipped_count, report.fail_count
         ));
         if report.total_kept_files > 0 {
-            out.push_str(&format!(
-                "{} {} from this PC {} kept in Versions -> \"Before restore\".\n",
-                report.total_kept_files,
-                if report.total_kept_files == 1 { "file" } else { "files" },
-                if report.total_kept_files == 1 { "was" } else { "were" }
-            ));
+            out.push_str(&ops::format_kept_after_restore(report.total_kept_files));
+            out.push('\n');
         }
     }
     write_stdout(&out);
@@ -3560,13 +3547,10 @@ fn cmd_versions_delete(target: &str, version_id: &str, yes: bool, json: bool) ->
             .map(|v| v.id.as_str())
             .collect();
         let msg = if available.is_empty() {
-            format!(
-                "No kept entries ('Before restore' or 'From before this Windows') found for '{}'.",
-                name
-            )
+            ops::no_saved_entries_err(&name)
         } else {
             format!(
-                "Kept entry '{}' not found for '{}'. Available: {}",
+                "Saved entry '{}' not found for '{}'. Available: {}",
                 version_id,
                 name,
                 available.join(", ")
@@ -3575,22 +3559,16 @@ fn cmd_versions_delete(target: &str, version_id: &str, yes: bool, json: bool) ->
         return emit_error(&msg, EXIT_ERR, json);
     };
     if !snap.is_kept() {
-        return emit_error(
-            "Delete works only on kept entries ('Before restore' or 'From before this Windows') — normal saved versions cannot be deleted here.",
-            EXIT_ERR,
-            json,
-        );
+        return emit_error(ops::DELETE_ONLY_SAVED_ERR, EXIT_ERR, json);
     }
 
     if !yes {
-        let kind_label = if snap.is_from_before_windows() {
-            "From before this Windows"
-        } else {
-            "Before restore"
-        };
         let prompt = format!(
-            "Permanently delete '{}' entry '{}' ({}) for '{}' ({})?",
-            kind_label, snap.id, snap.display, name, source
+            "{} ({} [{}], '{}')",
+            ops::format_delete_kept_question(snap),
+            snap.display,
+            snap.id,
+            source
         );
         if json || !is_stdin_tty() {
             return emit_error(

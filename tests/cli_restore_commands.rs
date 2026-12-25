@@ -823,7 +823,11 @@ fn test_cli_restore_keeps_new_files_before_restore_list_and_delete() {
 
     // `lr list` shows kept files in both text and JSON.
     let list_text = stdout_utf8(&env.run(&["list"]));
-    assert!(list_text.contains("Before restore: 1 file kept"), "list={}", list_text);
+    assert!(
+        list_text.contains("1 file that was here before the restore"),
+        "list={}",
+        list_text
+    );
     let list_j = parse_single_json(&env.run(&["list", "--json"]));
     assert_eq!(list_j["folders"][0]["before_restore_count"], 1);
     assert_eq!(list_j["folders"][0]["before_restore_files"], 1);
@@ -856,11 +860,16 @@ fn test_cli_restore_keeps_new_files_before_restore_list_and_delete() {
     // `lr versions delete` refuses a normal version (exit 1).
     let bad_del = env.run(&["versions", "delete", "MyProgramData", &normal_id, "--yes"]);
     assert_eq!(bad_del.status.code(), Some(1));
-    assert!(stderr_utf8(&bad_del).contains("Before restore"));
+    assert!(stderr_utf8(&bad_del).contains("Normal older versions cannot be deleted here."));
 
     // `lr versions delete` without --yes in non-TTY exits 2 and deletes nothing.
     let no_yes = env.run(&["versions", "delete", "MyProgramData", &br_id]);
     assert_eq!(no_yes.status.code(), Some(2));
+    assert!(
+        stderr_utf8(&no_yes).contains("Delete this file from before the restore for good?"),
+        "stderr={}",
+        stderr_utf8(&no_yes)
+    );
 
     // `lr versions delete` with --yes deletes both "Before restore" entries cleanly.
     let del1 = env.run(&["versions", "delete", "MyProgramData", &br_id, "--yes", "--json"]);
