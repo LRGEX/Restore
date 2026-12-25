@@ -19,9 +19,14 @@ jobs:
   lint:
     name: Lint & Actionlint
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Actionlint (with shellcheck)
         uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
@@ -32,31 +37,21 @@ jobs:
       - name: Lint selftest (instruments must bite)
         run: bash scripts/lint-selftest.sh
 
-      - name: Check PR description (Before / After required)
-        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
+      - name: PR description & test locks (Before / After, Lock 1, Lock 3)
+        if: github.event_name == 'pull_request'
         env:
-          PR_BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          set -euo pipefail
-          CLEAN="$(printf '%s\n' "$PR_BODY" | sed -E 's/<!--.*-->//g')"
-          HAS_BEFORE=0
-          HAS_AFTER=0
-          if grep -qiE '^[[:space:]]*(#{1,6}[[:space:]]*|\*{2})?Before([[:space:]:*-]|$)' <<< "$CLEAN"; then
-            HAS_BEFORE=1
-          fi
-          if grep -qiE '^[[:space:]]*(#{1,6}[[:space:]]*|\*{2})?After([[:space:]:*-]|$)' <<< "$CLEAN"; then
-            HAS_AFTER=1
-          fi
-          if [ "$HAS_BEFORE" -ne 1 ] || [ "$HAS_AFTER" -ne 1 ]; then
-            echo "FAIL: PR description must include clear 'Before' and 'After' sections in plain words."
-            echo "Example:"
-            echo "  ## Before"
-            echo "  What happens right now."
-            echo "  ## After"
-            echo "  What changes after this PR merges."
-            exit 1
-          fi
-          echo "PASS: PR description includes Before and After sections."
+          python3 scripts/pr-locks.py \
+            --repo-root . \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --gh-repo "$GH_REPO" \
+            --pr-number "$PR_NUMBER"
 
   # The jobs below run at the same time, each on its own computer:
   #   changes -> tests (2 computers) and installer -> robot test

@@ -1114,6 +1114,7 @@ fn test_legacy_autorestore_flag_stays_on_legacy_path() {
     let out = Command::new(&copied_exe)
         .args(["status", "--json"])
         .env_remove("LRGEX_RESTORE_HOME")
+        .env("LRGEX_TEST_OS_STATE", &os_state_ar)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
