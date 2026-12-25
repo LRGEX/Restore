@@ -11655,4 +11655,46 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_hole_e_window_connect_already_connected_never_fails_on_locked_or_unwritable_id() {
+        let env = OldBackupTestEnv::new("hole_e_window_start");
+        // Stamp initial home-id once on this already-connected home.
+        config::connect_home(env.home(), None).unwrap();
+
+        // 1. `.lrgex\home-id` locked exclusively -> window start (`connect_home`) MUST still return Ok(())!
+        {
+            let _lock = lock_file_exclusive(&config::home_id_path(env.home()));
+            assert!(
+                config::connect_home(env.home(), None).is_ok(),
+                "window start must not fail when .lrgex\\home-id is locked"
+            );
+        }
+
+        // 2. `.lrgex\home-id` cannot be read/created (directory in its place) -> MUST still return Ok(())!
+        let hid = config::home_id_path(env.home());
+        std::fs::remove_file(&hid).unwrap();
+        std::fs::create_dir(&hid).unwrap();
+        assert!(
+            config::connect_home(env.home(), None).is_ok(),
+            "window start must not fail when .lrgex\\home-id cannot be created"
+        );
+        std::fs::remove_dir(&hid).unwrap();
+
+        // 3. Local state folder unwritable + fail_registry (HomePath already right, must not rewrite) -> Ok(())!
+        let blocked = env.root().join("blocked_pc_state");
+        std::fs::write(&blocked, b"not-a-dir").unwrap();
+        health::set_test_pc_state_dir(Some(blocked));
+        config::test_os_seam::save(&config::test_os_seam::TestOsState {
+            home_path: Some(env.home().to_string_lossy().to_string()),
+            fail_registry: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            config::connect_home(env.home(), None).is_ok(),
+            "window start must not fail when local state is unwritable or rewrite HomePath"
+        );
+    }
 }
