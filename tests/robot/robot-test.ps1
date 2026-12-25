@@ -1092,11 +1092,13 @@ Test 'Versions hover hint fits inside the first visible row and a scrolled row' 
         $area = Get-Area
         $header = Wait-For { Find-Text 'Folder' } 'Column header Folder missing'
         $protectBtn = Wait-For { Find-Text 'Protect Folder' } 'Protect Folder button missing'
-        $hintText = '1 file that was here before the restore'
+        $firstFiles = (@((Json list).folders | Where-Object path -eq $firstPath)[0]).before_restore_files
+        $firstHintText = if ($firstFiles -eq 1) { '1 file that was here before the restore' } else { "$firstFiles files that were here before the restore" }
+        $scrolledHintText = '1 file that was here before the restore'
 
         # 1. Hover over Versions in the FIRST visible row (no scrolling) and check full visibility + picture.
         $btn1 = Hover 'Versions' -row $firstName
-        $hint1 = Wait-For { Find-Text $hintText } 'Hover hint did not appear on the first visible row'
+        $hint1 = Wait-For { Find-Text $firstHintText } 'Hover hint did not appear on the first visible row'
         Need ($hint1.Place.Top -ge $header.Place.Bottom) "First-row hint cut off at top: hint.Top=$($hint1.Place.Top) header.Bottom=$($header.Place.Bottom)"
         Need ($hint1.Place.Bottom -le $protectBtn.Place.Top) "First-row hint cut off at bottom: hint.Bottom=$($hint1.Place.Bottom) protect.Top=$($protectBtn.Place.Top)"
         Need ($hint1.Place.Left -ge $area.X) "First-row hint cut off at left: hint.Left=$($hint1.Place.Left) area.X=$($area.X)"
@@ -1107,7 +1109,7 @@ Test 'Versions hover hint fits inside the first visible row and a scrolled row' 
         # 2. Scroll down and hover over Versions in the scrolled row.
         Scroll-ListDown
         $btn2 = Hover 'Versions' -row 'HintScrolledRow'
-        $hint2 = Wait-For { Find-Text $hintText } 'Hover hint did not appear on the scrolled row'
+        $hint2 = Wait-For { Find-Text $scrolledHintText } 'Hover hint did not appear on the scrolled row'
         Need ($hint2.Place.Top -ge $header.Place.Bottom) "Scrolled-row hint cut off at top: hint.Top=$($hint2.Place.Top) header.Bottom=$($header.Place.Bottom)"
         Need ($hint2.Place.Bottom -le $protectBtn.Place.Top) "Scrolled-row hint cut off at bottom: hint.Bottom=$($hint2.Place.Bottom) protect.Top=$($protectBtn.Place.Top)"
         Need ($hint2.Place.Left -ge $area.X) "Scrolled-row hint cut off at left: hint.Left=$($hint2.Place.Left) area.X=$($area.X)"

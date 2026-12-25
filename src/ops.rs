@@ -10808,7 +10808,7 @@ mod tests {
     fn from_before_windows_entries(source: &str) -> Vec<VersionInfo> {
         list_versions_for_source(source)
             .into_iter()
-            .filter(|v| v.display.starts_with("From before this Windows"))
+            .filter(|v| v.display.starts_with(OLD_WINDOWS_BACKUP_LABEL))
             .collect()
     }
 

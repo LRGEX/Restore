@@ -474,31 +474,37 @@ slint::slint! {
 
                     Rectangle { height: 1px; background: #3a3a3a; }
 
-                    ScrollView {
+                    if !root.versions-has-before-restore : ScrollView {
                         vertical-stretch: 1;
                         VerticalLayout {
-                            spacing: root.versions-has-before-restore ? 10px : 2px;
-                            if !root.versions-has-before-restore : VerticalLayout {
-                                spacing: 2px;
-                                for entry[i] in root.versions-list : Rectangle {
-                                    height: 30px;
-                                    background: i == root.selected-version ? #cb803c : (vta.has-hover ? #2d2d2d : transparent);
-                                    border-radius: 3px;
-                                    vta := TouchArea { clicked => { root.selected-version = i; } }
-                                    Text {
-                                        text: entry.display;
-                                        color: i == root.selected-version ? white : (entry.is_kept ? #ffb74d : #f0f0f0);
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
+                            spacing: 2px;
+                            for entry[i] in root.versions-list : Rectangle {
+                                height: 30px;
+                                background: i == root.selected-version ? #cb803c : (vta.has-hover ? #2d2d2d : transparent);
+                                border-radius: 3px;
+                                vta := TouchArea { clicked => { root.selected-version = i; } }
+                                Text {
+                                    text: entry.display;
+                                    color: i == root.selected-version ? white : (entry.is_kept ? #ffb74d : #f0f0f0);
+                                    vertical-alignment: center;
+                                    overflow: elide;
                                 }
                             }
-                            if root.versions-has-before-restore : Rectangle {
+                        }
+                    }
+
+                    if root.versions-has-before-restore : ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 10px;
+                            Rectangle {
                                 background: #252019;
                                 border-radius: 6px;
                                 border-width: 1px;
                                 border-color: #ff9800;
                                 VerticalLayout {
+                                    alignment: start;
                                     padding: 10px;
                                     spacing: 4px;
                                     Text {
@@ -532,7 +538,8 @@ slint::slint! {
                                     }
                                 }
                             }
-                            if root.versions-has-before-restore && root.versions-older-list.length > 0 : VerticalLayout {
+                            if root.versions-older-list.length > 0 : VerticalLayout {
+                                alignment: start;
                                 spacing: 2px;
                                 Text {
                                     text: root.versions-older-title;
