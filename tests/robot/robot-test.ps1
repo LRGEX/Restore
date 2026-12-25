@@ -1,4 +1,4 @@
-<#
+﻿<#
 The robot test: uses the finished installer like a customer, on a clean Windows computer of GitHub.
 
 It installs the public version, makes backups with it, updates to the new version and then checks
@@ -882,20 +882,33 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
     With-SchedulePaused {
     $before = Get-Protected
     $appDir = "$data\ProgramNotes"
+    $plainDir = "$data\PlainAdded"
     $gameDir = "$data\Saved Games\RobotKeepGame"
     $dbDir = "$data\AppSqlDb"
     $status = "$cloud\.lrgex\sync-status.json"
     try {
-        # 1. Normal folder: backed up, then recreated with a new file + one edited file.
+        # 1. Normal folder: backed up twice (so it has a normal older version too), then recreated with a new file + one edited file.
         New-Item -ItemType Directory $appDir -Force | Out-Null
+        Set-Content "$appDir\old.txt" 'from-backup-v0' -NoNewline
+        Set-Content "$appDir\shared.txt" 'backup-v0' -NoNewline
+        Good add $appDir | Out-Null
+        Start-Sleep -Milliseconds 1100
         Set-Content "$appDir\old.txt" 'from-backup' -NoNewline
         Set-Content "$appDir\shared.txt" 'backup-v1' -NoNewline
-        Good add $appDir | Out-Null
+        Good sync $appDir | Out-Null
 
         Set-Content "$appDir\new_customer.txt" 'keep-this-new-file' -NoNewline
         Set-Content "$appDir\shared.txt" 'edited-on-new-pc' -NoNewline
 
-        # Clear any Before restore entries on other folders so kept-dot.png is clean.
+        # Also a folder that was only added (synced twice for an older version) and never restored.
+        New-Item -ItemType Directory $plainDir -Force | Out-Null
+        Set-Content "$plainDir\note.txt" 'v1' -NoNewline
+        Good add $plainDir | Out-Null
+        Start-Sleep -Milliseconds 1100
+        Set-Content "$plainDir\note.txt" 'v2' -NoNewline
+        Good sync $plainDir | Out-Null
+
+        # Clear any saved entries on other folders so kept-dot.png is clean.
         foreach ($f in $protected) {
             foreach ($v in @((Json versions $f).versions | Where-Object { $_.is_before_restore })) {
                 Good versions delete $f $v.id --yes | Out-Null
@@ -909,11 +922,26 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
 
         Open-Window
+        # Verify the never-restored folder has no orange dot and no Saved for you box.
+        $plainInfo = (Json list).folders | Where-Object { $_.name -eq 'PlainAdded' }
+        Need ($plainInfo.before_restore_count -eq 0 -and -not $plainInfo.from_before_windows) 'Never-restored folder should have no saved entries'
+        Scroll-ListDown
+        Press 'Versions' -row 'PlainAdded'
+        Wait-For { Find-Text 'Close' } 'Versions window did not open for PlainAdded' | Out-Null
+        Need (-not (Find-Text 'Saved for you')) 'Never-restored folder must not show Saved for you box'
+        Need (-not (Find-Text 'Delete')) 'Never-restored folder must not show Delete button'
+        Press 'Close'
+        # Remove PlainAdded before capturing kept-dot.png so kept-dot.png stays identical to approved.
+        Close-Window
+        Good remove $plainDir --delete-backup --yes | Out-Null
+        Remove-Item -LiteralPath $plainDir -Recurse -Force -ErrorAction SilentlyContinue
+
+        Open-Window
         Scroll-ListDown
         Press 'ProgramNotes'
         Press 'Restore Now'
         Wait-For { Find-Text 'Restore Complete' } 'Restore did not complete' 60 | Out-Null
-        Need ((@(Get-Shown).Name -join ' ') -like '*1 file from this PC was kept in Versions*Before restore*') 'Restore Complete did not mention kept file in Before restore'
+        Need ((@(Get-Shown).Name -join ' ') -like '*1 file that was here before the restore is saved in Versions.*') 'Restore Complete did not mention the saved file in Versions'
         Press 'OK'
 
         Need ((Get-Content "$appDir\old.txt" -Raw) -eq 'from-backup') 'Backup file did not return'
@@ -922,20 +950,23 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         $listEntry = (Json list).folders | Where-Object { $_.name -eq 'ProgramNotes' }
         Need ($listEntry.before_restore_count -eq 1 -and $listEntry.before_restore_files -eq 1) 'lr list did not report 1 kept file'
 
-        # Capture new picture of the main window showing the orange dot on Versions.
+        # Capture picture of the main window showing the orange dot on Versions (unchanged).
         Scroll-ListDown
         Press 'ProgramNotes'  # deselect row for clean main picture
         Start-Sleep -Milliseconds 500
         Look 'kept-dot'
 
-        # Open Versions, capture new picture showing Before restore + Delete button.
+        # Open Versions, verify Saved for you box + Older versions section, capture versions-delete picture.
         Scroll-ListDown
         Press 'Versions' -row 'ProgramNotes'
         $brDisplay = (Json versions $appDir).versions[0].display
-        Need ($brDisplay -like 'Before restore*1 file*') "Unexpected Before restore label: $brDisplay"
-        Look 'versions-delete' '^v\d+\.\d+\.\d+$|\d{4}-\d\d-\d\d '
+        Need ($brDisplay -like '1 file from before the restore,*') "Unexpected saved entry label: $brDisplay"
+        Wait-For { Find-Text 'Saved for you' } 'Saved for you box did not appear' | Out-Null
+        Wait-For { Find-Text "Don't need it any more? Select it and press Delete." } 'Saved for you hint did not appear' | Out-Null
+        Wait-For { Find-Text 'Older versions' } 'Older versions heading did not appear' | Out-Null
+        Look 'versions-delete' '^v\d+\.\d+\.\d+$|\d{4}-\d\d-\d\d |\d{1,2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) '
 
-        # Preview Before restore.
+        # Preview saved entry.
         $others = @(Get-Process).Id
         Press $brDisplay
         Press 'Preview'
@@ -943,7 +974,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         Start-Sleep 2
         Get-Process 7zFM -ErrorAction SilentlyContinue | Where-Object Id -notin $others | Stop-Process -Force
 
-        # Restore Before restore: brings back ONLY its file without touching the rest.
+        # Restore saved entry: brings back ONLY its file without touching the rest.
         Press 'Restore'
         Answer 'Confirm Restore' 'Yes'
         Answer 'Restored' 'OK' '*successfully*'
@@ -951,19 +982,21 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         Need ((Get-Content "$appDir\old.txt" -Raw) -eq 'from-backup') 'Restoring Before restore touched unrelated backup file'
         Need ((Get-Content "$appDir\new_customer.txt" -Raw) -eq 'keep-this-new-file') 'Restoring Before restore touched PC-only file'
 
-        # Delete every Before restore entry via the Versions Delete button.
+        # Delete every saved entry via the Versions Delete button and verify the box disappears without a restart.
+        Scroll-ListDown
+        Press 'Versions' -row 'ProgramNotes'
         while (@((Json versions $appDir).versions | Where-Object { $_.is_before_restore }).Count -gt 0) {
-            Scroll-ListDown
-            Press 'Versions' -row 'ProgramNotes'
             $brItem = @((Json versions $appDir).versions | Where-Object { $_.is_before_restore })[0].display
             Press $brItem
             Press 'Delete'
-            Answer 'Delete Kept Files' 'Yes'
+            Answer 'Delete Saved Entry' 'Yes' '*Delete this file from before the restore for good?*'
             Start-Sleep -Milliseconds 500
-            if (Find-Text 'Close') { Press 'Close' }
         }
+        Wait-For { -not (Find-Text 'Saved for you') } 'Saved for you box stayed visible after deleting last saved entry' | Out-Null
+        Need (-not (Find-Text 'Delete')) 'Delete button stayed visible after deleting last saved entry'
+        if (Find-Text 'Close') { Press 'Close' }
         $afterDel = (Json list).folders | Where-Object { $_.name -eq 'ProgramNotes' }
-        Need ($afterDel.before_restore_count -eq 0) 'Before restore was not deleted'
+        Need ($afterDel.before_restore_count -eq 0) 'Saved entries were not deleted'
         Close-Window
 
         # 2. Game folder: replaced completely (never mixed), whole PC save kept in Before restore.
@@ -1016,14 +1049,87 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
     } finally {
         Close-Window
         $script:looks.Clear()
-        foreach ($d in @($appDir, $gameDir, $dbDir)) {
+        foreach ($d in @($appDir, $plainDir, $gameDir, $dbDir)) {
             Lr-Run remove $d --delete-backup --yes | Out-Null
             Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue
         }
         Remove-Item "$work\wal_snap" -Recurse -Force -ErrorAction SilentlyContinue
     }
     Need ((Get-Protected) -eq $before) 'The list is different afterwards'
-    'kept new files, orange dot, Versions Delete, game replace, and SQLite WAL all worked'
+    'kept new files, orange dot, Saved for you box + Delete, game replace, and SQLite WAL all worked'
+    }
+}
+
+Test 'Versions hover hint fits inside the first visible row and a scrolled row' {
+    With-SchedulePaused {
+    $before = Get-Protected
+    $firstFolder = @((Json list).folders)[0]
+    $firstPath = $firstFolder.path
+    $firstName = $firstFolder.name
+    $bottomDir = "$data\HintScrolledRow"
+    $status = "$cloud\.lrgex\sync-status.json"
+    $firstEditFile = Get-ChildItem -LiteralPath $firstPath -File -Recurse | Select-Object -First 1
+    $origBytes = [IO.File]::ReadAllBytes($firstEditFile.FullName)
+    try {
+        # Give the FIRST visible row a 1-file saved entry so its Versions button gets the hover hint.
+        [IO.File]::WriteAllText($firstEditFile.FullName, 'temporary-edit-for-first-row-hint')
+        Good restore $firstPath --yes | Out-Null
+
+        # Give a scrolled bottom row a 1-file saved entry too.
+        New-Item -ItemType Directory $bottomDir -Force | Out-Null
+        Set-Content "$bottomDir\file.txt" 'v1' -NoNewline
+        Good add $bottomDir | Out-Null
+        Set-Content "$bottomDir\file.txt" 'v2' -NoNewline
+        Good restore $bottomDir --yes | Out-Null
+
+        # Pin status bar timestamp for deterministic picture comparison (today at 12:00 PM).
+        Remove-Item "$env:LOCALAPPDATA\LRGEX\Restore\problem-state-*.json" -ErrorAction SilentlyContinue
+        $now = Get-Content $status -Raw | ConvertFrom-Json
+        $now.last_sync = "$(Get-Date -Format 'yyyy-MM-dd') 12:00:00 PM"
+        $now | ConvertTo-Json | Set-Content $status -Encoding utf8NoBOM
+
+        Open-Window
+        $area = Get-Area
+        $header = Wait-For { Find-Text 'Folder' } 'Column header Folder missing'
+        $protectBtn = Wait-For { Find-Text 'Protect Folder' } 'Protect Folder button missing'
+        $firstFiles = (@((Json list).folders | Where-Object path -eq $firstPath)[0]).before_restore_files
+        $firstHintText = if ($firstFiles -eq 1) { '1 file that was here before the restore' } else { "$firstFiles files that were here before the restore" }
+        $scrolledHintText = '1 file that was here before the restore'
+
+        # 1. Hover over Versions in the FIRST visible row (no scrolling) and check full visibility + picture.
+        $btn1 = Hover 'Versions' -row $firstName
+        $hint1 = Wait-For { Find-Text $firstHintText } 'Hover hint did not appear on the first visible row'
+        Need ($hint1.Place.Top -ge $header.Place.Bottom) "First-row hint cut off at top: hint.Top=$($hint1.Place.Top) header.Bottom=$($header.Place.Bottom)"
+        Need ($hint1.Place.Bottom -le $protectBtn.Place.Top) "First-row hint cut off at bottom: hint.Bottom=$($hint1.Place.Bottom) protect.Top=$($protectBtn.Place.Top)"
+        Need ($hint1.Place.Left -ge $area.X) "First-row hint cut off at left: hint.Left=$($hint1.Place.Left) area.X=$($area.X)"
+        Need ($hint1.Place.Right -le $btn1.Place.Left) "First-row hint overlaps Versions button: hint.Right=$($hint1.Place.Right) btn.Left=$($btn1.Place.Left)"
+        Need ($hint1.Place.Width -ge 150) "First-row hint too narrow: $($hint1.Place.Width)"
+        Look 'versions-hint' -KeepCursor
+
+        # 2. Scroll down and hover over Versions in the scrolled row.
+        Scroll-ListDown
+        $btn2 = Hover 'Versions' -row 'HintScrolledRow'
+        $hint2 = Wait-For { Find-Text $scrolledHintText } 'Hover hint did not appear on the scrolled row'
+        Need ($hint2.Place.Top -ge $header.Place.Bottom) "Scrolled-row hint cut off at top: hint.Top=$($hint2.Place.Top) header.Bottom=$($header.Place.Bottom)"
+        Need ($hint2.Place.Bottom -le $protectBtn.Place.Top) "Scrolled-row hint cut off at bottom: hint.Bottom=$($hint2.Place.Bottom) protect.Top=$($protectBtn.Place.Top)"
+        Need ($hint2.Place.Left -ge $area.X) "Scrolled-row hint cut off at left: hint.Left=$($hint2.Place.Left) area.X=$($area.X)"
+        Need ($hint2.Place.Right -le $btn2.Place.Left) "Scrolled-row hint overlaps Versions button: hint.Right=$($hint2.Place.Right) btn.Left=$($btn2.Place.Left)"
+        Need ($hint2.Place.Width -ge 150) "Scrolled-row hint too narrow: $($hint2.Place.Width)"
+
+        Close-Window
+        Need-Looks 1
+    } finally {
+        Close-Window
+        $script:looks.Clear()
+        [IO.File]::WriteAllBytes($firstEditFile.FullName, $origBytes)
+        foreach ($v in @((Json versions $firstPath).versions | Where-Object { $_.is_before_restore })) {
+            Good versions delete $firstPath $v.id --yes | Out-Null
+        }
+        Lr-Run remove $bottomDir --delete-backup --yes | Out-Null
+        Remove-Item -LiteralPath $bottomDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    'hover hint fit cleanly inside both the first visible row and a scrolled row'
     }
 }
 
@@ -1416,7 +1522,7 @@ Test 'After a real format, new small files and 5 backups never overwrite the old
         Need ($keepList.from_before_windows -eq $true) 'FormatKeepOld must report from_before_windows = true after 5 backups'
         $keepBtw1 = @((Json versions $fmtKeep).versions | Where-Object { $_.kind -eq 'before_this_windows' })
         Need ($keepBtw1.Count -eq 1) "Expected exactly 1 From before this Windows entry after format 1, got $($keepBtw1.Count)"
-        Need ($keepBtw1[0].display -like 'From before this Windows*') "Unexpected display label: $($keepBtw1[0].display)"
+        Need ($keepBtw1[0].display -like 'Backup from your old Windows,*') "Unexpected display label: $($keepBtw1[0].display)"
         $win1EntryId = $keepBtw1[0].id
         $win2KeepFiles = Get-Files $fmtKeep
 

@@ -650,7 +650,159 @@ pub fn list_folders_basic() -> Vec<FolderInfo> {
     list_folders_basic_from_cfg(&mut cfg, true)
 }
 
-/// Read permanent kept-entry summaries (`Before restore` and `From before this Windows`)
+pub const OLD_WINDOWS_BACKUP_LABEL: &str = "Backup from your old Windows";
+pub const SAVED_FOR_YOU_TITLE: &str = "Saved for you";
+pub const SAVED_FOR_YOU_HINT: &str = "Don't need it any more? Select it and press Delete.";
+pub const OLDER_VERSIONS_TITLE: &str = "Older versions";
+pub const RESTORE_OVERWRITE_NOTE: &str =
+    "Replaced files are saved in Versions (new files in normal folders stay).";
+pub const DELETE_SELECT_SAVED_FIRST: &str = "Select an entry under \"Saved for you\" first.";
+pub const DELETE_ONLY_SAVED_ERR: &str =
+    "Delete works only on saved entries (files from before a restore or a backup from your old Windows). Normal older versions cannot be deleted here.";
+
+pub fn no_saved_entries_err(name: &str) -> String {
+    format!(
+        "No saved entries (files from before a restore or a backup from your old Windows) found for '{}'.",
+        name
+    )
+}
+
+/// Format `"YYYY-MM-DD HH:MM:SS"` as `"25 Dec 23:40"`, adding the year when it is not `current_year`.
+pub fn format_short_date(raw: &str, current_year: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 16
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+    {
+        let year = raw[0..4].parse::<i32>().ok();
+        let month = raw[5..7].parse::<usize>().ok();
+        let day = raw[8..10].parse::<u32>().ok();
+        let hh = raw[11..13].parse::<u32>().ok();
+        let mm = raw[14..16].parse::<u32>().ok();
+        if let (Some(y), Some(m), Some(d), Some(h), Some(min)) = (year, month, day, hh, mm) {
+            if (1..=12).contains(&m) && (1..=31).contains(&d) && h <= 23 && min <= 59 {
+                let mon = MONTHS[m - 1];
+                return if y == current_year {
+                    format!("{} {} {:02}:{:02}", d, mon, h, min)
+                } else {
+                    format!("{} {} {} {:02}:{:02}", d, mon, y, h, min)
+                };
+            }
+        }
+    }
+    raw.to_string()
+}
+
+pub fn current_local_year() -> i32 {
+    use chrono::Datelike;
+    chrono::Local::now().year()
+}
+
+/// Single shared hint text for the Versions button tooltip and `lr list`.
+pub fn format_kept_hint(ks: sync::KeptSummary) -> String {
+    match (ks.from_before_windows_count > 0, ks.before_restore_count > 0) {
+        (false, false) => String::new(),
+        (false, true) => {
+            if ks.before_restore_files == 1 {
+                "1 file that was here before the restore".into()
+            } else {
+                format!(
+                    "{} files that were here before the restore",
+                    ks.before_restore_files
+                )
+            }
+        }
+        (true, false) => OLD_WINDOWS_BACKUP_LABEL.into(),
+        (true, true) => {
+            let br = if ks.before_restore_files == 1 {
+                "1 file from before the restore".to_string()
+            } else {
+                format!("{} files from before the restore", ks.before_restore_files)
+            };
+            format!("{} · {}", OLD_WINDOWS_BACKUP_LABEL, br)
+        }
+    }
+}
+
+/// Single shared display label for kept entries in the Versions window, `lr versions`, and JSON.
+pub fn format_kept_version_display(
+    is_btw: bool,
+    file_count: Option<usize>,
+    created: &str,
+    current_year: i32,
+) -> String {
+    let date = format_short_date(created, current_year);
+    if is_btw {
+        format!("{}, {}", OLD_WINDOWS_BACKUP_LABEL, date)
+    } else {
+        match file_count {
+            Some(1) => format!("1 file from before the restore, {}", date),
+            Some(n) => format!("{} files from before the restore, {}", n, date),
+            None => format!("Files from before the restore, {}", date),
+        }
+    }
+}
+
+/// Single shared message shown after a restore when files from this PC were saved in Versions.
+pub fn format_kept_after_restore(count: usize) -> String {
+    if count == 1 {
+        "1 file that was here before the restore is saved in Versions.".into()
+    } else {
+        format!(
+            "{} files that were here before the restore are saved in Versions.",
+            count
+        )
+    }
+}
+
+/// Compact inline note for per-folder `lr restore` text output.
+pub fn format_kept_inline(count: usize, id: Option<&str>) -> String {
+    let label = if count == 1 {
+        "1 file from before the restore saved".to_string()
+    } else {
+        format!("{} files from before the restore saved", count)
+    };
+    match id {
+        Some(i) if !i.is_empty() => format!(" ({}: {})", label, i),
+        _ => format!(" ({})", label),
+    }
+}
+
+/// Customer-readable sync.log line when files are saved before a restore.
+pub fn format_kept_log_line(count: usize, id: &str) -> String {
+    format!("  [KEEP] {} ({})", format_kept_after_restore(count), id)
+}
+
+/// Single shared confirmation question before deleting a saved entry (GUI & CLI).
+pub fn format_delete_kept_question(snap: &VersionInfo) -> String {
+    if snap.is_from_before_windows() {
+        "Delete this backup from your old Windows for good?".into()
+    } else {
+        match snap.file_count {
+            Some(1) => "Delete this file from before the restore for good?".into(),
+            Some(n) => format!("Delete these {} files from before the restore for good?", n),
+            None => "Delete these files from before the restore for good?".into(),
+        }
+    }
+}
+
+/// Single shared confirmation text before restoring an entry from the Versions window.
+pub fn format_restore_version_confirm(snap: &VersionInfo) -> &'static str {
+    if snap.is_from_before_windows() {
+        "Restore entire folder from this backup from your old Windows?\nAny replaced or removed files are saved in Versions."
+    } else if snap.is_before_restore {
+        "Restore these files from before the restore?\nAny replaced files are also saved in Versions."
+    } else {
+        "Restore entire folder from this version?\nAny replaced or removed files are saved in Versions."
+    }
+}
+
+/// Read permanent kept-entry summaries (files from before a restore and backups from your old Windows)
 /// for the given folder paths (intended for background worker threads so the GUI window
 /// never waits on the cloud).
 pub fn kept_summaries(paths: &[String]) -> Vec<(String, sync::KeptSummary)> {
@@ -2022,6 +2174,7 @@ fn dir_size_shallow(dir: &Path) -> u64 {
 pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
     let versions_folder = config::trash_path_for(source);
     let mut before_restores: Vec<VersionInfo> = vec![];
+    let current_year = current_local_year();
     let mut snapshots: Vec<VersionInfo> = vec![];
     if let Ok(entries) = std::fs::read_dir(&versions_folder) {
         for entry in entries.flatten() {
@@ -2035,11 +2188,6 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
                     sync::BEFORE_THIS_WINDOWS_PREFIX
                 } else {
                     sync::BEFORE_RESTORE_PREFIX
-                };
-                let label = if is_btw {
-                    "From before this Windows"
-                } else {
-                    "Before restore"
                 };
                 let meta = sync::read_before_restore_meta(&entry.path());
                 let created = meta
@@ -2062,16 +2210,7 @@ pub fn list_versions_for_source(source: &str) -> Vec<VersionInfo> {
                         }
                     });
                 let file_count = meta.as_ref().map(|m| m.file_count);
-                let display = match file_count {
-                    Some(n) if n > 0 || !is_btw => format!(
-                        "{} — {} ({} {})",
-                        label,
-                        created,
-                        n,
-                        if n == 1 { "file" } else { "files" }
-                    ),
-                    _ => format!("{} — {}", label, created),
-                };
+                let display = format_kept_version_display(is_btw, file_count, &created, current_year);
                 let size_bytes = dir_size_shallow(&entry.path());
                 before_restores.push(VersionInfo {
                     id: name,
@@ -2173,11 +2312,8 @@ pub fn restore_version_detailed(
             snap.display
         );
         if det.kept_count > 0 {
-            msg.push_str(&format!(
-                " {} {} from this PC kept in Versions -> \"Before restore\".",
-                det.kept_count,
-                if det.kept_count == 1 { "file" } else { "files" }
-            ));
+            msg.push(' ');
+            msg.push_str(&format_kept_after_restore(det.kept_count));
         }
         Ok(VersionRestoreOutcome {
             message: msg,
@@ -2221,13 +2357,10 @@ pub fn delete_before_restore(target: &str, version_id: &str) -> Result<String, S
                 .map(|v| v.id.as_str())
                 .collect();
             if available.is_empty() {
-                format!(
-                    "No kept entries ('Before restore' or 'From before this Windows') found for '{}'.",
-                    leaf_name(&source)
-                )
+                no_saved_entries_err(&leaf_name(&source))
             } else {
                 format!(
-                    "Kept entry '{}' not found for '{}'. Available: {}",
+                    "Saved entry '{}' not found for '{}'. Available: {}",
                     version_id,
                     leaf_name(&source),
                     available.join(", ")
@@ -2235,10 +2368,7 @@ pub fn delete_before_restore(target: &str, version_id: &str) -> Result<String, S
             }
         })?;
     if !snap.is_kept() || !sync::is_kept_snapshot_name(&snap.id) {
-        return Err(
-            "Delete works only on kept entries ('Before restore' or 'From before this Windows') — normal saved versions cannot be deleted here."
-                .into(),
-        );
+        return Err(DELETE_ONLY_SAVED_ERR.into());
     }
 
     let _pair_lock = sync::acquire_pair_lock(sync::effective_lock_timeout_ms(10_000)).ok_or_else(
@@ -10678,7 +10808,7 @@ mod tests {
     fn from_before_windows_entries(source: &str) -> Vec<VersionInfo> {
         list_versions_for_source(source)
             .into_iter()
-            .filter(|v| v.display.starts_with("From before this Windows"))
+            .filter(|v| v.display.starts_with(OLD_WINDOWS_BACKUP_LABEL))
             .collect()
     }
 
@@ -11695,6 +11825,131 @@ mod tests {
         assert!(
             config::connect_home(env.home(), None).is_ok(),
             "window start must not fail when local state is unwritable or rewrite HomePath"
+        );
+    }
+
+    #[test]
+    fn test_saved_entry_wording_single_plural_and_both_kinds() {
+        // 1. Short date formatting: omit current year, include year when different
+        assert_eq!(format_short_date("2026-12-25 23:40:12", 2026), "25 Dec 23:40");
+        assert_eq!(format_short_date("2026-01-05 08:05:00", 2026), "5 Jan 08:05");
+        assert_eq!(format_short_date("2025-12-20 18:05:59", 2026), "20 Dec 2025 18:05");
+        assert_eq!(format_short_date("unparseable", 2026), "unparseable");
+
+        // 2. Versions button hint (also reused in `lr list`): none, 1 file, several files, old Windows, both kinds
+        assert_eq!(format_kept_hint(sync::KeptSummary::default()), "");
+        assert_eq!(
+            format_kept_hint(sync::KeptSummary {
+                before_restore_count: 1,
+                before_restore_files: 1,
+                from_before_windows_count: 0,
+                from_before_windows_files: 0,
+            }),
+            "1 file that was here before the restore"
+        );
+        assert_eq!(
+            format_kept_hint(sync::KeptSummary {
+                before_restore_count: 2,
+                before_restore_files: 4,
+                from_before_windows_count: 0,
+                from_before_windows_files: 0,
+            }),
+            "4 files that were here before the restore"
+        );
+        assert_eq!(
+            format_kept_hint(sync::KeptSummary {
+                before_restore_count: 0,
+                before_restore_files: 0,
+                from_before_windows_count: 1,
+                from_before_windows_files: 25,
+            }),
+            "Backup from your old Windows"
+        );
+        assert_eq!(
+            format_kept_hint(sync::KeptSummary {
+                before_restore_count: 1,
+                before_restore_files: 1,
+                from_before_windows_count: 1,
+                from_before_windows_files: 25,
+            }),
+            "Backup from your old Windows · 1 file from before the restore"
+        );
+        assert_eq!(
+            format_kept_hint(sync::KeptSummary {
+                before_restore_count: 2,
+                before_restore_files: 4,
+                from_before_windows_count: 1,
+                from_before_windows_files: 25,
+            }),
+            "Backup from your old Windows · 4 files from before the restore"
+        );
+
+        // 3. Entry labels in Versions window & `lr versions`
+        assert_eq!(
+            format_kept_version_display(false, Some(1), "2026-12-25 23:40:00", 2026),
+            "1 file from before the restore, 25 Dec 23:40"
+        );
+        assert_eq!(
+            format_kept_version_display(false, Some(4), "2026-12-25 23:40:00", 2026),
+            "4 files from before the restore, 25 Dec 23:40"
+        );
+        assert_eq!(
+            format_kept_version_display(false, Some(4), "2025-12-25 23:40:00", 2026),
+            "4 files from before the restore, 25 Dec 2025 23:40"
+        );
+        assert_eq!(
+            format_kept_version_display(true, Some(25), "2026-12-20 18:05:00", 2026),
+            "Backup from your old Windows, 20 Dec 18:05"
+        );
+        assert_eq!(
+            format_kept_version_display(true, None, "2024-12-20 18:05:00", 2026),
+            "Backup from your old Windows, 20 Dec 2024 18:05"
+        );
+
+        // 4. Message after a restore
+        assert_eq!(
+            format_kept_after_restore(1),
+            "1 file that was here before the restore is saved in Versions."
+        );
+        assert_eq!(
+            format_kept_after_restore(4),
+            "4 files that were here before the restore are saved in Versions."
+        );
+
+        // 5. Question before deleting
+        let br1 = VersionInfo {
+            id: "before_restore_20261225_234000".into(),
+            display: "1 file from before the restore, 25 Dec 23:40".into(),
+            path: PathBuf::new(),
+            size_bytes: 0,
+            is_before_restore: true,
+            kind: Some("before_restore".into()),
+            file_count: Some(1),
+        };
+        let br4 = VersionInfo {
+            file_count: Some(4),
+            ..br1.clone()
+        };
+        let btw = VersionInfo {
+            id: "before_this_windows_20261220_180500".into(),
+            display: "Backup from your old Windows, 20 Dec 18:05".into(),
+            path: PathBuf::new(),
+            size_bytes: 0,
+            is_before_restore: false,
+            kind: Some("before_this_windows".into()),
+            file_count: Some(25),
+        };
+        assert_eq!(
+            format_delete_kept_question(&br1),
+            "Delete this file from before the restore for good?"
+        );
+        assert_eq!(
+            format_delete_kept_question(&br4),
+            "Delete these 4 files from before the restore for good?"
+        );
+        assert_eq!(
+            format_delete_kept_question(&btw),
+            "Delete this backup from your old Windows for good?"
         );
     }
 }

@@ -61,6 +61,12 @@ slint::slint! {
         in-out property <bool> versions-visible: false;
         in-out property <bool> versions-has-before-restore: false;
         in-out property <[VersionEntry]> versions-list: [];
+        in-out property <[VersionEntry]> versions-saved-list: [];
+        in-out property <[VersionEntry]> versions-older-list: [];
+        in-out property <int> versions-saved-count: 0;
+        in-out property <string> versions-saved-title: "";
+        in-out property <string> versions-saved-hint: "";
+        in-out property <string> versions-older-title: "";
 
         // v1.7.2: Find Game Saves — checkbox selection panel
         in-out property <bool> findgames-visible: false;
@@ -276,20 +282,24 @@ slint::slint! {
                                 }
                                 vbtn := TouchArea { clicked => { root.versions-clicked(i); } }
                                 if vbtn.has-hover && entry.has_kept : Rectangle {
-                                    x: -170px;
-                                    y: -26px;
-                                    width: 238px;
+                                    width: min(hint-text.preferred-width + 16px, 420px);
                                     height: 22px;
+                                    x: -self.width - 6px;
+                                    y: -1px;
                                     background: #111;
                                     border-radius: 3px;
                                     border-width: 1px;
                                     border-color: #ff9800;
-                                    Text {
+                                    hint-text := Text {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
                                         text: entry.kept_tooltip;
                                         color: #ffcc80;
                                         font-size: 10px;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
+                                        overflow: elide;
                                     }
                                 }
                             }
@@ -442,7 +452,7 @@ slint::slint! {
             Rectangle {
                 x: (root.width - self.width) / 2;
                 y: (root.height - self.height) / 2;
-                width: 360px;
+                width: root.versions-has-before-restore ? 420px : 360px;
                 height: 420px;
                 background: #1e1e1e;
                 border-radius: 8px;
@@ -459,11 +469,12 @@ slint::slint! {
                         font-weight: 800;
                         color: #b3b3b3;
                         horizontal-alignment: center;
+                        overflow: elide;
                     }
 
                     Rectangle { height: 1px; background: #3a3a3a; }
 
-                    ScrollView {
+                    if !root.versions-has-before-restore : ScrollView {
                         vertical-stretch: 1;
                         VerticalLayout {
                             spacing: 2px;
@@ -477,6 +488,80 @@ slint::slint! {
                                     color: i == root.selected-version ? white : (entry.is_kept ? #ffb74d : #f0f0f0);
                                     vertical-alignment: center;
                                     overflow: elide;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.versions-has-before-restore : ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 10px;
+                            Rectangle {
+                                background: #252019;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: #ff9800;
+                                VerticalLayout {
+                                    alignment: start;
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    Text {
+                                        text: root.versions-saved-title;
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: #ffb74d;
+                                    }
+                                    Text {
+                                        text: root.versions-saved-hint;
+                                        font-size: 11px;
+                                        color: #9e9e9e;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle { height: 4px; }
+                                    for entry[i] in root.versions-saved-list : Rectangle {
+                                        height: 30px;
+                                        background: i == root.selected-version ? #cb803c : (svta.has-hover ? #332a1e : transparent);
+                                        border-radius: 3px;
+                                        svta := TouchArea { clicked => { root.selected-version = i; } }
+                                        Text {
+                                            x: 6px;
+                                            width: parent.width - 12px;
+                                            height: parent.height;
+                                            text: entry.display;
+                                            color: i == root.selected-version ? white : #ffb74d;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                            if root.versions-older-list.length > 0 : VerticalLayout {
+                                alignment: start;
+                                spacing: 2px;
+                                Text {
+                                    text: root.versions-older-title;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    color: #b3b3b3;
+                                }
+                                for entry[i] in root.versions-older-list : Rectangle {
+                                    height: 30px;
+                                    background: (i + root.versions-saved-count) == root.selected-version ? #cb803c : (ovta.has-hover ? #2d2d2d : transparent);
+                                    border-radius: 3px;
+                                    ovta := TouchArea { clicked => { root.selected-version = i + root.versions-saved-count; } }
+                                    Text {
+                                        x: 6px;
+                                        width: parent.width - 12px;
+                                        height: parent.height;
+                                        text: entry.display;
+                                        color: (i + root.versions-saved-count) == root.selected-version ? white : #f0f0f0;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
                                 }
                             }
                         }
@@ -1051,6 +1136,9 @@ pub fn run() -> Option<std::path::PathBuf> {
 
     let app = App::new().unwrap();
     app.set_app_version(env!("CARGO_PKG_VERSION").into());
+    app.set_versions_saved_title(ops::SAVED_FOR_YOU_TITLE.into());
+    app.set_versions_saved_hint(ops::SAVED_FOR_YOU_HINT.into());
+    app.set_versions_older_title(ops::OLDER_VERSIONS_TITLE.into());
 
     // Track whether the unread-list dialog has been shown for the current occurrence.
     // Resets automatically when the folder list becomes readable again.
@@ -1320,12 +1408,8 @@ pub fn run() -> Option<std::path::PathBuf> {
                     (m, report.fail_count > 0)
                 };
                 if report.total_kept_files > 0 {
-                    msg.push_str(&format!(
-                        "\n\n{} {} from this PC {} kept in Versions -> \"Before restore\".",
-                        report.total_kept_files,
-                        if report.total_kept_files == 1 { "file" } else { "files" },
-                        if report.total_kept_files == 1 { "was" } else { "were" }
-                    ));
+                    msg.push_str("\n\n");
+                    msg.push_str(&ops::format_kept_after_restore(report.total_kept_files));
                 }
                 w2.upgrade_in_event_loop(move |a| {
                     refresh_folders(&a);
@@ -1945,18 +2029,10 @@ pub fn run() -> Option<std::path::PathBuf> {
             }
 
             // Populate Slint model
-            let has_kept = snapshots.iter().any(|v| v.is_kept());
-            let model = slint::VecModel::from_iter(
-                snapshots.iter().map(|v| VersionEntry {
-                    display: v.display.clone().into(),
-                    is_kept: v.is_kept(),
-                })
-            );
+            populate_versions_ui(&a, &snapshots);
             *vs.borrow_mut() = (snapshots, source);
 
             a.set_versions_title(format!("Versions ({})", leaf).into());
-            a.set_versions_has_before_restore(has_kept);
-            a.set_versions_list(slint::ModelRc::new(model));
             a.set_selected_version(-1);
             a.set_versions_visible(true);
         });
@@ -1981,13 +2057,7 @@ pub fn run() -> Option<std::path::PathBuf> {
             let i = idx as usize;
             if i >= versions.len() { return; }
 
-            let confirm_desc = if versions[i].is_from_before_windows() {
-                "Restore entire folder from 'From before this Windows'?\nReplaced or removed files will be kept in Versions -> \"Before restore\"."
-            } else if versions[i].is_before_restore {
-                "Restore the kept files from this 'Before restore' copy?\nAny replaced files will also be kept in Versions -> \"Before restore\"."
-            } else {
-                "Restore entire folder from this version?\nReplaced or removed files will be kept in Versions -> \"Before restore\"."
-            };
+            let confirm_desc = ops::format_restore_version_confirm(&versions[i]);
             let confirm = rfd::MessageDialog::new()
                 .set_title("Confirm Restore")
                 .set_description(confirm_desc)
@@ -2002,10 +2072,8 @@ pub fn run() -> Option<std::path::PathBuf> {
                 Ok(outcome) => {
                     let desc = if outcome.kept_count > 0 {
                         format!(
-                            "Folder restored successfully.\n\n{} {} from this PC {} kept in Versions -> \"Before restore\".",
-                            outcome.kept_count,
-                            if outcome.kept_count == 1 { "file" } else { "files" },
-                            if outcome.kept_count == 1 { "was" } else { "were" }
+                            "Folder restored successfully.\n\n{}",
+                            ops::format_kept_after_restore(outcome.kept_count)
                         )
                     } else {
                         "Folder restored successfully.".to_string()
@@ -2027,7 +2095,7 @@ pub fn run() -> Option<std::path::PathBuf> {
         });
     }
 
-    // --- Delete selected "Before restore" entry (asks once; refuses normal versions) ---
+    // --- Delete selected saved entry (asks once; refuses normal versions) ---
     {
         let w = app.as_weak();
         let vs = version_state.clone();
@@ -2037,7 +2105,7 @@ pub fn run() -> Option<std::path::PathBuf> {
             if idx < 0 {
                 rfd::MessageDialog::new()
                     .set_title("Delete")
-                    .set_description("Select a 'Before restore' entry first.")
+                    .set_description(ops::DELETE_SELECT_SAVED_FIRST)
                     .set_buttons(rfd::MessageButtons::Ok)
                     .show();
                 return;
@@ -2048,24 +2116,18 @@ pub fn run() -> Option<std::path::PathBuf> {
             if !versions[i].is_kept() {
                 rfd::MessageDialog::new()
                     .set_title("Delete")
-                    .set_description("Delete works only on kept entries ('Before restore' or 'From before this Windows'). Normal saved versions cannot be deleted here.")
+                    .set_description(ops::DELETE_ONLY_SAVED_ERR)
                     .set_buttons(rfd::MessageButtons::Ok)
                     .show();
                 return;
             }
-            let del_prompt = if versions[i].is_from_before_windows() {
-                format!(
-                    "Delete this 'From before this Windows' backup?\n\n{}\n\nThis kept backup will be permanently deleted.",
-                    versions[i].display
-                )
-            } else {
-                format!(
-                    "Delete this 'Before restore' copy?\n\n{}\n\nThese kept files will be permanently deleted.",
-                    versions[i].display
-                )
-            };
+            let del_prompt = format!(
+                "{}\n\n{}",
+                ops::format_delete_kept_question(&versions[i]),
+                versions[i].display
+            );
             let confirm = rfd::MessageDialog::new()
-                .set_title("Delete Kept Files")
+                .set_title("Delete Saved Entry")
                 .set_description(&del_prompt)
                 .set_buttons(rfd::MessageButtons::YesNo)
                 .show() == rfd::MessageDialogResult::Yes;
@@ -2074,19 +2136,11 @@ pub fn run() -> Option<std::path::PathBuf> {
             match ops::delete_before_restore(&source, &versions[i].id) {
                 Ok(_) => {
                     let updated = ops::list_versions_for_source(&source);
-                    let has_kept = updated.iter().any(|v| v.is_kept());
-                    let model = slint::VecModel::from_iter(
-                        updated.iter().map(|v| VersionEntry {
-                            display: v.display.clone().into(),
-                            is_kept: v.is_kept(),
-                        })
-                    );
                     let is_empty = updated.is_empty();
                     let ks = sync::kept_summary(&config::trash_path_for(&source));
                     set_cached_kept_dot(&source, ks);
+                    populate_versions_ui(&a, &updated);
                     *vs.borrow_mut() = (updated, source);
-                    a.set_versions_has_before_restore(has_kept);
-                    a.set_versions_list(slint::ModelRc::new(model));
                     a.set_selected_version(-1);
                     if is_empty {
                         a.set_versions_visible(false);
@@ -2923,30 +2977,32 @@ fn dot_cache_key(path: &str) -> String {
     crate::pathutil::expand(path).to_lowercase()
 }
 
-fn format_kept_tooltip(ks: sync::KeptSummary) -> String {
-    match (ks.from_before_windows_count > 0, ks.before_restore_count > 0) {
-        (false, false) => String::new(),
-        (false, true) => format!(
-            "Before restore: {} {} kept",
-            ks.before_restore_files,
-            if ks.before_restore_files == 1 { "file" } else { "files" }
-        ),
-        (true, false) => {
-            if ks.from_before_windows_files > 0 {
-                format!(
-                    "From before this Windows ({} {})",
-                    ks.from_before_windows_files,
-                    if ks.from_before_windows_files == 1 { "file" } else { "files" }
-                )
-            } else {
-                "From before this Windows".into()
-            }
-        }
-        (true, true) => format!(
-            "From before this Windows + {} kept",
-            ks.before_restore_files
-        ),
-    }
+fn populate_versions_ui(a: &App, snapshots: &[ops::VersionInfo]) {
+    let saved: Vec<VersionEntry> = snapshots
+        .iter()
+        .filter(|v| v.is_kept())
+        .map(|v| VersionEntry {
+            display: v.display.clone().into(),
+            is_kept: true,
+        })
+        .collect();
+    let older: Vec<VersionEntry> = snapshots
+        .iter()
+        .filter(|v| !v.is_kept())
+        .map(|v| VersionEntry {
+            display: v.display.clone().into(),
+            is_kept: false,
+        })
+        .collect();
+    let all_model = slint::VecModel::from_iter(snapshots.iter().map(|v| VersionEntry {
+        display: v.display.clone().into(),
+        is_kept: v.is_kept(),
+    }));
+    a.set_versions_has_before_restore(!saved.is_empty());
+    a.set_versions_saved_count(saved.len() as i32);
+    a.set_versions_saved_list(slint::ModelRc::new(slint::VecModel::from(saved)));
+    a.set_versions_older_list(slint::ModelRc::new(slint::VecModel::from(older)));
+    a.set_versions_list(slint::ModelRc::new(all_model));
 }
 
 fn set_cached_kept_dot(path: &str, ks: sync::KeptSummary) {
@@ -3031,7 +3087,7 @@ fn spawn_refresh_before_restore_dots(w: slint::Weak<App>, paths: Vec<String>) {
                         let k = dot_cache_key(&entry.path.to_string());
                         if let Some(&ks) = updates.get(&k) {
                             let has_kept = ks.has_any();
-                            let tooltip = format_kept_tooltip(ks);
+                            let tooltip = ops::format_kept_hint(ks);
                             if entry.has_kept != has_kept || entry.kept_tooltip.as_str() != tooltip {
                                 entry.has_kept = has_kept;
                                 entry.kept_tooltip = tooltip.into();
@@ -3071,7 +3127,7 @@ fn refresh_folders(app: &App) {
             auto_restore: if f.auto_restore { "ON" } else { "OFF" }.into(),
             is_game: f.is_game,
             has_kept: ks.has_any(),
-            kept_tooltip: format_kept_tooltip(ks).into(),
+            kept_tooltip: ops::format_kept_hint(ks).into(),
         }
     }));
     app.set_folders(slint::ModelRc::new(model));
