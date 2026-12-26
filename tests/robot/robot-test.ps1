@@ -1109,7 +1109,7 @@ Test 'The top bar shows clearly when a click is done' {
 
         # Create a real Day-1 AMBER problem on BarProblem (locked non-empty file).
         $lockBusy = [IO.File]::Open("$problemDir\busy.db", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        Register-FileLock $lockBusy
+        Register-TempLock $lockBusy
         Good sync $problemDir | Out-Null
 
         Open-Window
