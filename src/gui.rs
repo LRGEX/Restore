@@ -1530,7 +1530,8 @@ pub fn run() -> Option<std::path::PathBuf> {
                 if i >= cfg.junctions.len() { return; }
                 let source_path = cfg.junctions[i].source_path.clone();
                 match ops::toggle_auto_restore(&source_path) {
-                    Ok((name, ar)) => {
+                    Ok((resolved_path, ar)) => {
+                        let name = ops::leaf_name(&resolved_path);
                         refresh_folders(&a);
                         a.set_status_text(format!("Auto-restore {}.", if ar { "ON" } else { "OFF" }).into());
                         a.set_selected_index(idx);
