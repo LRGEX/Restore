@@ -40,6 +40,37 @@ slint::slint! {
         }
     }
 
+    component TickBox inherits VerticalLayout {
+        in property <bool> checked;
+        in property <length> box-size: 20px;
+        alignment: center;
+        horizontal-stretch: 0;
+
+        Rectangle {
+            width: box-size;
+            height: box-size;
+            border-radius: 3px;
+            background: checked ? #cb803c : transparent;
+            border-width: 2px;
+            border-color: #cb803c;
+
+            if checked : Path {
+                width: 100%;
+                height: 100%;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 20;
+                viewbox-height: 20;
+                fill: transparent;
+                stroke: #1e1e1e;
+                stroke-width: 2.5px;
+                MoveTo { x: 4.5; y: 10.5; }
+                LineTo { x: 8.5; y: 14.5; }
+                LineTo { x: 15.5; y: 6.0; }
+            }
+        }
+    }
+
     export component App inherits Window {
         title: "LRGEX Restore " + root.app-version;
         icon: @image-url("../assets/app-icon.png");
@@ -668,10 +699,9 @@ slint::slint! {
                         }
                         HorizontalLayout {
                             padding-left: 10px; spacing: 8px;
-                            Text {
-                                text: root.findgames-all-checked ? "☑" : "☐";
-                                color: #cb803c; font-size: 18px;
-                                vertical-alignment: center;
+                            TickBox {
+                                checked: root.findgames-all-checked;
+                                box-size: 18px;
                             }
                             Text {
                                 text: root.findgames-all-checked ? "Deselect All" : "Select All";
@@ -728,10 +758,8 @@ slint::slint! {
                                             overflow: elide;
                                         }
                                     }
-                                    Text {
-                                        text: entry.selected ? "☑" : "☐";
-                                        color: #cb803c; font-size: 20px;
-                                        vertical-alignment: center;
+                                    TickBox {
+                                        checked: entry.selected;
                                     }
                                 }
                             }
