@@ -1185,6 +1185,84 @@ Test 'Tools: every line of the menu' {
     } finally { Close-Window }
 }
 
+Test 'Find Game Saves puts other-drive saves at the bottom, unticked, with no text cut off' {
+    $used = @((Get-PSDrive -PSProvider FileSystem).Name)
+    $letter = @('G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z') |
+        Where-Object { $_ -notin $used } | Select-Object -First 1
+    Need ($null -ne $letter) 'No free drive letter for the other-drive scan VHD'
+    $disk = "$work\scan-other-drive.vhd"
+    $script = "$work\scan-other-drive.txt"
+    $epicDir = "$env:ProgramData\Epic\EpicGamesLauncher\Data\Manifests"
+    $epicItem = "$epicDir\lrgex-robot-other-drive.item"
+    $longGameName = 'A Very Long Robot Game Title For Testing No Text Cutoff'
+    $before = Get-Protected
+
+    $create = "create vdisk file=`"$disk`" maximum=30`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
+    Set-Content $script $create
+    diskpart /s $script | Out-Null
+    Need ($LASTEXITCODE -eq 0) 'The other-drive scan VHD could not be created'
+
+    try {
+        $vhdParent = "${letter}:\CloudBox"
+        $vhdHome = "$vhdParent\LRGEX-Restore"
+        $otherGameRoot = "$vhdParent\$longGameName"
+        $otherGameSave = "$otherGameRoot\Saves"
+        New-Item -ItemType Directory $vhdHome, $otherGameSave, $epicDir -Force | Out-Null
+        New-RandomFile "$otherGameSave\slot1.sav" 1KB
+        Set-Content $epicItem (@{ InstallLocation = $otherGameRoot } | ConvertTo-Json -Compress) -Encoding utf8NoBOM
+
+        Good init $vhdHome --direct --yes | Out-Null
+
+        # 1. CLI scan: normal C: save first (skip_reason = null), other-drive save at bottom (Not on your Windows drive)
+        $found = @((Json scan).found)
+        Need ($found.Count -ge 2) "Expected at least 2 found saves, got $($found.Count)"
+        $normalHit = @($found | Where-Object name -eq 'RobotGame')
+        Need ($normalHit.Count -eq 1 -and $normalHit[0].sure -eq $true -and $null -eq $normalHit[0].skip_reason) "RobotGame should be sure and normal: $($normalHit | ConvertTo-Json -Compress)"
+        $last = $found[-1]
+        Need ($last.name -eq $longGameName -and $last.sure -eq $true -and $last.skip_reason -eq 'Not on your Windows drive') "Other-drive save was not at the bottom with its note: $($last | ConvertTo-Json -Compress)"
+
+        $scanText = (Good scan).Out
+        $otherLine = @($scanText -split "`r?`n" | Where-Object { $_ -like "*$longGameName*" })[0]
+        Need ($otherLine -like '*Not on your Windows drive') "lr scan line did not end with the note: $otherLine"
+
+        # 2. GUI window: RobotGame is above the other-drive save, note is visible and not cut off,
+        #    and clicking Add Selected adds RobotGame but NOT the other-drive save.
+        $script:app = Start-Process "$vhdHome\$exeName" -PassThru
+        Use-OpenWindow
+        Press-Tool 'Find Game Saves...'
+        Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
+
+        $area = Get-Area
+        $selectAll = Wait-For { Find-Text 'Select All' } 'Select All was not shown (all items were unexpectedly ticked)'
+        $normalText = Wait-For { Find-Text 'RobotGame' } 'RobotGame is not visible in Find Game Saves'
+        $noteText = Wait-For { Find-Text 'Not on your Windows drive' } 'Not on your Windows drive note is not visible'
+        $longText = Wait-For { Find-Text $longGameName } 'Long game name is not visible'
+        Need ($normalText.Y -lt $noteText.Y) "Normal save (Y=$($normalText.Y)) was not above other-drive save (Y=$($noteText.Y))"
+        Need ($noteText.Place.Left -ge $area.X -and $noteText.Place.Right -le ($area.X + $area.Width)) "Note was cut off horizontally: $($noteText.Place)"
+        Need ($longText.Place.Left -ge $area.X -and $longText.Place.Right -le ($area.X + $area.Width)) "Long game name was cut off horizontally: $($longText.Place)"
+
+        $expectedAddCount = @($found | Where-Object { $_.sure -and $null -eq $_.skip_reason }).Count
+        Need ($expectedAddCount -ge 1) 'No normal saves found to add'
+
+        Press 'Add Selected'
+        Wait-For { Find-Text "Added $expectedAddCount folder(s)" } "Add Selected did not finish with Added $expectedAddCount folder(s)" 60 | Out-Null
+        $addedNow = Get-Protected
+        Need ($addedNow -like '*RobotGame*') 'Normal save RobotGame was not added by Add Selected'
+        Need (-not ($addedNow -like "*$longGameName*")) 'Other-drive save was unexpectedly added by Add Selected'
+        Close-Window
+
+        'normal save ticked at top, other-drive save at bottom unticked with full note and long name visible'
+    } finally {
+        Close-Window
+        Remove-Item -LiteralPath $epicItem -Force -ErrorAction SilentlyContinue
+        Good init $cloud --direct --yes | Out-Null
+        Set-Content $script "select vdisk file=`"$disk`"`ndetach vdisk"
+        diskpart /s $script | Out-Null
+        Remove-Item -LiteralPath $disk, $script -Force -ErrorAction SilentlyContinue
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+}
+
 Test 'Unlink from Windows, and the first setup by hand' {
     $before = Get-Protected; $backups = Get-Backups
     try {

@@ -143,6 +143,11 @@ pub fn protection_level(path: &Path, base: &Path) -> PathBuf {
 
 // ==================== DISCOVERY ====================
 
+/// Note shown when Windows confirms a found save is inside a cloud sync root.
+pub const CLOUD_DRIVE_NOTE: &str = "In your cloud drive";
+/// Note shown when a found save sits beside the backup folder on a non-Windows drive.
+pub const OTHER_DRIVE_NOTE: &str = "Not on your Windows drive";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundSave {
     /// The folder to offer.
@@ -155,15 +160,23 @@ pub struct FoundSave {
     pub reason: String,
     /// `false`: only one sign says that it is a save. It is offered, but not selected.
     pub sure: bool,
+    /// `Some(...)` when this save is already in a cloud drive or beside the backup folder
+    /// on another drive, so Find Game Saves leaves it unticked by default.
+    pub skip_reason: Option<String>,
 }
 
 /// Search the known save places of this PC. Read-only and bounded. `taken` are the folders
 /// that must not be offered again, also not a part of them or a folder around them.
+/// `home` is the active LRGEX Restore backup folder, used to recognize saves beside it on
+/// a non-Windows drive.
 #[cfg(windows)]
-pub fn find_game_saves(taken: &[String]) -> Vec<FoundSave> {
+pub fn find_game_saves(taken: &[String], home: &Path) -> Vec<FoundSave> {
     let places = Places::of_this_pc();
     let games = games_list::load(places.local.as_deref());
-    find_in(&places, &games, taken)
+    let mut found = find_in(&places, &games, taken);
+    let win_drive = crate::config::system_drive();
+    apply_location_classification(&mut found, home, &win_drive, is_cloud_drive_path, path_has_link);
+    found
 }
 
 fn find_in(places: &Places, games: &[Game], taken: &[String]) -> Vec<FoundSave> {
@@ -300,6 +313,7 @@ fn found(protect: &Path, seen: &Path, base: &Path, reason: &str, sure: bool) -> 
         name: game_name(protect, base),
         reason: if sure { reason.to_string() } else { format!("Maybe a game, {}", reason) },
         sure,
+        skip_reason: None,
     }
 }
 
@@ -381,6 +395,7 @@ fn known(protect: &Path, seen: &Path, game: &Game, place: Place) -> FoundSave {
         name: game.name.clone(),
         reason: label(place).to_string(),
         sure: true,
+        skip_reason: None,
     }
 }
 
@@ -697,6 +712,175 @@ fn comparable(path: &str) -> String {
 /// Is `dir` the same folder as `outer` or below it? Both from `comparable`.
 fn is_inside(dir: &str, outer: &str) -> bool {
     dir.strip_prefix(outer).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
+}
+
+// ==================== FORMAT-SAFE LOCATION CHECK ====================
+
+#[cfg(windows)]
+type CfGetSyncRootInfoByPathFn = unsafe extern "system" fn(
+    file_path: *const u16,
+    info_class: u32,
+    info_buffer: *mut std::ffi::c_void,
+    info_buffer_len: u32,
+    returned_len: *mut u32,
+) -> i32;
+
+/// Load `CldApi.dll!CfGetSyncRootInfoByPath` dynamically from System32 once per process,
+/// so the app still starts on Windows builds without `CldApi.dll`.
+#[cfg(windows)]
+fn load_cf_get_sync_root_info() -> Option<CfGetSyncRootInfoByPathFn> {
+    static FN: std::sync::OnceLock<Option<CfGetSyncRootInfoByPathFn>> = std::sync::OnceLock::new();
+    *FN.get_or_init(|| {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(
+                lp_lib_file_name: *const u16,
+                h_file: *mut std::ffi::c_void,
+                dw_flags: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetProcAddress(
+                h_module: *mut std::ffi::c_void,
+                lp_proc_name: *const u8,
+            ) -> *const std::ffi::c_void;
+        }
+        // LOAD_LIBRARY_SEARCH_SYSTEM32: load only from System32, never cwd/app dir.
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let dll: Vec<u16> = std::ffi::OsStr::new("CldApi.dll")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let module = LoadLibraryExW(
+                dll.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if module.is_null() {
+                return None;
+            }
+            let sym = GetProcAddress(module, b"CfGetSyncRootInfoByPath\0".as_ptr());
+            if sym.is_null() {
+                return None;
+            }
+            Some(std::mem::transmute::<*const std::ffi::c_void, CfGetSyncRootInfoByPathFn>(sym))
+        }
+    })
+}
+
+/// True only when Windows (`CldApi.dll!CfGetSyncRootInfoByPath`) confirms that `path`
+/// is inside a registered cloud sync root. Queries metadata only (never downloads cloud
+/// files) and returns `false` on any error or when `CldApi.dll` is unavailable.
+#[cfg(windows)]
+pub(crate) fn is_cloud_drive_path(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(cf_fn) = load_cf_get_sync_root_info() else {
+        return false;
+    };
+    const CF_SYNC_ROOT_INFO_BASIC: u32 = 0;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = [0u64; 8];
+    let mut returned = 0u32;
+    let hr = unsafe {
+        cf_fn(
+            wide.as_ptr(),
+            CF_SYNC_ROOT_INFO_BASIC,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            std::mem::size_of_val(&buf) as u32,
+            &mut returned,
+        )
+    };
+    hr >= 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_cloud_drive_path(_path: &Path) -> bool {
+    false
+}
+
+/// Returns `true` if `path` or any ancestor directory component is a symlink or
+/// directory junction, or if metadata cannot be read (doubt -> fail safe, keep ticked).
+/// Cloud Files reparse points are NOT symlinks or junctions (`is_symlink()` is `false`).
+fn path_has_link(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return true;
+    }
+    for ancestor in path.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// Single shared rule for whether a found save is left unticked by default because a
+/// Windows format will not delete it:
+/// 1. Windows confirms it is inside a cloud sync root -> `Some(CLOUD_DRIVE_NOTE)`.
+/// 2. Else it is inside the backup home's parent (or the home itself) AND that folder
+///    is not on the Windows system drive -> `Some(OTHER_DRIVE_NOTE)`.
+/// 3. Everything else, every error, and any symlink/junction -> `None` (keep normal ticking).
+pub(crate) fn classify_save_location(
+    save: &Path,
+    home: &Path,
+    windows_drive: &str,
+    is_cloud: impl Fn(&Path) -> bool,
+    has_link: impl Fn(&Path) -> bool,
+) -> Option<&'static str> {
+    if has_link(save) {
+        return None;
+    }
+    if is_cloud(save) {
+        return Some(CLOUD_DRIVE_NOTE);
+    }
+    let scope = home.parent().unwrap_or(home);
+    if has_link(scope) {
+        return None;
+    }
+    let scope_str = comparable(&scope.to_string_lossy());
+    let Some(scope_drive) = crate::config::drive_letter(&scope_str) else {
+        return None;
+    };
+    let Some(win_drive) = crate::config::drive_letter(windows_drive) else {
+        return None;
+    };
+    if scope_drive.eq_ignore_ascii_case(&win_drive) {
+        return None;
+    }
+    let save_str = comparable(&save.to_string_lossy());
+    if is_inside(&save_str, &scope_str) {
+        return Some(OTHER_DRIVE_NOTE);
+    }
+    None
+}
+
+fn apply_location_classification(
+    found: &mut [FoundSave],
+    home: &Path,
+    windows_drive: &str,
+    is_cloud: impl Fn(&Path) -> bool,
+    has_link: impl Fn(&Path) -> bool,
+) {
+    for item in found.iter_mut() {
+        item.skip_reason = if item.found != item.protect && has_link(&item.found) {
+            None
+        } else {
+            classify_save_location(&item.protect, home, windows_drive, &is_cloud, &has_link)
+                .map(str::to_string)
+        };
+    }
+    found.sort_by_key(|f| (f.skip_reason.is_some(), !f.sure, f.name.to_lowercase()));
 }
 
 // ==================== HELPERS ====================
@@ -1277,5 +1461,322 @@ mod tests {
         for ((path, expected), actual) in cases.iter().zip(got) {
             assert_eq!(actual, *expected, "path={}", path.display());
         }
+    }
+
+    #[test]
+    fn test_classify_save_location_truth_table_and_sorting() {
+        let no_cloud = |_: &Path| false;
+        let yes_cloud = |_: &Path| true;
+        let no_link = |_: &Path| false;
+
+        // Every row of the agreed truth table (backup folder, save, is_cloud, expected note)
+        let cases: &[(&str, &str, bool, Option<&str>)] = &[
+            // 1. Backup parent on another drive -> Not on your Windows drive
+            (r"E:\CloudBox\LRGEX-Restore", r"E:\CloudBox\Documents\X", false, Some(OTHER_DRIVE_NOTE)),
+            // 2. Virtual/second drive parent -> Not on your Windows drive
+            (r"G:\My Drive\LRGEX-Restore", r"G:\My Drive\Documents\X", false, Some(OTHER_DRIVE_NOTE)),
+            // 3. Backup on data drive, save on Windows drive -> ticked (None)
+            (r"D:\Backup\LRGEX-Restore", r"C:\Users\Ali\Documents\X", false, None),
+            // 4. Backup on Windows drive Documents, no cloud -> ticked (None)
+            (r"C:\Users\Ali\Documents\LRGEX-Restore", r"C:\Users\Ali\Documents\X", false, None),
+            // 5. Backup on Windows drive user folder, save in AppData, no cloud -> ticked (None)
+            (r"C:\Users\Ali\LRGEX-Restore", r"C:\Users\Ali\AppData\Local\X", false, None),
+            // 6. Backup on Windows drive cloud folder not recognized by Windows -> ticked (None)
+            (r"C:\Users\Ali\SyncBox\LRGEX-Restore", r"C:\Users\Ali\SyncBox\Documents\X", false, None),
+            // 7. Any backup folder + path Windows calls cloud -> In your cloud drive
+            (r"C:\Users\Ali\LRGEX-Restore", r"C:\Users\Ali\Sync\Documents\X", true, Some(CLOUD_DRIVE_NOTE)),
+            (r"E:\CloudBox\LRGEX-Restore", r"E:\CloudBox\Documents\X", true, Some(CLOUD_DRIVE_NOTE)),
+            // 8. Similar sibling name (E:\CloudBox2 vs E:\CloudBox) -> ticked (None)
+            (r"E:\CloudBox\LRGEX-Restore", r"E:\CloudBox2\X", false, None),
+            // 9. Cloud check fails / DLL missing (returns false) -> like today (None)
+            (r"D:\Backup\LRGEX-Restore", r"C:\Users\Ali\Sync\Documents\X", false, None),
+            // Inside the backup home itself on a non-Windows drive -> Not on your Windows drive
+            (r"E:\CloudBox\LRGEX-Restore", r"E:\CloudBox\LRGEX-Restore\Sub\X", false, Some(OTHER_DRIVE_NOTE)),
+            // Upper / lower case mix and forward slashes
+            (r"e:/cloudbox/LRGEX-Restore", r"E:\CLOUDBOX\documents\Game", false, Some(OTHER_DRIVE_NOTE)),
+            // Arabic folder names
+            (r"E:\سحابة\LRGEX-Restore", r"E:\سحابة\مستندات\لعبة", false, Some(OTHER_DRIVE_NOTE)),
+            (r"e:\سحابة\LRGEX-Restore", r"E:\سحابة2\مستندات\لعبة", false, None),
+            (r"C:\Users\علي\LRGEX-Restore", r"C:\Users\علي\مستندات\لعبة", true, Some(CLOUD_DRIVE_NOTE)),
+        ];
+
+        for &(home, save, cloud, expected) in cases {
+            let got = classify_save_location(
+                Path::new(save),
+                Path::new(home),
+                "C:",
+                if cloud { yes_cloud } else { no_cloud },
+                no_link,
+            );
+            assert_eq!(got, expected, "home={home} save={save} cloud={cloud}");
+        }
+
+        // Non-C: Windows drive (e.g. Windows installed on D:) follows the real system drive
+        assert_eq!(
+            classify_save_location(
+                Path::new(r"D:\CloudBox\Documents\X"),
+                Path::new(r"D:\CloudBox\LRGEX-Restore"),
+                "D:",
+                no_cloud,
+                no_link,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_save_location(
+                Path::new(r"C:\CloudBox\Documents\X"),
+                Path::new(r"C:\CloudBox\LRGEX-Restore"),
+                "D:",
+                no_cloud,
+                no_link,
+            ),
+            Some(OTHER_DRIVE_NOTE)
+        );
+
+        // Symlink / junction anywhere in save OR home parent counts as doubt -> None (stay ticked)
+        assert_eq!(
+            classify_save_location(
+                Path::new(r"C:\Users\Ali\Sync\Game"),
+                Path::new(r"D:\Backup\LRGEX-Restore"),
+                "C:",
+                yes_cloud,
+                |p| p == Path::new(r"C:\Users\Ali\Sync\Game"),
+            ),
+            None
+        );
+        assert_eq!(
+            classify_save_location(
+                Path::new(r"E:\CloudBox\Documents\Game"),
+                Path::new(r"E:\CloudBox\LRGEX-Restore"),
+                "C:",
+                no_cloud,
+                |p| p == Path::new(r"E:\CloudBox"),
+            ),
+            None
+        );
+
+        // Sorting order: sure normal -> maybe normal -> cloud / other-drive at the bottom
+        let mk = |name: &str, protect: &str, found: &str, sure: bool| FoundSave {
+            protect: PathBuf::from(protect),
+            found: PathBuf::from(found),
+            name: name.to_string(),
+            reason: if sure { "Documents".into() } else { "Maybe a game, Documents".into() },
+            sure,
+            skip_reason: None,
+        };
+        let mut items = vec![
+            mk("Alpha Cloud", r"C:\Users\Ali\Cloud\Alpha", r"C:\Users\Ali\Cloud\Alpha", true),
+            mk("Beta Other", r"E:\CloudBox\Docs\Beta", r"E:\CloudBox\Docs\Beta", true),
+            mk("Gamma Maybe", r"C:\Users\Ali\Docs\Gamma", r"C:\Users\Ali\Docs\Gamma", false),
+            mk("Delta Local", r"C:\Users\Ali\AppData\Local\Delta", r"C:\Users\Ali\AppData\Local\Delta", true),
+            // Junction between protect and found -> doubt -> stays normal & ticked
+            mk("Epsilon Linked", r"E:\CloudBox\Docs\Epsilon", r"E:\CloudBox\Docs\Epsilon\LinkedSub", true),
+        ];
+        apply_location_classification(
+            &mut items,
+            Path::new(r"E:\CloudBox\LRGEX-Restore"),
+            "C:",
+            |p| p.to_string_lossy().contains(r"\Cloud\"),
+            |p| p.to_string_lossy().ends_with("LinkedSub"),
+        );
+        let summary: Vec<(&str, bool, Option<&str>)> = items
+            .iter()
+            .map(|f| (f.name.as_str(), f.sure, f.skip_reason.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Delta Local", true, None),
+                ("Epsilon Linked", true, None),
+                ("Gamma Maybe", false, None),
+                ("Alpha Cloud", true, Some(CLOUD_DRIVE_NOTE)),
+                ("Beta Other", true, Some(OTHER_DRIVE_NOTE)),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_path_has_link_detects_real_directory_junction() {
+        let t = TestDir::new("junction_doubt");
+        let real_target = t.path("real_target/SaveFiles");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let normal_dir = t.path("normal/Game/Saves");
+        std::fs::create_dir_all(&normal_dir).unwrap();
+        let link_parent = t.path("parent");
+        std::fs::create_dir_all(&link_parent).unwrap();
+        let junction = link_parent.join("LinkedDocs");
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &t.path("real_target").to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(!path_has_link(&normal_dir), "normal folder must not be a link");
+        assert!(path_has_link(&junction), "junction itself must be detected as a link");
+        assert!(
+            path_has_link(&junction.join("SaveFiles")),
+            "subfolder inside a junction must be detected as a link"
+        );
+        // Clean up the junction before TempDir drop removes real_target
+        let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_real_windows_cf_sync_root_detection() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::core::GUID;
+
+        #[repr(C)]
+        struct CfSyncRegistration {
+            struct_size: u32,
+            provider_name: *const u16,
+            provider_version: *const u16,
+            sync_root_identity: *const std::ffi::c_void,
+            sync_root_identity_length: u32,
+            file_identity: *const std::ffi::c_void,
+            file_identity_length: u32,
+            provider_id: GUID,
+        }
+
+        #[repr(C)]
+        struct CfSyncPolicies {
+            struct_size: u32,
+            hydration_primary: u16,
+            hydration_modifier: u16,
+            population_primary: u16,
+            population_modifier: u16,
+            in_sync_policy: u32,
+            hard_link_policy: u32,
+            placeholder_management_policy: u32,
+        }
+
+        type CfRegisterFn = unsafe extern "system" fn(
+            sync_root_path: *const u16,
+            registration: *const CfSyncRegistration,
+            policies: *const CfSyncPolicies,
+            register_flags: u32,
+        ) -> i32;
+        type CfUnregisterFn = unsafe extern "system" fn(sync_root_path: *const u16) -> i32;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(
+                lp_lib_file_name: *const u16,
+                h_file: *mut std::ffi::c_void,
+                dw_flags: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetProcAddress(
+                h_module: *mut std::ffi::c_void,
+                lp_proc_name: *const u8,
+            ) -> *const std::ffi::c_void;
+        }
+
+        let wide = |s: &str| -> Vec<u16> {
+            std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let dll = wide("CldApi.dll");
+        let module = unsafe { LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), 0x0000_0800) };
+        assert!(!module.is_null(), "CldApi.dll could not be loaded from System32");
+
+        let reg_ptr = unsafe { GetProcAddress(module, b"CfRegisterSyncRoot\0".as_ptr()) };
+        let unreg_ptr = unsafe { GetProcAddress(module, b"CfUnregisterSyncRoot\0".as_ptr()) };
+        assert!(!reg_ptr.is_null() && !unreg_ptr.is_null(), "CfRegisterSyncRoot/CfUnregisterSyncRoot missing");
+        let cf_register: CfRegisterFn = unsafe { std::mem::transmute(reg_ptr) };
+        let cf_unregister: CfUnregisterFn = unsafe { std::mem::transmute(unreg_ptr) };
+
+        let t = TestDir::new("cf_sync_root");
+        let sync_root = t.path("SyncRoot");
+        let nested = sync_root.join("Documents").join("Game").join("Saves");
+        let outside = t.path("Outside/Game/Saves");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        struct UnregGuard {
+            path_w: Vec<u16>,
+            unreg: CfUnregisterFn,
+            active: bool,
+        }
+        impl Drop for UnregGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    unsafe {
+                        let _ = (self.unreg)(self.path_w.as_ptr());
+                    }
+                }
+            }
+        }
+
+        let root_w = wide(&sync_root.to_string_lossy());
+        let prov_name = wide("LRGEXRestoreTest");
+        let prov_ver = wide("1.0");
+        let root_id = b"lrgex-test-sync-root";
+        let reg = CfSyncRegistration {
+            struct_size: std::mem::size_of::<CfSyncRegistration>() as u32,
+            provider_name: prov_name.as_ptr(),
+            provider_version: prov_ver.as_ptr(),
+            sync_root_identity: root_id.as_ptr() as *const std::ffi::c_void,
+            sync_root_identity_length: root_id.len() as u32,
+            file_identity: std::ptr::null(),
+            file_identity_length: 0,
+            provider_id: GUID {
+                data1: 0x7A91_42B3,
+                data2: 0x5C8E,
+                data3: 0x4D1F,
+                data4: [0x91, 0xA2, 0x3B, 0x4C, 0x5D, 0x6E, 0x7F, 0x80],
+            },
+        };
+        let policies = CfSyncPolicies {
+            struct_size: std::mem::size_of::<CfSyncPolicies>() as u32,
+            hydration_primary: 2,   // CF_HYDRATION_POLICY_FULL
+            hydration_modifier: 0,  // CF_HYDRATION_POLICY_MODIFIER_NONE
+            population_primary: 2,  // CF_POPULATION_POLICY_FULL
+            population_modifier: 0, // CF_POPULATION_POLICY_MODIFIER_NONE
+            in_sync_policy: 0,
+            hard_link_policy: 0,
+            placeholder_management_policy: 0,
+        };
+
+        assert!(!is_cloud_drive_path(&sync_root), "unregistered folder must not be detected as cloud");
+        let hr = unsafe { cf_register(root_w.as_ptr(), &reg, &policies, 0) };
+        assert!(
+            hr >= 0,
+            "CfRegisterSyncRoot failed on '{}' with HRESULT 0x{:08X}",
+            sync_root.display(),
+            hr as u32
+        );
+        let mut guard = UnregGuard {
+            path_w: root_w,
+            unreg: cf_unregister,
+            active: true,
+        };
+
+        assert!(is_cloud_drive_path(&sync_root), "registered sync root must be detected as cloud");
+        assert!(is_cloud_drive_path(&nested), "nested folder inside sync root must be detected as cloud");
+        assert!(!path_has_link(&nested), "Cloud Files sync root must NOT be treated as a symlink/junction");
+        assert!(!is_cloud_drive_path(&outside), "folder outside sync root must not be detected as cloud");
+        assert_eq!(
+            classify_save_location(
+                &nested,
+                &t.path("Home"),
+                &crate::config::system_drive(),
+                is_cloud_drive_path,
+                path_has_link,
+            ),
+            Some(CLOUD_DRIVE_NOTE)
+        );
+
+        let hr_unreg = unsafe { cf_unregister(guard.path_w.as_ptr()) };
+        guard.active = false;
+        assert!(hr_unreg >= 0, "CfUnregisterSyncRoot failed with HRESULT 0x{:08X}", hr_unreg as u32);
+        assert!(!is_cloud_drive_path(&sync_root), "after unregistering, folder must no longer be cloud");
     }
 }

@@ -281,6 +281,18 @@ pub struct FoundSaveInfo {
     pub sure: bool,
     /// What a backup would take. `None` until `measure_found_save`, or when unreadable.
     pub size_bytes: Option<u64>,
+    /// Why this folder is left unticked by default (`"In your cloud drive"` or
+    /// `"Not on your Windows drive"`), or `None` for normal local saves.
+    pub skip_reason: Option<String>,
+}
+
+impl FoundSaveInfo {
+    /// One shared rule for both the Find Game Saves window and `lr scan --add`:
+    /// ticked by default only when it is a sure game save and not already in a
+    /// cloud drive or beside the backup folder on another drive.
+    pub fn default_selected(&self) -> bool {
+        self.sure && self.skip_reason.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2420,9 +2432,10 @@ pub fn try_scan_games() -> Result<Vec<FoundSaveInfo>, String> {
         .iter()
         .map(|j| j.source_path.clone())
         .collect();
+    let home = config::script_dir();
     // The backups themselves are full of saves
-    taken.push(config::script_dir().to_string_lossy().to_string());
-    Ok(gamescan::find_game_saves(&taken)
+    taken.push(home.to_string_lossy().to_string());
+    Ok(gamescan::find_game_saves(&taken, &home)
         .into_iter()
         .map(|f| FoundSaveInfo {
             name: f.name,
@@ -2431,6 +2444,7 @@ pub fn try_scan_games() -> Result<Vec<FoundSaveInfo>, String> {
             reason: f.reason,
             sure: f.sure,
             size_bytes: None,
+            skip_reason: f.skip_reason,
         })
         .collect())
 }

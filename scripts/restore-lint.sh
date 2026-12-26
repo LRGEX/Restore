@@ -123,7 +123,7 @@ count_private_tracked() {
   local f
   while IFS= read -r f; do
     [ -z "$f" ] && continue
-    if printf '%s\n' "$f" | grep -qE '(^|/)(deploy\.(bat|ps1)|winget-choco\.(bat|ps1)|AGENT\.md|FRESH-AGENT-HANDOFF\.md|latest\.json|signing\.key|\.pat)$|\.nupkg$'; then
+    if printf '%s\n' "$f" | grep -qE '(^|/)(deploy\.(bat|ps1)|winget-choco\.(bat|ps1)|AGENTS?\.md|FRESH-AGENT-HANDOFF\.md|latest\.json|signing\.key|\.pat)$|\.nupkg$'; then
       n=$((n + 1))
     fi
   done <<< "$tracked"

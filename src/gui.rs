@@ -16,6 +16,7 @@ slint::slint! {
         name: string,
         path: string,
         reason: string,
+        note: string,
         selected: bool,
     }
 
@@ -638,7 +639,7 @@ slint::slint! {
             Rectangle {
                 x: (root.width - self.width) / 2;
                 y: (root.height - self.height) / 2;
-                width: 480px;
+                width: 520px;
                 height: 420px;
                 background: #1e1e1e;
                 border-radius: 8px;
@@ -686,7 +687,7 @@ slint::slint! {
                         VerticalLayout {
                             spacing: 6px;
                             for entry[i] in root.findgames-list : Rectangle {
-                                height: 52px;
+                                height: 60px;
                                 border-radius: 4px;
                                 background: ta2.has-hover ? #2a2a2a : transparent;
                                 border-width: 1px;
@@ -701,22 +702,31 @@ slint::slint! {
                                     spacing: 10px;
                                     VerticalLayout {
                                         alignment: center; spacing: 2px;
+                                        horizontal-stretch: 1;
                                         Text {
                                             text: entry.name;
                                             color: white; font-size: 13px; font-weight: 600;
+                                            overflow: elide;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                text: entry.reason;
+                                                color: #888; font-size: 11px;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+                                            if entry.note != "" : Text {
+                                                text: entry.note;
+                                                color: #ffb74d; font-size: 11px; font-weight: 600;
+                                                horizontal-stretch: 0;
+                                            }
                                         }
                                         Text {
-                                            text: entry.reason;
-                                            color: #888; font-size: 11px;
+                                            text: entry.path;
+                                            color: #aaa; font-size: 10px;
+                                            overflow: elide;
                                         }
-                                    }
-                                    Rectangle { width: 1px; background: #333; }
-                                    Text {
-                                        text: entry.path;
-                                        color: #aaa; font-size: 10px;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
                                     }
                                     Text {
                                         text: entry.selected ? "☑" : "☐";
@@ -1797,12 +1807,16 @@ pub fn run() -> Option<std::path::PathBuf> {
                 }
                 let to_show = found.clone();
                 let _ = w.upgrade_in_event_loop(move |a| {
-                    a.set_findgames_all_checked(to_show.iter().all(|f| f.sure));
-                    let model = slint::VecModel::from_iter(to_show.into_iter().map(|f| GameSaveEntry {
-                        name: f.name.into(),
-                        path: f.protect_path.into(),
-                        reason: f.reason.into(),
-                        selected: f.sure,
+                    a.set_findgames_all_checked(to_show.iter().all(|f| f.default_selected()));
+                    let model = slint::VecModel::from_iter(to_show.into_iter().map(|f| {
+                        let selected = f.default_selected();
+                        GameSaveEntry {
+                            name: f.name.into(),
+                            path: f.protect_path.into(),
+                            reason: f.reason.into(),
+                            note: f.skip_reason.unwrap_or_default().into(),
+                            selected,
+                        }
                     }));
                     a.set_findgames_list(slint::ModelRc::new(model));
                     a.set_findgames_visible(true);
