@@ -4991,9 +4991,12 @@ fn restore_payload_safe(
 
     if dest.exists() {
         if let Err(e) = std::fs::rename(dest, &backup_name) {
+            // Query open-handle holders immediately before deleting temp_dir so a
+            // short-lived lock holder does not close while cleanup runs.
+            let msg = crate::open_by::cannot_replace_message(dest, &e);
             remove_tree_readonly_safe(&temp_dir);
             rollback_new_br(&created_br);
-            return fail(crate::open_by::cannot_replace_message(dest, &e));
+            return fail(msg);
         }
     }
 

@@ -9,20 +9,27 @@ fn programs_with_open(dir: &Path) -> Vec<String> {
     let start = std::time::Instant::now();
     let own = std::process::id();
     let mut pids = std::collections::BTreeSet::new();
-    let mut todo = vec![dir.to_path_buf()];
-    while let Some(path) = todo.pop() {
+    let root_is_real_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    let mut todo = std::collections::VecDeque::from([(dir.to_path_buf(), root_is_real_dir)]);
+    while let Some((path, is_real_dir)) = todo.pop_front() {
         if start.elapsed().as_secs() >= 3 {
             break;
         }
         pids.extend(pids_with_open(&path).into_iter().filter(|p| *p != own));
-        let is_real_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
         if is_real_dir {
             if let Ok(entries) = std::fs::read_dir(&path) {
-                todo.extend(entries.flatten().map(|e| e.path()));
+                for e in entries.flatten() {
+                    let child_is_real_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                    todo.push_back((e.path(), child_is_real_dir));
+                }
             }
         }
     }
-    let mut names: Vec<String> = pids.into_iter().filter_map(program_name).collect();
+    let mut names: Vec<String> = pids
+        .into_iter()
+        .filter_map(program_name)
+        .filter(|n| !n.is_empty())
+        .collect();
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     names
@@ -112,8 +119,17 @@ fn program_name(pid: u32) -> Option<String> {
     Path::new(&exe).file_stem().map(|n| n.to_string_lossy().to_string())
 }
 
+/// True when a Windows rename error can be caused by another program holding a handle
+/// (`ERROR_ACCESS_DENIED` = 5, `ERROR_SHARING_VIOLATION` = 32, `ERROR_LOCK_VIOLATION` = 33).
+fn is_lock_rename_error(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
 /// The message when Windows does not let a restore replace `dir`.
 pub fn cannot_replace_message(dir: &Path, err: &std::io::Error) -> String {
+    if !is_lock_rename_error(err) {
+        return message(&[], err);
+    }
     message(&programs_with_open(dir), err)
 }
 
@@ -158,6 +174,29 @@ mod tests {
         assert_eq!(
             text(&[]),
             "Windows did not let the app replace this folder (Access is denied.). Close the programs that use it and restore again. Nothing was changed."
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_non_lock_error_uses_fallback_without_blaming_open_program() {
+        let dir = std::env::temp_dir().join(format!("lrgex_openby_nonlock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let disk_full = std::io::Error::from_raw_os_error(112); // ERROR_DISK_FULL
+        let msg = cannot_replace_message(&dir, &disk_full);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            msg.starts_with("Windows did not let the app replace this folder ("),
+            "non-lock error should not blame an open program: {msg}"
         );
     }
 }

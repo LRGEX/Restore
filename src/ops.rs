@@ -12026,15 +12026,23 @@ mod tests {
         std::fs::write(src.join("new.txt"), b"new").unwrap();
 
         // A program that works in the folder keeps it open, like a terminal or a file manager.
-        let mut program = std::process::Command::new("ping")
-            .args(["-n", "120", "127.0.0.1"])
-            .current_dir(&inside)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let program = KillOnDrop(
+            std::process::Command::new("ping")
+                .args(["-n", "120", "127.0.0.1"])
+                .current_dir(&inside)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let blocked = sync::restore_pair_from_cloud_detailed(&src_str);
-        let _ = program.kill();
-        let _ = program.wait();
+        drop(program);
 
         assert!(!blocked.ok);
         assert_eq!(
