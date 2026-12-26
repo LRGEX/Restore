@@ -28,6 +28,7 @@ unpinned_action=0
 raw_ignore=0
 private_tracked=0
 ci_secret=0
+old_words=0
 EOF
   cat > "$dir/src/clean.rs" <<'EOF'
 pub fn ok() -> bool { true }
@@ -126,6 +127,39 @@ key: ${{ secrets['SIGNING_KEY'] }}
 all: ${{ toJSON(secrets) }}
 secrets: inherit
 EOF
+
+# Probe 7: retired customer-visible wording in src/ fails, while comments & #[cfg(test)] pass
+S7A="$TMP_DIR/s7_before_restore"
+make_scratch "$S7A"
+printf 'pub fn msg() -> &'\''static str { "saved in Before restore" }\n' > "$S7A/src/bad.rs"
+expect_fail "probe old_words Before restore" "$S7A" "FAIL \[old_words\]"
+
+S7B="$TMP_DIR/s7_from_before_windows"
+make_scratch "$S7B"
+printf 'pub fn msg() -> &'\''static str { "could not save From before this Windows" }\n' > "$S7B/src/bad.rs"
+expect_fail "probe old_words From before this Windows" "$S7B" "FAIL \[old_words\]"
+
+S7C="$TMP_DIR/s7_kept_entries"
+make_scratch "$S7C"
+printf 'pub fn msg() -> &'\''static str { "cannot delete kept entries" }\n' > "$S7C/src/bad.rs"
+expect_fail "probe old_words kept entries" "$S7C" "FAIL \[old_words\]"
+
+S7D="$TMP_DIR/s7_comments_and_tests_allowed"
+make_scratch "$S7D"
+cat > "$S7D/src/clean.rs" <<'EOF'
+// Before restore and From before this Windows and kept entries in comments are fine.
+/* Multi-line comment: Before restore / kept entries */
+pub fn ok() -> &'static str { "saved in Versions" }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn old_wording_in_test_code_is_allowed() {
+        let _ = "Before restore / From before this Windows / kept entries";
+    }
+}
+EOF
+expect_pass "probe old_words comments and tests allowed" "$S7D"
 
 # Control: real repository must pass cleanly
 expect_pass "control clean repo" "$REPO_ROOT"

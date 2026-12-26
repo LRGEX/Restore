@@ -3003,10 +3003,11 @@ fn create_before_this_windows_snapshot(
     let final_dir = versions_folder.join(entry_id);
     if let Err(e) = std::fs::rename(&tmp_dir, &final_dir) {
         remove_tree_readonly_safe(&tmp_dir);
-        return Err(format!("could not publish From before this Windows: {}", e));
+        return Err(format!("could not move into Versions: {}", e));
     }
     crate::synclog::write(&format!(
-        "  [KEEP-OLD] preserved existing backup in Versions -> \"From before this Windows\" ({})",
+        "  [KEEP-OLD] saved existing backup in Versions as \"{}\" ({})",
+        crate::ops::OLD_WINDOWS_BACKUP_LABEL,
         entry_id
     ));
     Ok(final_dir)
@@ -3094,14 +3095,9 @@ fn publish_verified_archive(
                         }
                         Err(e) => {
                             let _ = std::fs::remove_file(temp_7z);
-                            crate::synclog::write(&format!(
-                                "  [SNAP-FAIL] could not save From before this Windows ({}) — backup NOT swapped",
-                                e
-                            ));
-                            return Err(format!(
-                                "could not save From before this Windows ({}) — previous backup kept untouched",
-                                e
-                            ));
+                            let msg = crate::ops::format_save_old_windows_err(&e);
+                            crate::synclog::write(&format!("  [SNAP-FAIL] {} — backup NOT swapped", msg));
+                            return Err(msg);
                         }
                     }
                 } else {
@@ -4536,11 +4532,11 @@ fn save_before_restore(
 ) -> Result<(String, PathBuf, usize), String> {
     #[cfg(test)]
     if take_test_restore_fault(TestRestoreFault::FailKeepingBeforeRestore) {
-        return Err("simulated failure while saving Before restore".into());
+        return Err("simulated failure while saving files before the restore".into());
     }
 
     std::fs::create_dir_all(versions_dir)
-        .map_err(|e| format!("could not create versions folder '{}': {}", versions_dir.display(), e))?;
+        .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
 
     let seq = {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -4550,14 +4546,14 @@ fn save_before_restore(
     let tmp_dir = versions_dir.join(format!(".tmp_before_restore_{}_{}", std::process::id(), seq));
     remove_tree_readonly_safe(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("could not create temp Before restore dir: {}", e))?;
+        .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
 
     let arch_path = tmp_dir.join(format!("{}.tar.zst", pair_key));
     let pack_res: Result<usize, String> = (|| {
         let f = std::fs::File::create(&arch_path)
-            .map_err(|e| format!("could not create Before restore archive: {}", e))?;
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         let enc = zstd::Encoder::new(f, 3)
-            .map_err(|e| format!("could not start Before restore compression: {}", e))?;
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         let mut builder = tar::Builder::new(enc);
         let mut file_count = 0usize;
 
@@ -4565,38 +4561,18 @@ fn save_before_restore(
             let rel_str = entry.rel.to_string_lossy().replace('\\', "/");
             match &entry.kind {
                 TreeEntryKind::File => {
-                    let mut src_f = std::fs::File::open(&win32_fs_path(&entry.abs)).map_err(|e| {
-                        format!(
-                            "could not read '{}' to keep in Before restore: {}",
-                            entry.rel.display(),
-                            e
-                        )
-                    })?;
-                    let meta = src_f.metadata().map_err(|e| {
-                        format!(
-                            "could not inspect '{}' to keep in Before restore: {}",
-                            entry.rel.display(),
-                            e
-                        )
-                    })?;
+                    let mut src_f = std::fs::File::open(&win32_fs_path(&entry.abs))
+                        .map_err(|e| crate::ops::format_save_file_before_restore_err(&entry.rel.display(), &e))?;
+                    let meta = src_f
+                        .metadata()
+                        .map_err(|e| crate::ops::format_save_file_before_restore_err(&entry.rel.display(), &e))?;
                     let snap = read_meta_from(&meta);
-                    emit_pax_extensions(&mut builder, snap).map_err(|e| {
-                        format!(
-                            "could not write metadata for '{}' in Before restore: {}",
-                            entry.rel.display(),
-                            e
-                        )
-                    })?;
+                    emit_pax_extensions(&mut builder, snap)
+                        .map_err(|e| crate::ops::format_save_file_before_restore_err(&entry.rel.display(), &e))?;
                     let mut h = make_header(meta.len(), snap.mtime);
                     builder
                         .append_data(&mut h, &rel_str, &mut src_f)
-                        .map_err(|e| {
-                            format!(
-                                "could not write '{}' to Before restore: {}",
-                                entry.rel.display(),
-                                e
-                            )
-                        })?;
+                        .map_err(|e| crate::ops::format_save_file_before_restore_err(&entry.rel.display(), &e))?;
                     file_count += 1;
                 }
                 TreeEntryKind::Link {
@@ -4614,41 +4590,34 @@ fn save_before_restore(
                     h.set_cksum();
                     builder
                         .append_link(&mut h, &rel_str, target)
-                        .map_err(|e| {
-                            format!(
-                                "could not save link '{}' in Before restore: {}",
-                                entry.rel.display(),
-                                e
-                            )
-                        })?;
+                        .map_err(|e| crate::ops::format_save_file_before_restore_err(&entry.rel.display(), &e))?;
                     file_count += 1;
                 }
                 TreeEntryKind::EmptyDir => {
                     let snap = read_meta(&entry.abs);
-                    emit_pax_extensions(&mut builder, snap).map_err(|e| {
-                        format!("could not save dir metadata '{}': {}", rel_str, e)
-                    })?;
+                    emit_pax_extensions(&mut builder, snap)
+                        .map_err(|e| crate::ops::format_save_file_before_restore_err(&rel_str, &e))?;
                     let mut h = make_dir_header(snap.mtime);
                     let empty: &[u8] = &[];
                     builder
                         .append_data(&mut h, &rel_str, empty)
-                        .map_err(|e| format!("could not save dir '{}': {}", rel_str, e))?;
+                        .map_err(|e| crate::ops::format_save_file_before_restore_err(&rel_str, &e))?;
                 }
             }
         }
         builder
             .finish()
-            .map_err(|e| format!("could not finalize Before restore archive: {}", e))?;
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         let mut enc = builder
             .into_inner()
-            .map_err(|e| format!("could not finish Before restore stream: {}", e))?;
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         enc.flush()
-            .map_err(|e| format!("could not flush Before restore archive: {}", e))?;
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         let file = enc
             .finish()
-            .map_err(|e| format!("could not close Before restore archive: {}", e))?;
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         file.sync_all()
-            .map_err(|e| format!("could not sync Before restore archive: {}", e))?;
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         Ok(file_count)
     })();
 
@@ -4668,10 +4637,11 @@ fn save_before_restore(
         file_count,
         replace_whole,
     };
-    let meta_json = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    let meta_json = serde_json::to_string_pretty(&meta)
+        .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
     if let Err(e) = std::fs::write(tmp_dir.join("meta.json"), meta_json) {
         remove_tree_readonly_safe(&tmp_dir);
-        return Err(format!("could not write Before restore metadata: {}", e));
+        return Err(crate::ops::format_save_before_restore_err(&e));
     }
 
     // Atomically publish into _versions/<key>/before_restore_<timestamp>[_<n>].
@@ -4685,7 +4655,7 @@ fn save_before_restore(
     }
     if let Err(e) = std::fs::rename(&tmp_dir, &final_dir) {
         remove_tree_readonly_safe(&tmp_dir);
-        return Err(format!("could not publish Before restore: {}", e));
+        return Err(crate::ops::format_save_before_restore_err(&e));
     }
     Ok((final_id, final_dir, file_count))
 }
@@ -4898,7 +4868,7 @@ fn restore_payload_safe(
             Ok(info) => created_br = Some(info),
             Err(e) => {
                 remove_tree_readonly_safe(&temp_dir);
-                return fail(format!("could not keep existing files before restore: {}", e));
+                return fail(e);
             }
         }
     }

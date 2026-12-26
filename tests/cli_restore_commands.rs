@@ -540,13 +540,39 @@ fn test_restore_failures_leave_customer_folder_byte_for_byte_identical() {
         assert_eq!(out.status.code(), Some(1));
         let out = env.run(&["restore", "PreciousSaves", "--yes", "--json"]);
         assert_eq!(out.status.code(), Some(1));
-        assert_eq!(parse_single_json(&out)["fail_count"], 1);
+        let rj = parse_single_json(&out);
+        assert_eq!(rj["fail_count"], 1);
+        let msg = rj["results"][0]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.starts_with("could not save 'main.sav' before the restore: "),
+            "unexpected locked-file restore message: {}",
+            msg
+        );
+        assert!(
+            !msg.contains("Before restore") && !msg.contains("could not keep existing files"),
+            "locked-file message must not use old or repeated wording: {}",
+            msg
+        );
 
         let out = env.run(&["versions", "restore", "PreciousSaves", &v1_id, "--yes"]);
         assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stderr_utf8(&out).contains("could not save 'main.sav' before the restore: "),
+            "stderr={}",
+            stderr_utf8(&out)
+        );
         let out = env.run(&["versions", "restore", "PreciousSaves", &v1_id, "--yes", "--json"]);
         assert_eq!(out.status.code(), Some(1));
-        assert_eq!(parse_single_json(&out)["exit_code"], 1);
+        let vrj = parse_single_json(&out);
+        assert_eq!(vrj["exit_code"], 1);
+        assert!(
+            vrj["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("could not save 'main.sav' before the restore: "),
+            "vrj={}",
+            vrj
+        );
 
         drop(lock);
         assert_eq!(snapshot_tree(&src), before, "locked dest failure must leave EVERY file identical");

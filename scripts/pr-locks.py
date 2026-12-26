@@ -723,10 +723,46 @@ def check_lock3(
     ], []
 
 
+BANNED_OLD_WORDS = ("before restore", "from before this windows", "kept entries")
+
+
+def check_old_words_in_src(repo_root: str) -> int:
+    """Count customer-visible string literals in src/ containing retired wording.
+
+    Comments and #[cfg(test)] / #[test] code are excluded via the shared Rust parser.
+    Prints violation details to stderr and the integer count to stdout.
+    """
+    src_dir = Path(repo_root) / "src"
+    if not src_dir.is_dir():
+        print(0)
+        return 0
+    hits = 0
+    for rs_path in sorted(src_dir.rglob("*.rs")):
+        try:
+            text = rs_path.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CheckError(f"cannot read {rs_path}: {exc}") from exc
+        non_test_src, _ = split_rust_non_test_and_test(text, tokenize_rust(text))
+        for kind, tok, start, _end in tokenize_rust(non_test_src):
+            if kind != "STR":
+                continue
+            low = tok.lower()
+            for phrase in BANNED_OLD_WORDS:
+                if phrase in low:
+                    hits += 1
+                    line_no = non_test_src.count("\n", 0, start) + 1
+                    rel = rs_path.relative_to(Path(repo_root))
+                    print(f"  [old_words] {rel}:{line_no}: contains '{phrase}'", file=sys.stderr)
+                    break
+    print(hits)
+    return 0
+
+
 def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(description="LRGEX Restore PR description & test locks")
+    parser.add_argument("--check-old-words", metavar="ROOT", help="Count banned old words in customer-visible src/ strings")
     parser.add_argument("--repo-root", default=".", help="Path to git repository root")
-    parser.add_argument("--base", required=True, help="PR base commit or ref")
+    parser.add_argument("--base", help="PR base commit or ref")
     parser.add_argument("--head", default="HEAD", help="PR head commit or ref")
     parser.add_argument("--gh-repo", help="GitHub owner/repo for live PR description read")
     parser.add_argument("--pr-number", help="GitHub PR number for live PR description read")
@@ -735,6 +771,11 @@ def main(argv: Sequence[str]) -> int:
     args = parser.parse_args(list(argv))
 
     try:
+        if args.check_old_words is not None:
+            return check_old_words_in_src(args.check_old_words)
+
+        if not args.base:
+            raise CheckError("--base is required")
         using_gh = bool(args.gh_repo or args.pr_number)
         using_file = bool(args.pr_body_file)
         if using_gh == using_file:
