@@ -4989,10 +4989,12 @@ fn restore_payload_safe(
         let _ = set_file_attrs(&temp_dir, pre_attrs);
     }
 
-    if dest.exists() && std::fs::rename(dest, &backup_name).is_err() {
-        remove_tree_readonly_safe(&temp_dir);
-        rollback_new_br(&created_br);
-        return fail("cannot swap destination (locked?)".into());
+    if dest.exists() {
+        if let Err(e) = std::fs::rename(dest, &backup_name) {
+            remove_tree_readonly_safe(&temp_dir);
+            rollback_new_br(&created_br);
+            return fail(crate::open_by::cannot_replace_message(dest, &e));
+        }
     }
 
     #[cfg(test)]
