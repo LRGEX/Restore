@@ -968,7 +968,7 @@ Test 'Every part of the window looks as approved' {
             Press 'About'; Look 'about'; Press 'OK'
             Press-Tool 'Set Sync Interval...'; Look 'question'; Press 'Cancel'
             Press 'Versions' -row 'Saves'; Look 'versions' '^v\d+\.\d+\.\d+$|^\d{4}-\d\d-\d\d '; Press 'Close'
-            Press 'Saves'; Look 'selected'; Press 'Saves'
+            Select-Row 'Saves' $normal; Look 'selected'; Select-Row 'Saves' ''
             # Minimized and back, five times: nothing may stay unpainted
             foreach ($i in 1..5) {
                 [Win]::ShowWindow($script:window, 6) | Out-Null
@@ -994,10 +994,10 @@ Test 'Buttons: protect, switch, restore, stop protecting' {
 
         Write-Box $extra
         Press 'Protect Folder'; Answer 'Auto-Restore' 'Yes' '*Added by hand*'
-        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder is not in the window' 60 | Out-Null
+        Wait-For { (Find-Text "✓ $($protected.Count + 1) folders protected") -and (@(Get-Shown | Where-Object Name -like 'Backed up *').Count -gt 0) } 'The new folder backup did not finish in the window' 60 | Out-Null
         Need ((Get-Protected) -like "*$extra|True*") 'The new folder is not in the list'
 
-        Press 'Saves'
+        Select-Row 'Saves' $normal
         Press 'Toggle Auto-Restore'
         Wait-For { Find-Text 'OFF' 'Saves' } 'Auto-restore did not switch off' | Out-Null
         Need ((Get-Protected) -like "*$normal|False*") 'Auto-restore is still on in the list'
@@ -1012,7 +1012,7 @@ Test 'Buttons: protect, switch, restore, stop protecting' {
         Press 'OK'
         Need-Same $files (Get-Files $data) 'the files after restoring one folder'
 
-        Press 'Saves'    # no folder is selected any more
+        Select-Row 'Saves' ''    # no folder is selected any more
         Clear-Folder $normal; Clear-Folder $plain
         $empty = @(Get-ChildItem $data -Recurse -File -Force).Count
         Press 'Restore Now'; Answer 'Restore All' 'No' "*ALL $($protected.Count + 1) folders*"
@@ -1023,7 +1023,7 @@ Test 'Buttons: protect, switch, restore, stop protecting' {
         Need-Same $files (Get-Files $data) 'the files after restoring all folders'
 
         Scroll-ListDown
-        Press 'Added by hand'
+        Select-Row 'Added by hand' $extra
         Press 'Stop Protecting'
         Answer 'Confirm Remove' 'Yes' "*'Added by hand'*"
         Answer 'Delete Backup?' 'Yes'
@@ -1046,7 +1046,7 @@ Test 'Buttons: Browse' {
         Open-Window
         Press 'Browse'; Choose-Path 'Select Folder' $extra
         Answer 'Add Folder' 'No' "*'Added with Browse'*"
-        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder is not in the window' 60 | Out-Null
+        Wait-For { (Find-Text "✓ $($protected.Count + 1) folders protected") -and (@(Get-Shown | Where-Object Name -like 'Backed up *').Count -gt 0) } 'The new folder backup did not finish in the window' 60 | Out-Null
         Need ((Get-Protected) -like "*$extra|False*") 'The new folder is not in the list'
         Good remove $extra --delete-backup --yes | Out-Null
         Need ((Get-Protected) -eq $before) 'The list is different afterwards'
@@ -1076,7 +1076,7 @@ Test 'A restore names the program that has the folder open' {
 
         Open-Window
         Scroll-ListDown
-        Press 'Open folder'
+        Select-Row 'Open folder' $folder
         Press 'Restore Now'
         Wait-For { Find-Text 'Restore Failed' } 'The window did not say that the restore failed' 60 | Out-Null
         Wait-For { @(Get-Shown | Where-Object Name -like "*$message*")[-1] } 'The window did not name the program' | Out-Null
@@ -1179,7 +1179,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
 
         Open-Window
         Scroll-ListDown
-        Press 'ProgramNotes'
+        Select-Row 'ProgramNotes' $appDir
         Press 'Restore Now'
         Wait-For { Find-Text 'Restore Complete' } 'Restore did not complete' 60 | Out-Null
         Need ((@(Get-Shown).Name -join ' ') -like '*1 file that was here before the restore is saved in Versions.*') 'Restore Complete did not mention the saved file in Versions'
@@ -1193,7 +1193,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
 
         # Capture picture of the main window showing the orange dot on Versions (unchanged).
         Scroll-ListDown
-        Press 'ProgramNotes'  # deselect row for clean main picture
+        Select-Row 'ProgramNotes' ''  # deselect row for clean main picture
         Look 'kept-dot'
 
         # Open Versions, verify Saved for you box + Older versions section, capture versions-delete picture.

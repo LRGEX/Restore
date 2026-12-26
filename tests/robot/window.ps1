@@ -158,7 +158,15 @@ function Get-Shown {
         if ($box.IsEmpty -or $box.Width -lt 1) { continue }
         $x = [int]($box.X + $box.Width / 2); $y = [int]($box.Y + $box.Height / 2)
         if (-not $area.Contains($x, $y)) { continue }
-        [pscustomobject]@{ Name = $now.Name.Trim(); IsBox = $now.ControlType -eq [Windows.Automation.ControlType]::Edit; X = $x; Y = $y; Place = $box }
+        $isBox = $now.ControlType -eq [Windows.Automation.ControlType]::Edit
+        $val = ''
+        if ($isBox) {
+            $pat = $null
+            if ($element.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
+                $val = [string]$pat.Current.Value
+            }
+        }
+        [pscustomobject]@{ Name = $now.Name.Trim(); Value = $val; IsBox = $isBox; X = $x; Y = $y; Place = $box }
     }
 }
 
@@ -188,6 +196,27 @@ function Press-Mouse([int]$x, [int]$y) {
 function Press([string]$name, [string]$row) {
     $text = Wait-For { Find-Text $name $row } "'$name' $(if ($row) { "in the line '$row' " })is not in the window"
     Press-Mouse $text.X $text.Y
+}
+
+function Get-BoxValue {
+    $box = @(Get-Shown | Where-Object IsBox)[-1]
+    if ($box) { $box.Value } else { $null }
+}
+
+# Clicks a folder row to select ($expected = its path) or deselect ($expected = '').
+# Verifies source-text took the expected value; if Slint's 500ms config-poll timer
+# rebuilt the list model mid-click (destroying the row TouchArea between mouse-down
+# and mouse-up), clicks again once the row is back, and fails if selection does not stick.
+function Select-Row([string]$name, [string]$expected = '') {
+    for ($try = 0; $try -lt 4; $try++) {
+        Press $name
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($clock.Elapsed.TotalMilliseconds -lt 1500) {
+            if ((Get-BoxValue) -eq $expected) { return }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    throw "Row '$name' did not change selection to '$expected' (box holds '$(Get-BoxValue)'). $(Get-Situation)"
 }
 
 function Hover([string]$name, [string]$row) {
