@@ -293,6 +293,8 @@ pub struct SyncPairOutcome {
     pub skipped_files: Vec<SkippedFile>,
     /// Unreadable subfolders or directory entries encountered while walking the folder.
     pub unreadable_entries: Vec<String>,
+    /// Number of files archived in this run, or `None` when nothing changed (or failed).
+    pub files_backed_up: Option<usize>,
 }
 
 impl SyncPairOutcome {
@@ -3287,6 +3289,7 @@ pub fn sync_pair_to_cloud_detailed(
         message: msg,
         skipped_files: vec![],
         unreadable_entries: vec![],
+        files_backed_up: None,
     };
     if source.is_empty() || !Path::new(source).exists() {
         return fail("source does not exist".into());
@@ -3632,6 +3635,7 @@ pub fn sync_pair_to_cloud_detailed(
             message: msg,
             skipped_files: skipped,
             unreadable_entries,
+            files_backed_up: Some(current_count),
         };
     }
 
@@ -3647,6 +3651,7 @@ pub fn sync_pair_to_cloud_detailed(
             message: format!("Backed up, but not completely — could not read: {}.", what),
             skipped_files: unchanged_unreadable,
             unreadable_entries,
+            files_backed_up: None,
         };
     }
 
@@ -3668,6 +3673,7 @@ pub fn sync_pair_to_cloud_detailed(
         message: "No changes \u{2014} up to date.".into(),
         skipped_files: unchanged_unreadable,
         unreadable_entries,
+        files_backed_up: None,
     }
 }
 

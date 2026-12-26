@@ -95,7 +95,7 @@ Game saves and app settings live deep inside your Windows drive, in folders you 
 - **Configurable sync interval** — 1 minute or more, your choice
 - **Exclusions** — skip app-locked subfolders that cause false errors
 - **Export/Import** — move your folder list to a new PC
-- **Health lamp** — live status: green (safe), amber (syncing or retrying), red (needs attention)
+- **Health lamp** — live status: green (safe), amber (syncing or retrying), red (needs attention); after you protect, toggle, or stop protecting a folder, the bar confirms the result right away before returning to normal status
 - **Windows notifications** — background backups tell you once if a folder has a real problem across multiple days, and clicking the notification opens LRGEX Restore
 - **Auto-update** — the app checks for new versions and updates itself
 - **Command line** — do the same from a terminal or a script with `lr`

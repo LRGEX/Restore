@@ -42,6 +42,7 @@
 - First setup now recognizes an existing backup folder (or its `LRGEX-Restore` subfolder) and connects it directly without asking to create a new subfolder, and never replaces a newer copy of the app with an older one
 - The app window now opens right after first setup finishes
 - The green status bar now counts the folders currently in your list
+- Pressing **Protect Folder**, **Browse**, **Find Game Saves**, **Toggle Auto-Restore**, or **Stop Protecting** now shows the result right away in the top bar before returning to the live health status
 - The Tools menu box now fits all of its items
 - Find Game Saves no longer offers the whole `C:\Users` folder when the Windows user name is a number
 
