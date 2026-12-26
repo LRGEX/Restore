@@ -596,16 +596,17 @@ fn test_restore_failures_leave_customer_folder_byte_for_byte_identical() {
     std::fs::write(&archive, b"not-a-zstd-file").unwrap();
     let out = env.run(&["restore", "PreciousSaves", "--yes", "--quiet"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stdout_utf8(&out).contains("corrupt"));
+    assert!(stdout_utf8(&out).contains("This backup is damaged. Nothing was changed. Try an older version."));
     let out = env.run(&["restore", "PreciousSaves", "--yes", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(parse_single_json(&out)["aborted"], true);
     assert_eq!(snapshot_tree(&src), before, "corrupt header failure must leave folder identical");
 
-    // Valid zstd magic bytes + corrupt body -> decompress_archive fails, exit 1, customer folder identical
+    // Valid zstd magic bytes + corrupt body -> unpack fails, exit 1, customer folder identical
     std::fs::write(&archive, [0x28u8, 0xb5, 0x2f, 0xfd, 0xde, 0xad, 0xbe, 0xef]).unwrap();
     let out = env.run(&["restore", "PreciousSaves", "--yes", "--quiet"]);
     assert_eq!(out.status.code(), Some(1));
+    assert!(stdout_utf8(&out).contains("This backup is damaged. Nothing was changed. Try an older version."));
     let out = env.run(&["restore", "PreciousSaves", "--yes", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(parse_single_json(&out)["fail_count"], 1);

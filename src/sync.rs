@@ -264,12 +264,59 @@ pub struct SkippedFile {
     /// `Some(0)` = truly 0-byte empty file (e.g. lockfile/socket — never counts as a problem).
     /// `Some(n)` with `n > 0` or `None` (metadata unreadable) = counts as a problem.
     pub size: Option<u64>,
+    /// True when this is a `NAME-shm` SQLite shared-memory helper file whose companion
+    /// `NAME` file stands beside it. SQLite recreates `-shm` automatically, so skipping
+    /// it when locked never makes a backup incomplete.
+    pub is_db_shm: bool,
+}
+
+/// True iff `abs_path` is named `NAME-shm` (non-empty `NAME`, ASCII case-insensitive
+/// `-shm` suffix) and a regular file `NAME` exists right beside it in the same folder.
+pub fn is_sqlite_shm_with_db(abs_path: &Path) -> bool {
+    let Some(file_name) = abs_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name.len() <= 4 || !file_name.to_ascii_lowercase().ends_with("-shm") {
+        return false;
+    }
+    let base_name = &file_name[..file_name.len() - 4];
+    let Some(parent) = abs_path.parent() else {
+        return false;
+    };
+    let companion = parent.join(base_name);
+    std::fs::metadata(&win32_fs_path(&companion))
+        .map(|m| m.is_file())
+        .unwrap_or(false)
 }
 
 impl SkippedFile {
+    pub fn from_path(rel_path: String, abs_path: &Path, size: Option<u64>) -> Self {
+        Self {
+            rel_path,
+            size,
+            is_db_shm: is_sqlite_shm_with_db(abs_path),
+        }
+    }
+
     pub fn is_empty_file(&self) -> bool {
         self.size == Some(0)
     }
+
+    /// ONE single place deciding whether a skipped file is harmless (does NOT make a
+    /// backup incomplete or trigger warnings/amber/red/notifications):
+    /// - 0-byte empty files (lockfiles, sockets)
+    /// - `NAME-shm` when regular file `NAME` stands beside it
+    pub fn is_harmless_skip(&self) -> bool {
+        self.is_empty_file() || self.is_db_shm
+    }
+}
+
+fn problem_skipped_names(skipped: &[SkippedFile]) -> Vec<String> {
+    skipped
+        .iter()
+        .filter(|s| !s.is_harmless_skip())
+        .map(|s| s.rel_path.clone())
+        .collect()
 }
 
 pub struct WalkResult {
@@ -299,16 +346,12 @@ pub struct SyncPairOutcome {
 
 impl SyncPairOutcome {
     pub fn non_empty_skipped(&self) -> Vec<String> {
-        self.skipped_files
-            .iter()
-            .filter(|s| !s.is_empty_file())
-            .map(|s| s.rel_path.clone())
-            .collect()
+        problem_skipped_names(&self.skipped_files)
     }
 
     pub fn has_incomplete_items(&self) -> bool {
         !self.unreadable_entries.is_empty()
-            || self.skipped_files.iter().any(|s| !s.is_empty_file())
+            || self.skipped_files.iter().any(|s| !s.is_harmless_skip())
     }
 }
 
@@ -1576,7 +1619,7 @@ fn compress_folder_with_summary(
                 {
                     let rel_s = e.rel.to_string_lossy().to_string();
                     crate::synclog::write(&format!("  [SKIP] {} (non-relative path)", rel_s));
-                    pass_skipped.push(SkippedFile { rel_path: rel_s, size: size_opt });
+                    pass_skipped.push(SkippedFile::from_path(rel_s, &e.path, size_opt));
                     continue;
                 }
                 let meta = EntryMeta {
@@ -1602,7 +1645,7 @@ fn compress_folder_with_summary(
                     Err(_) => {
                         let rel_s = e.rel.to_string_lossy().to_string();
                         crate::synclog::write(&format!("  [SKIP] {} (locked/unreadable)", rel_s));
-                        pass_skipped.push(SkippedFile { rel_path: rel_s, size: size_opt });
+                        pass_skipped.push(SkippedFile::from_path(rel_s, &e.path, size_opt));
                         continue;
                     }
                 };
@@ -1648,10 +1691,7 @@ fn compress_folder_with_summary(
                             ));
                             retry_bad_big = Some((
                                 rel_key,
-                                SkippedFile {
-                                    rel_path: rel_s,
-                                    size: Some(entry_size),
-                                },
+                                SkippedFile::from_path(rel_s, &e.path, Some(entry_size)),
                             ));
                             break 'batches;
                         }
@@ -1715,6 +1755,59 @@ fn compress_folder_with_summary(
         flush.as_secs_f64(), t_all.elapsed().as_secs_f64(), threads
     ));
     (final_ok, final_skipped, final_written)
+}
+
+/// Drain a `zstd::Decoder` all the way to underlying EOF so zstd reads the frame
+/// footer, verifies the 32-bit XXH64 content checksum (when present in the frame),
+/// and catches any trailing corruption or truncation past the tar zero-blocks.
+/// Old archives without a zstd checksum flag still drain cleanly and succeed.
+fn drain_zstd_to_eof<R: std::io::Read>(dec: &mut R) -> Result<(), String> {
+    std::io::copy(dec, &mut std::io::sink())
+        .map(|_| ())
+        .map_err(|e| format!("archive zstd checksum/EOF verification failed: {}", e))
+}
+
+/// Verify that a `.tar.zst` archive is readable end-to-end (every tar entry + zstd
+/// frame checksum to EOF) without writing any files. Used by Preview when opening
+/// directly in 7-Zip/WinRAR so a damaged archive is refused before the customer sees it.
+pub fn verify_archive_readable(archive_path: &Path) -> Result<(), String> {
+    let f = std::fs::File::open(archive_path)
+        .map_err(|e| format!("open archive: {}", e))?;
+    let buf_file = std::io::BufReader::with_capacity(1024 * 1024, f);
+    let dec = zstd::Decoder::new(buf_file)
+        .map_err(|e| format!("zstd decoder init: {}", e))?;
+    let mut tar = tar::Archive::new(dec);
+    let mut buf = vec![0u8; RETIRE_STREAM_BUF_BYTES];
+
+    {
+        let entries = tar
+            .entries()
+            .map_err(|e| format!("read tar entries: {}", e))?;
+        for (idx, entry_res) in entries.enumerate() {
+            let mut entry =
+                entry_res.map_err(|e| format!("corrupt tar entry #{}: {}", idx, e))?;
+            let header_size = entry.size();
+            let mut actual_bytes = 0u64;
+            loop {
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| format!("read error in entry #{}: {}", idx, e))?;
+                if n == 0 {
+                    break;
+                }
+                actual_bytes += n as u64;
+            }
+            if actual_bytes != header_size {
+                return Err(format!(
+                    "truncated entry #{}: expected {} bytes, got {}",
+                    idx, header_size, actual_bytes
+                ));
+            }
+        }
+    }
+
+    let mut dec = tar.into_inner();
+    drain_zstd_to_eof(&mut dec)
 }
 
 /// Read the entire archive back (zstd frame checksum + every tar entry to EOF)
@@ -1785,8 +1878,7 @@ fn verify_archive_complete(archive_path: &Path, expected: &[(bool, u64)]) -> Res
 
     // Drain any trailing zero-blocks so zstd verifies the final frame checksum to EOF.
     let mut dec = tar.into_inner();
-    std::io::copy(&mut dec, &mut std::io::sink())
-        .map_err(|e| format!("archive zstd checksum/EOF verification failed: {}", e))?;
+    drain_zstd_to_eof(&mut dec)?;
     Ok(())
 }
 
@@ -2311,21 +2403,60 @@ fn recreate_link(link_path: &Path, target: &Path, _is_junction: bool, _is_dir_li
     std::os::unix::fs::symlink(target, link_path).map_err(|e| e.to_string())
 }
 
-/// Copy all bytes from `reader` into `writer` using a caller-owned reusable buffer,
-/// returning the exact number of bytes written.
-fn copy_with_buf<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    buf: &mut [u8],
-) -> std::io::Result<u64> {
-    let mut total = 0u64;
-    loop {
-        let n = reader.read(buf)?;
-        if n == 0 {
-            return Ok(total);
+#[derive(Debug)]
+enum UnpackError {
+    /// Archive itself is damaged (bad zstd frame/checksum, corrupt/truncated tar, unsafe path).
+    /// Never retry without metadata — retrying will fail identically.
+    DamagedArchive(String),
+    /// Could not open the archive file itself (e.g. missing/locked). Never retry without metadata.
+    OpenFailed(String),
+    /// Destination filesystem error (e.g. FAT32 pre-1980 dates, disk full, permission).
+    Destination(String),
+}
+
+impl UnpackError {
+    fn detail(&self) -> &str {
+        match self {
+            UnpackError::DamagedArchive(s)
+            | UnpackError::OpenFailed(s)
+            | UnpackError::Destination(s) => s,
         }
-        writer.write_all(&buf[..n])?;
-        total += n as u64;
+    }
+}
+
+/// True if `_versions/<key>/` contains at least one version directory other than `exclude_dir`.
+fn has_other_version(source: &str, exclude_dir: Option<&Path>) -> bool {
+    let versions_dir = config::trash_path_for(source);
+    let Ok(rd) = std::fs::read_dir(&versions_dir) else {
+        return false;
+    };
+    let exclude_lc = exclude_dir.map(|p| p.to_string_lossy().to_lowercase());
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(ref ex) = exclude_lc {
+            if path.to_string_lossy().to_lowercase() == *ex {
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// ONE customer-facing message for any damaged backup across window, `lr`, auto-restore,
+/// version restore, and Preview. Omits "Try an older version." when no other version exists.
+pub fn damaged_backup_message(source: &str, exclude_dir: Option<&Path>) -> String {
+    if has_other_version(source, exclude_dir) {
+        "This backup is damaged. Nothing was changed. Try an older version.".into()
+    } else {
+        "This backup is damaged. Nothing was changed.".into()
     }
 }
 
@@ -2335,20 +2466,22 @@ fn copy_with_buf<R: Read, W: Write>(
 /// handle call, and returns deferred directory metadata to apply deepest-first after
 /// all children (including PC-only kept files) are in place.
 /// Handles symlinks/junctions safely without requiring admin privileges.
+/// Drains the zstd decoder to EOF so frame checksums and trailing bytes are verified
+/// before any caller swaps files into place.
 fn unpack_fresh(
     archive: &Path,
     dest: &Path,
     preserve_mtime: bool,
     bytes_read: Arc<AtomicU64>,
-) -> Result<Vec<DeferredDirMeta>, String> {
+) -> Result<Vec<DeferredDirMeta>, UnpackError> {
     use std::path::Component;
 
     bytes_read.store(0, Ordering::Relaxed);
-    let f = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let f = std::fs::File::open(archive).map_err(|e| UnpackError::OpenFailed(e.to_string()))?;
     let counting_file = CountingReader { inner: f, counter: bytes_read };
-    let decoder = zstd::Decoder::new(counting_file).map_err(|e| e.to_string())?;
+    let decoder = zstd::Decoder::new(counting_file)
+        .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?;
     let mut tar = tar::Archive::new(decoder);
-    let entries = tar.entries().map_err(|e| e.to_string())?;
 
     let mut dir_cache: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     dir_cache.insert(dest.to_path_buf());
@@ -2356,94 +2489,140 @@ fn unpack_fresh(
     let mut copy_buf = vec![0u8; RETIRE_STREAM_BUF_BYTES];
     let mut meta_warn_count = 0usize;
 
-    for entry_res in entries {
-        let mut entry = entry_res.map_err(|e| e.to_string())?;
-        let rel = entry.path().map_err(|e| e.to_string())?.into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            return Err(format!("unsafe path in archive: {}", rel.display()));
-        }
+    {
+        let entries = tar
+            .entries()
+            .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?;
 
-        let etype = entry.header().entry_type();
-        let mtime = if preserve_mtime {
-            entry.header().mtime().unwrap_or(0)
-        } else {
-            0
-        };
-        let (ctime_raw, attrs) = read_pax_meta(&mut entry);
-        let ctime = if preserve_mtime { ctime_raw } else { 0 };
-
-        if etype.is_symlink() {
-            let target = entry
-                .link_name()
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("missing link target for '{}'", rel.display()))?
+        for entry_res in entries {
+            let mut entry =
+                entry_res.map_err(|e| UnpackError::DamagedArchive(e.to_string()))?;
+            let rel = entry
+                .path()
+                .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?
                 .into_owned();
-            let dst_link = dest.join(&rel);
-            let is_dir_target = target.is_dir() || entry.header().mode().ok() == Some(0o777);
-            recreate_link(&dst_link, &target, is_dir_target, false)?;
-        } else if etype.is_dir() {
-            let dst_dir = dest.join(&rel);
-            if dir_cache.insert(dst_dir.clone()) {
-                std::fs::create_dir_all(&win32_fs_path(&dst_dir))
-                    .map_err(|e| format!("create dir '{}': {}", rel.display(), e))?;
-            }
-            dir_meta_todo.push(DeferredDirMeta {
-                rel,
-                mtime,
-                ctime,
-                attrs,
-            });
-        } else if etype.is_file() {
-            let dst = dest.join(&rel);
-            if let Some(parent) = dst.parent() {
-                if dir_cache.insert(parent.to_path_buf()) {
-                    std::fs::create_dir_all(&win32_fs_path(parent))
-                        .map_err(|e| format!("create parent for '{}': {}", rel.display(), e))?;
-                }
-            }
-            let dst_fs = win32_fs_path(&dst);
-            let mut out_file = match std::fs::File::create(&dst_fs) {
-                Ok(f) => f,
-                Err(_) => {
-                    // In case a duplicate archive entry overwrites an earlier read-only copy.
-                    let _ = set_file_attrs(&dst, 0);
-                    std::fs::File::create(&dst_fs)
-                        .map_err(|e| format!("create '{}': {}", rel.display(), e))?
-                }
-            };
-            let expected_size = entry.size();
-            let written = copy_with_buf(&mut entry, &mut out_file, &mut copy_buf)
-                .map_err(|e| format!("write '{}': {}", rel.display(), e))?;
-            if written != expected_size {
-                return Err(format!(
-                    "truncated entry '{}': expected {} bytes, got {}",
-                    rel.display(),
-                    expected_size,
-                    written
-                ));
+            if rel.is_absolute()
+                || rel
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+            {
+                return Err(UnpackError::DamagedArchive(format!(
+                    "unsafe path in archive: {}",
+                    rel.display()
+                )));
             }
 
-            #[cfg(windows)]
-            {
-                use std::os::windows::io::AsRawHandle;
-                let raw = out_file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-                if let Err(e) = apply_file_meta_handle(raw, mtime, ctime, attrs) {
-                    meta_warn_count += 1;
-                    if meta_warn_count <= 10 {
-                        crate::synclog::write(&format!(
-                            "  [META-WARN] could not restore marks/dates for '{}': {}",
+            let etype = entry.header().entry_type();
+            let mtime = if preserve_mtime {
+                entry.header().mtime().unwrap_or(0)
+            } else {
+                0
+            };
+            let (ctime_raw, attrs) = read_pax_meta(&mut entry);
+            let ctime = if preserve_mtime { ctime_raw } else { 0 };
+
+            if etype.is_symlink() {
+                let target = entry
+                    .link_name()
+                    .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?
+                    .ok_or_else(|| {
+                        UnpackError::DamagedArchive(format!(
+                            "missing link target for '{}'",
+                            rel.display()
+                        ))
+                    })?
+                    .into_owned();
+                let dst_link = dest.join(&rel);
+                let is_dir_target = target.is_dir() || entry.header().mode().ok() == Some(0o777);
+                recreate_link(&dst_link, &target, is_dir_target, false)
+                    .map_err(UnpackError::Destination)?;
+            } else if etype.is_dir() {
+                let dst_dir = dest.join(&rel);
+                if dir_cache.insert(dst_dir.clone()) {
+                    std::fs::create_dir_all(&win32_fs_path(&dst_dir)).map_err(|e| {
+                        UnpackError::Destination(format!(
+                            "create dir '{}': {}",
                             rel.display(),
                             e
-                        ));
+                        ))
+                    })?;
+                }
+                dir_meta_todo.push(DeferredDirMeta {
+                    rel,
+                    mtime,
+                    ctime,
+                    attrs,
+                });
+            } else if etype.is_file() {
+                let dst = dest.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    if dir_cache.insert(parent.to_path_buf()) {
+                        std::fs::create_dir_all(&win32_fs_path(parent)).map_err(|e| {
+                            UnpackError::Destination(format!(
+                                "create parent for '{}': {}",
+                                rel.display(),
+                                e
+                            ))
+                        })?;
+                    }
+                }
+                let dst_fs = win32_fs_path(&dst);
+                let mut out_file = match std::fs::File::create(&dst_fs) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        // In case a duplicate archive entry overwrites an earlier read-only copy.
+                        let _ = set_file_attrs(&dst, 0);
+                        std::fs::File::create(&dst_fs).map_err(|e| {
+                            UnpackError::Destination(format!("create '{}': {}", rel.display(), e))
+                        })?
+                    }
+                };
+                let expected_size = entry.size();
+                let mut written = 0u64;
+                loop {
+                    let n = entry.read(&mut copy_buf).map_err(|e| {
+                        UnpackError::DamagedArchive(format!("read '{}': {}", rel.display(), e))
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    out_file.write_all(&copy_buf[..n]).map_err(|e| {
+                        UnpackError::Destination(format!("write '{}': {}", rel.display(), e))
+                    })?;
+                    written += n as u64;
+                }
+                if written != expected_size {
+                    return Err(UnpackError::DamagedArchive(format!(
+                        "truncated entry '{}': expected {} bytes, got {}",
+                        rel.display(),
+                        expected_size,
+                        written
+                    )));
+                }
+
+                #[cfg(windows)]
+                {
+                    use std::os::windows::io::AsRawHandle;
+                    let raw = out_file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+                    if let Err(e) = apply_file_meta_handle(raw, mtime, ctime, attrs) {
+                        meta_warn_count += 1;
+                        if meta_warn_count <= 10 {
+                            crate::synclog::write(&format!(
+                                "  [META-WARN] could not restore marks/dates for '{}': {}",
+                                rel.display(),
+                                e
+                            ));
+                        }
                     }
                 }
             }
         }
     }
+
+    // Read the zstd decoder all the way to underlying EOF so zstd verifies the frame
+    // checksum (when present) and rejects any trailing corruption before any swap.
+    let mut decoder = tar.into_inner();
+    drain_zstd_to_eof(&mut decoder).map_err(UnpackError::DamagedArchive)?;
 
     if meta_warn_count > 10 {
         crate::synclog::write(&format!(
@@ -2470,7 +2649,7 @@ fn new_staging_dir(dest: &Path) -> PathBuf {
     temp_dir
 }
 
-fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<Vec<DeferredDirMeta>, String> {
+fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<Vec<DeferredDirMeta>, UnpackError> {
     let arch_size = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
     let leaf_name = archive
         .file_name()
@@ -2505,8 +2684,10 @@ fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<Vec<DeferredDi
 
     // Unpack with a FRESH decoder per attempt — the zstd stream is consumed
     // by the first unpack and cannot be replayed.
+    // Only retry without metadata on destination errors (e.g. FAT32 pre-1980 dates);
+    // NEVER retry when the archive itself is damaged (bad checksum / corrupt stream).
     let mut unpack_result = unpack_fresh(archive, temp_dir, true, bytes_read.clone());
-    if unpack_result.is_err() {
+    if matches!(unpack_result, Err(UnpackError::Destination(_))) {
         // LEGACY-ARCHIVE FALLBACK: pre-v1.7 archives carry mtime=0 (1970)
         // which FAT32 rejects (pre-1980 impossible). Retry WITHOUT metadata —
         // content is what matters; a failed restore is worse than lost dates.
@@ -2523,7 +2704,14 @@ fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<Vec<DeferredDi
 
     let dir_meta = match unpack_result {
         Ok(dm) => dm,
-        Err(e) => return Err(format!("extract failed: {}", e)),
+        Err(UnpackError::DamagedArchive(tech)) => {
+            crate::synclog::write(&format!(
+                "  [DECOMPRESS] DAMAGED ARCHIVE {} — {}",
+                leaf_name, tech
+            ));
+            return Err(UnpackError::DamagedArchive(tech));
+        }
+        Err(e) => return Err(e),
     };
     let ec = std::fs::read_dir(temp_dir).map(|d| d.count()).unwrap_or(0);
     crate::synclog::write(&format!(
@@ -2533,8 +2721,9 @@ fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<Vec<DeferredDi
     Ok(dir_meta)
 }
 
-/// Pure archive unpack into `dest` (used by Preview and unit unpack tests).
+/// Pure archive unpack into `dest` (used by unit unpack tests).
 /// Every real customer restore goes through `restore_payload_safe` (one swap path only).
+#[cfg(test)]
 pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
     if let Err(e) = std::fs::create_dir_all(dest) {
         return (false, format!("cannot create destination: {}", e));
@@ -2544,7 +2733,37 @@ pub fn decompress_archive(archive: &Path, dest: &Path) -> (bool, String) {
             apply_deferred_dir_meta(dest, &dir_meta);
             (true, String::new())
         }
-        Err(e) => (false, e),
+        Err(e) => {
+            remove_tree_readonly_safe(dest);
+            (false, format!("extract failed: {}", e.detail()))
+        }
+    }
+}
+
+/// Extract a snapshot archive for Preview (Explorer fallback): removes `dest` on any
+/// failure so no temporary folder stays, and returns the exact customer-facing message
+/// when the archive is damaged.
+pub fn extract_archive_for_preview(
+    archive: &Path,
+    dest: &Path,
+    source: &str,
+    snapshot_dir: &Path,
+) -> Result<(), String> {
+    remove_tree_readonly_safe(dest);
+    std::fs::create_dir_all(dest).map_err(|e| format!("cannot create preview folder: {}", e))?;
+    match unpack_into_staging(archive, dest) {
+        Ok(dir_meta) => {
+            apply_deferred_dir_meta(dest, &dir_meta);
+            Ok(())
+        }
+        Err(UnpackError::DamagedArchive(_)) => {
+            remove_tree_readonly_safe(dest);
+            Err(damaged_backup_message(source, Some(snapshot_dir)))
+        }
+        Err(e) => {
+            remove_tree_readonly_safe(dest);
+            Err(format!("Preview failed: {}", e.detail()))
+        }
     }
 }
 
@@ -2649,10 +2868,11 @@ fn compute_manifest_smart(
                 Some(h) => (FileMeta { p: key, s: f.size, h, m: f.mtime }, None),
                 None => (
                     FileMeta { p: key, s: f.size, h: 0, m: f.mtime },
-                    Some(SkippedFile {
-                        rel_path: f.rel.to_string_lossy().to_string(),
-                        size: f.size_known.then_some(f.size),
-                    }),
+                    Some(SkippedFile::from_path(
+                        f.rel.to_string_lossy().to_string(),
+                        &f.path,
+                        f.size_known.then_some(f.size),
+                    )),
                 ),
             }
         })
@@ -3607,11 +3827,7 @@ pub fn sync_pair_to_cloud_detailed(
         }
 
         let size_mb = current_size as f64 / 1_048_576.0;
-        let non_empty_skipped: Vec<String> = skipped
-            .iter()
-            .filter(|s| !s.is_empty_file())
-            .map(|s| s.rel_path.clone())
-            .collect();
+        let non_empty_skipped = problem_skipped_names(&skipped);
         let msg = if !non_empty_skipped.is_empty() || !unreadable_entries.is_empty() {
             let what = format_incomplete_list(&non_empty_skipped, &unreadable_entries);
             if snapshotted {
@@ -3639,11 +3855,7 @@ pub fn sync_pair_to_cloud_detailed(
         };
     }
 
-    let non_empty_unchanged: Vec<String> = unchanged_unreadable
-        .iter()
-        .filter(|s| !s.is_empty_file())
-        .map(|s| s.rel_path.clone())
-        .collect();
+    let non_empty_unchanged = problem_skipped_names(&unchanged_unreadable);
     if !non_empty_unchanged.is_empty() || !unreadable_entries.is_empty() {
         let what = format_incomplete_list(&non_empty_unchanged, &unreadable_entries);
         return SyncPairOutcome {
@@ -3727,7 +3939,11 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
                 .map(|_| header == [0x28, 0xb5, 0x2f, 0xfd])
                 .unwrap_or(false);
             if !valid_zstd {
-                failures.push((path.clone(), "backup archive is corrupt or incomplete".into()));
+                crate::synclog::write(&format!(
+                    "  [DECOMPRESS] DAMAGED ARCHIVE {} — invalid zstd magic header",
+                    backup.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                ));
+                failures.push((path.clone(), damaged_backup_message(path, None)));
                 continue;
             }
         }
@@ -4366,107 +4582,125 @@ fn retire_dest_bak_inner(
                 stats.archives_opened += 1;
 
                 let mut tar = tar::Archive::new(dec);
-                let Ok(entries) = tar.entries() else {
-                    continue;
-                };
-
-                for entry_res in entries.flatten() {
-                    if remaining_open == 0 {
-                        break 'archives;
-                    }
-                    let mut entry = entry_res;
-                    let Ok(rel) = entry.path().map(|p| p.into_owned()) else {
+                let mut matched_in_archive: Vec<usize> = Vec::new();
+                let mut archive_ok = true;
+                {
+                    let Ok(entries) = tar.entries() else {
                         continue;
                     };
-                    let key = norm_rel_key(&rel);
-                    let Some(indices) = open_by_key.get(&key) else {
-                        continue;
-                    };
-                    if !indices.iter().any(|&i| !pending[i].proven) {
-                        continue;
-                    }
 
-                    let etype = entry.header().entry_type();
-                    if etype.is_symlink() {
-                        if let Ok(Some(tgt)) = entry.link_name() {
-                            for &idx in indices {
-                                if pending[idx].proven {
-                                    continue;
-                                }
-                                if let PendingBakKind::Link { ref target } = pending[idx].kind {
-                                    if target.as_path() == tgt.as_ref() {
-                                        pending[idx].proven = true;
-                                        remaining_open -= 1;
+                    for entry_res in entries {
+                        let Ok(mut entry) = entry_res else {
+                            archive_ok = false;
+                            break;
+                        };
+                        let Ok(rel) = entry.path().map(|p| p.into_owned()) else {
+                            continue;
+                        };
+                        let key = norm_rel_key(&rel);
+                        let Some(indices) = open_by_key.get(&key) else {
+                            continue;
+                        };
+                        if !indices.iter().any(|&i| !pending[i].proven && !matched_in_archive.contains(&i)) {
+                            continue;
+                        }
+
+                        let etype = entry.header().entry_type();
+                        if etype.is_symlink() {
+                            if let Ok(Some(tgt)) = entry.link_name() {
+                                for &idx in indices {
+                                    if pending[idx].proven || matched_in_archive.contains(&idx) {
+                                        continue;
+                                    }
+                                    if let PendingBakKind::Link { ref target } = pending[idx].kind {
+                                        if target.as_path() == tgt.as_ref() {
+                                            matched_in_archive.push(idx);
+                                        }
                                     }
                                 }
                             }
-                        }
-                    } else if etype.is_file() {
-                        let Ok(entry_size) = entry.header().size() else {
-                            continue;
-                        };
-                        let any_size_match = indices.iter().any(|&idx| {
-                            !pending[idx].proven
-                                && matches!(
-                                    pending[idx].kind,
-                                    PendingBakKind::File { size, .. } if size == entry_size
-                                )
-                        });
-                        if !any_size_match {
-                            continue;
-                        }
-
-                        stats.entries_hashed += 1;
-
-                        let Ok((actual_size, archive_hash)) =
-                            stream_size_and_sha256(&mut entry, &mut stream_buf, &mut stats)
-                        else {
-                            continue;
-                        };
-                        if actual_size != entry_size {
-                            continue;
-                        }
-
-                        for &idx in indices {
-                            let item = &mut pending[idx];
-                            if item.proven {
+                        } else if etype.is_file() {
+                            let Ok(entry_size) = entry.header().size() else {
+                                continue;
+                            };
+                            let any_size_match = indices.iter().any(|&idx| {
+                                !pending[idx].proven
+                                    && !matched_in_archive.contains(&idx)
+                                    && matches!(
+                                        pending[idx].kind,
+                                        PendingBakKind::File { size, .. } if size == entry_size
+                                    )
+                            });
+                            if !any_size_match {
                                 continue;
                             }
-                            let bak_hash = match item.kind {
-                                PendingBakKind::File { size, ref mut sha256 }
-                                    if size == actual_size =>
-                                {
-                                    if let Some(h) = *sha256 {
-                                        h
-                                    } else {
-                                        let mut f = std::fs::File::open(&item.entry.abs)
-                                            .map_err(|e| {
-                                                format!(
-                                                    "open bak file '{}': {}",
-                                                    item.entry.rel.display(),
-                                                    e
-                                                )
-                                            })?;
-                                        let (bak_len, h) =
-                                            stream_size_and_sha256(&mut f, &mut stream_buf, &mut stats)
+
+                            stats.entries_hashed += 1;
+
+                            let Ok((actual_size, archive_hash)) =
+                                stream_size_and_sha256(&mut entry, &mut stream_buf, &mut stats)
+                            else {
+                                archive_ok = false;
+                                break;
+                            };
+                            if actual_size != entry_size {
+                                archive_ok = false;
+                                break;
+                            }
+
+                            for &idx in indices {
+                                let item = &mut pending[idx];
+                                if item.proven || matched_in_archive.contains(&idx) {
+                                    continue;
+                                }
+                                let bak_hash = match item.kind {
+                                    PendingBakKind::File { size, ref mut sha256 }
+                                        if size == actual_size =>
+                                    {
+                                        if let Some(h) = *sha256 {
+                                            h
+                                        } else {
+                                            let mut f = std::fs::File::open(&item.entry.abs)
                                                 .map_err(|e| {
                                                     format!(
-                                                        "read bak file '{}': {}",
+                                                        "open bak file '{}': {}",
                                                         item.entry.rel.display(),
                                                         e
                                                     )
                                                 })?;
-                                        if bak_len != size {
-                                            continue;
+                                            let (bak_len, h) =
+                                                stream_size_and_sha256(&mut f, &mut stream_buf, &mut stats)
+                                                    .map_err(|e| {
+                                                        format!(
+                                                            "read bak file '{}': {}",
+                                                            item.entry.rel.display(),
+                                                            e
+                                                        )
+                                                    })?;
+                                            if bak_len != size {
+                                                continue;
+                                            }
+                                            *sha256 = Some(h);
+                                            h
                                         }
-                                        *sha256 = Some(h);
-                                        h
                                     }
+                                    _ => continue,
+                                };
+                                if bak_hash == archive_hash {
+                                    matched_in_archive.push(idx);
                                 }
-                                _ => continue,
-                            };
-                            if bak_hash == archive_hash {
-                                item.proven = true;
+                            }
+                        }
+                    }
+                }
+                // Only trust matches from a Before-restore archive after its zstd checksum
+                // verifies cleanly to EOF; a damaged archive must never cause `bak` deletion.
+                if archive_ok && !matched_in_archive.is_empty() {
+                    let mut dec = tar.into_inner();
+                    if drain_zstd_to_eof(&mut dec).is_ok() {
+                        for idx in matched_in_archive {
+                            if !pending[idx].proven {
+                                pending[idx].proven = true;
                                 remaining_open -= 1;
                             }
                         }
@@ -4605,7 +4839,9 @@ fn save_before_restore(
     let pack_res: Result<usize, String> = (|| {
         let f = std::fs::File::create(&arch_path)
             .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
-        let enc = zstd::Encoder::new(f, 3)
+        let mut enc = zstd::Encoder::new(f, 3)
+            .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
+        enc.include_checksum(true)
             .map_err(|e| crate::ops::format_save_before_restore_err(&e))?;
         let mut builder = tar::Builder::new(enc);
         let mut file_count = 0usize;
@@ -4743,6 +4979,7 @@ fn restore_payload_safe(
     source: &str,
     payload: RestorePayload<'_>,
     policy: RestorePolicy,
+    exclude_version_dir: Option<&Path>,
 ) -> RestoreDetails {
     let dest = Path::new(source);
     let fail = |msg: String| RestoreDetails {
@@ -4775,7 +5012,12 @@ fn restore_payload_safe(
     // Step 2: stage backup into hidden dir on the same volume as `dest`.
     let temp_dir = new_staging_dir(dest);
     let mut dir_meta = match match payload {
-        RestorePayload::Archive(arch) => unpack_into_staging(arch, &temp_dir),
+        RestorePayload::Archive(arch) => unpack_into_staging(arch, &temp_dir).map_err(|e| match e {
+            UnpackError::DamagedArchive(_) => damaged_backup_message(source, exclude_version_dir),
+            UnpackError::OpenFailed(s) | UnpackError::Destination(s) => {
+                format!("extract failed: {}", s)
+            }
+        }),
         RestorePayload::RawDir(raw) => stage_raw_dir(raw, &temp_dir),
     } {
         Ok(dm) => dm,
@@ -5169,9 +5411,9 @@ pub fn restore_pair_from_cloud_detailed(source: &str) -> RestoreDetails {
 
     // Try .tar.zst first (new format), else fallback to old raw folder format.
     let det = if backup_7z.exists() {
-        restore_payload_safe(source, RestorePayload::Archive(&backup_7z), policy)
+        restore_payload_safe(source, RestorePayload::Archive(&backup_7z), policy, None)
     } else if let Some(old_backup) = config::legacy_raw_folder(source) {
-        restore_payload_safe(source, RestorePayload::RawDir(&old_backup), policy)
+        restore_payload_safe(source, RestorePayload::RawDir(&old_backup), policy, None)
     } else {
         return fail("backup missing".into());
     };
@@ -5269,11 +5511,21 @@ pub fn restore_snapshot_detailed(snapshot_dir: &Path, source: &str) -> RestoreDe
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().map(|e| e == "zst").unwrap_or(false) {
-                return restore_payload_safe(source, RestorePayload::Archive(&path), policy);
+                return restore_payload_safe(
+                    source,
+                    RestorePayload::Archive(&path),
+                    policy,
+                    Some(snapshot_dir),
+                );
             }
         }
     }
-    restore_payload_safe(source, RestorePayload::RawDir(snapshot_dir), policy)
+    restore_payload_safe(
+        source,
+        RestorePayload::RawDir(snapshot_dir),
+        policy,
+        Some(snapshot_dir),
+    )
 }
 
 #[cfg(test)]

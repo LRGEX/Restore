@@ -1210,6 +1210,7 @@ Test 'A restore names the program that has the folder open' {
         Need-Same $changed (Get-Files $folder) 'the files after the refused restore in the window'
         Press 'OK'
 
+        # The program is closed: the same restore works.
         Stop-Process -Id $program.Id -Force; $program.WaitForExit()
         Press 'Restore Now'
         Wait-For { Find-Text 'Restore Complete' } 'The restore did not work after the program was closed' 60 | Out-Null
@@ -1219,6 +1220,85 @@ Test 'A restore names the program that has the folder open' {
         if ($program -and -not $program.HasExited) { Stop-Process -Id $program.Id -Force; $program.WaitForExit() }
         Good remove $folder --delete-backup --yes | Out-Null
         Remove-Item $folder -Recurse -Force
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+}
+
+Test 'A damaged backup is refused in lr and in the window, without changing anything' {
+    $before = Get-Protected
+    $folder = "$data\DamagedBackupTest"
+    try {
+        New-Item -ItemType Directory $folder -Force | Out-Null
+        New-RandomFile "$folder\payload.bin" 300KB
+        Set-Content "$folder\note.txt" 'v1-backup' -NoNewline
+        Good add $folder | Out-Null
+
+        $backupFile = Get-ChildItem -LiteralPath "$cloud\backup" -Recurse -Filter 'DamagedBackupTest_*.tar.zst' -File | Select-Object -First 1
+        Need ($null -ne $backupFile) 'Backup archive for DamagedBackupTest not found'
+        $goodBytes = [IO.File]::ReadAllBytes($backupFile.FullName)
+
+        # Modify local folder so we can prove byte-for-byte that nothing changed on failure.
+        Set-Content "$folder\note.txt" 'local-customer-edit' -NoNewline
+        Set-Content "$folder\pc_only.txt" 'keep-untouched' -NoNewline
+        $localBefore = Get-Files $folder
+
+        # Flip 40 bytes in the middle of the .tar.zst archive (exact CLI repro).
+        $badBytes = [byte[]]$goodBytes.Clone()
+        $mid = [int]($badBytes.Length / 2)
+        for ($i = $mid; $i -lt ($mid + 40); $i++) { $badBytes[$i] = $badBytes[$i] -bxor 0xFF }
+        [IO.File]::WriteAllBytes($backupFile.FullName, $badBytes)
+
+        # 1. No older version yet: lr restore refuses, exit 1, omits "Try an older version."
+        $r1 = Lr-Run restore $folder --yes
+        Need ($r1.Code -eq 1) "Expected exit 1 on damaged backup, got $($r1.Code): $($r1.Short)"
+        Need ($r1.Text -like '*This backup is damaged. Nothing was changed.*') "Unexpected lr message: $($r1.Short)"
+        Need ($r1.Text -notlike '*Try an older version.*') "Must not suggest older version when none exists: $($r1.Short)"
+        Need-Same $localBefore (Get-Files $folder) 'local files after refused lr restore (no older version)'
+        Need (@(Get-ChildItem -LiteralPath $data -Force -Filter '.lrgex_restore_*' -ErrorAction SilentlyContinue).Count -eq 0) 'Temp restore folder stayed behind'
+
+        # 2. Give it a real older version (restore good backup -> sync v2 -> corrupt live backup).
+        [IO.File]::WriteAllBytes($backupFile.FullName, $goodBytes)
+        Start-Sleep -Milliseconds 1100
+        New-RandomFile "$folder\payload.bin" 300KB
+        Good sync $folder | Out-Null
+        $v2Bytes = [IO.File]::ReadAllBytes($backupFile.FullName)
+        $badV2 = [byte[]]$v2Bytes.Clone()
+        $mid2 = [int]($badV2.Length / 2)
+        for ($i = $mid2; $i -lt ($mid2 + 40); $i++) { $badV2[$i] = $badV2[$i] -bxor 0xFF }
+        [IO.File]::WriteAllBytes($backupFile.FullName, $badV2)
+
+        Set-Content "$folder\note.txt" 'local-customer-edit-2' -NoNewline
+        $localBefore2 = Get-Files $folder
+        $versionsBefore = @((Json versions $folder).versions).Count
+        Need ($versionsBefore -ge 1) 'Expected at least 1 older version'
+
+        $expectedMsg = 'This backup is damaged. Nothing was changed. Try an older version.'
+
+        # 2a. lr restore with older version present: exit 1 + exact message + nothing changed.
+        $r2 = Lr-Run restore $folder --yes
+        Need ($r2.Code -eq 1) "Expected exit 1 with older version, got $($r2.Code): $($r2.Short)"
+        Need ($r2.Text -like "*$expectedMsg*") "Unexpected lr message with older version: $($r2.Short)"
+        Need-Same $localBefore2 (Get-Files $folder) 'local files after refused lr restore (with older version)'
+        Need (@((Json versions $folder).versions).Count -eq $versionsBefore) 'Versions changed after refused lr restore'
+        Need (@(Get-ChildItem -LiteralPath $data -Force -Filter '.lrgex_restore_*' -ErrorAction SilentlyContinue).Count -eq 0) 'Temp restore folder stayed behind after lr'
+
+        # 2b. Window Restore Now: shows Restore Failed + exact message + nothing changed.
+        Open-Window
+        Scroll-ListDown
+        Select-Row 'DamagedBackupTest' $folder
+        Press 'Restore Now'
+        Wait-For { Find-Text 'Restore Failed' } 'Window did not show Restore Failed for damaged backup' 60 | Out-Null
+        Wait-For { @(Get-Shown | Where-Object Name -like "*$expectedMsg*")[-1] } 'Window did not show damaged backup message' 15 | Out-Null
+        Press 'OK'
+        Need-Same $localBefore2 (Get-Files $folder) 'local files after refused window restore'
+        Need (@((Json versions $folder).versions).Count -eq $versionsBefore) 'Versions changed after refused window restore'
+        Need (@(Get-ChildItem -LiteralPath $data -Force -Filter '.lrgex_restore_*' -ErrorAction SilentlyContinue).Count -eq 0) 'Temp restore folder stayed behind after window'
+
+        "lr and the window both refused the damaged backup cleanly ($expectedMsg)"
+    } finally {
+        Close-Window
+        Lr-Run remove $folder --delete-backup --yes | Out-Null
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
     }
     Need ((Get-Protected) -eq $before) 'The list is different afterwards'
 }
