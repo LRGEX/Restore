@@ -16,6 +16,7 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point p);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int how);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint what, IntPtr a, IntPtr b);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -218,7 +219,8 @@ function Write-Box([string]$text) {
 function Write-Keys([string]$text) {
     [Windows.Forms.SendKeys]::SendWait('^a{DEL}')
     [Windows.Forms.SendKeys]::SendWait(($text -replace '[+^%~(){}\[\]]', '{$0}'))
-    Start-Sleep -Milliseconds 500
+    [Windows.Forms.SendKeys]::Flush()
+    Start-Sleep -Milliseconds 150
 }
 
 # ==================== QUESTIONS AND FILE WINDOWS OF WINDOWS ====================
@@ -254,18 +256,33 @@ function Press-Part($part) {
 # Chooses a file or folder in the normal window of Windows.
 function Choose-Path([string]$title, [string]$path) {
     $question = Wait-ForDialog $title
-    Start-Sleep 2    # Windows fills the window and writes its own proposal first
-    # The only box for a name. The search box and the address are of another kind
+    # Wait for the name edit box to exist and settle, then type until the box actually holds $path
+    # (Windows sometimes overwrites the edit box once right after opening the dialog).
     $box = Wait-For { [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Edit' -and $_.Id -in 1001, 1148, 1152 } | Select-Object -First 1 } "'$title' has no box for the name, only: $(([Win]::Parts($question.Handle) | ForEach-Object { "$($_.Kind) $($_.Id)" }) -join ', ')"
-    Press-Part $box
-    Write-Keys $path
-    $button = [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Button' -and $_.Id -eq 1 } | Select-Object -First 1
+    $typed = $false
+    for ($try = 0; $try -lt 6 -and -not $typed; $try++) {
+        Press-Part $box
+        Write-Keys $path
+        $cur = [Win]::Parts($question.Handle) | Where-Object { $_.Handle -eq $box.Handle } | Select-Object -First 1
+        if ($cur -and $cur.Text -eq $path) { $typed = $true; break }
+        Start-Sleep -Milliseconds 300
+    }
+    Need $typed "Could not enter '$path' into '$title' dialog edit box"
+    $button = Wait-For { [Win]::Parts($question.Handle) | Where-Object { $_.Kind -eq 'Button' -and $_.Id -eq 1 } | Select-Object -First 1 } "'$title' has no confirm button"
     if ($box.Id -ne 1152) { Press-DialogButton $question $button; return }
-    # In the window for a folder, Enter only opens the folder, then the button chooses it
+    # In the folder dialog, Enter navigates into the folder and updates/clears box 1152, then the button confirms it.
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
-    Start-Sleep 2
-    Press-Part $button
-    Wait-For { -not [Win]::IsWindow($question.Handle) } "'$title' stays open" | Out-Null
+    [Windows.Forms.SendKeys]::Flush()
+    $navClock = [Diagnostics.Stopwatch]::StartNew()
+    while ($navClock.Elapsed.TotalSeconds -lt 5 -and [Win]::IsWindow($question.Handle)) {
+        $cur = [Win]::Parts($question.Handle) | Where-Object { $_.Handle -eq $box.Handle } | Select-Object -First 1
+        if (-not $cur -or $cur.Text -ne $path) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ([Win]::IsWindow($question.Handle)) {
+        Press-Part $button
+        Wait-For { -not [Win]::IsWindow($question.Handle) } "'$title' stays open" | Out-Null
+    }
 }
 
 # ==================== PICTURES ====================
