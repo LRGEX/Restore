@@ -2047,7 +2047,7 @@ pub fn volume_guid(letter_root: &str) -> Option<String> {
 pub fn volume_guid(_letter_root: &str) -> Option<String> { None }
 
 /// "E:" from "E:\anything" (drive-letter paths only).
-fn drive_letter(path: &str) -> Option<String> {
+pub(crate) fn drive_letter(path: &str) -> Option<String> {
     let b = path.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         Some(path[..2].to_string())
@@ -2057,8 +2057,8 @@ fn drive_letter(path: &str) -> Option<String> {
 }
 
 /// Active Windows system drive letter (e.g. `"C:"`) from `%SystemDrive%`.
-/// Shared by user-name healing and drive-letter healing — never hardcoded.
-fn system_drive() -> String {
+/// Shared by user-name healing, drive-letter healing, and Find Game Saves — never hardcoded.
+pub(crate) fn system_drive() -> String {
     #[cfg(test)]
     if let Some(d) = TEST_SYSTEM_DRIVE.with(|cell| cell.borrow().clone()) {
         if let Some(letter) = drive_letter(d.trim()) {

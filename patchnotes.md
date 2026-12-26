@@ -14,6 +14,7 @@
 - It also searches AppData, all of Documents, ProgramData, and the folders of Epic, GOG and Ubisoft games, and finds every save folder of a game
 - Shows the size of each folder. No limit of 20 results
 - When only one sign says that it is a game, it is shown as "Maybe a game" and is not selected
+- Saves already inside a cloud drive or beside your backup folder on another drive are shown at the bottom and left unticked by default, so you do not back them up twice
 - Game Pass, Microsoft Store and GOG Galaxy saves are not offered, the store keeps them itself. Folders you already protect stay protected
 - The green game circle in the main window also knows the games list, so game folders you added by hand are recognized too
 

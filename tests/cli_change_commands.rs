@@ -414,6 +414,77 @@ fn test_scan_shows_size_and_add_leaves_out_what_is_not_sure() {
 }
 
 #[test]
+fn test_scan_marks_other_drive_saves_at_bottom_and_add_skips_them() {
+    let _shared = GLOBAL_LOCK_COORD.read().unwrap_or_else(|e| e.into_inner());
+    let env = TempCliEnv::new("scan_other_drive", false);
+    // Put the backup folder inside fake_profile\Documents\LRGEX-Restore and tell the child
+    // process that Windows lives on Z:, so fake_profile\Documents (on C:/temp drive) is
+    // beside the backup folder on a non-Windows drive, while AppData is outside that parent.
+    let home = env.fake_profile.join("Documents").join("LRGEX-Restore");
+    std::fs::create_dir_all(home.join(".lrgex")).unwrap();
+    std::fs::write(home.join(".lrgex").join("home"), "").unwrap();
+
+    let save = |folder: &[&str], file: &str| {
+        let dir = folder.iter().fold(env.fake_profile.clone(), |p, name| p.join(name));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), vec![b'x'; 1024]).unwrap();
+        dir.to_string_lossy().to_string()
+    };
+    let local_game = save(&["AppData", "Local", "LocalHero", "Saved", "SaveGames"], "slot.sav");
+    let maybe_local = save(&["AppData", "Roaming", "Tool", "MyToolSaves"], "a.x");
+    let other_drive_game = save(&["Documents", "My Games", "AlphaOtherDrive"], "slot.sav");
+
+    let run = |args: &[&str]| {
+        Command::new(BIN)
+            .args(args)
+            .env("LRGEX_RESTORE_HOME", &home)
+            .env("LRGEX_TEST_SCAN_PROFILE", &env.fake_profile)
+            .env("SystemDrive", "Z:")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn LRGEXRestore.exe")
+    };
+
+    // JSON: sure stays true, skip_reason is added, and other-drive save sits at the bottom
+    let out = run(&["scan", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "err={}", stderr_utf8(&out));
+    let j = parse_single_json(&out);
+    assert_eq!(j["count"], 3, "{j}");
+    assert_eq!(j["found"][0]["protect_path"], local_game);
+    assert_eq!(j["found"][0]["sure"], true);
+    assert!(j["found"][0]["skip_reason"].is_null());
+    assert_eq!(j["found"][1]["protect_path"], maybe_local);
+    assert_eq!(j["found"][1]["sure"], false);
+    assert!(j["found"][1]["skip_reason"].is_null());
+    assert_eq!(j["found"][2]["protect_path"], other_drive_game);
+    assert_eq!(j["found"][2]["sure"], true);
+    assert_eq!(j["found"][2]["skip_reason"], "Not on your Windows drive");
+
+    // Plain text: note appears at the end of the item line
+    let text = stdout_utf8(&run(&["scan"]));
+    let other_line = text
+        .lines()
+        .find(|l| l.contains("AlphaOtherDrive"))
+        .expect("AlphaOtherDrive line missing");
+    assert!(
+        other_line.ends_with("Not on your Windows drive"),
+        "expected note at end of line, got: {other_line:?}"
+    );
+
+    // lr scan --add --yes adds ONLY LocalHero and skips both MyToolSaves and AlphaOtherDrive
+    let out = run(&["scan", "--add", "--yes"]);
+    assert_eq!(out.status.code(), Some(0), "err={}", stderr_utf8(&out));
+    let add_out = stdout_utf8(&out);
+    assert!(add_out.contains("2 not selected by default will not be added"), "out={add_out}");
+    let cfg = std::fs::read_to_string(home.join(".lrgex").join("junction-config.json")).unwrap();
+    assert!(cfg.contains("LocalHero"), "LocalHero must be added");
+    assert!(!cfg.contains("MyToolSaves"), "MyToolSaves must not be added");
+    assert!(!cfg.contains("AlphaOtherDrive"), "AlphaOtherDrive must not be added");
+}
+
+#[test]
 fn test_not_initialized_exits_3_for_all_change_commands_and_creates_no_files() {
     let env = TempCliEnv::new("not_init_5a", false);
     let src = env.sources.join("SomeFolder");

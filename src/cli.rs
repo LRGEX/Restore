@@ -714,7 +714,7 @@ const HELP_COMMANDS: &[HelpSpec] = &[
         ],
         warning: None,
         good_to_know: Some(
-            "\"Maybe a game\" means that only one sign was found. --add leaves these\nout, add them with 'lr add <path>' if you want them. Saves inside a folder\nof a game store (Steam, Ubisoft, GOG Galaxy, Game Pass) are not shown,\nthe store keeps them.",
+            "\"Maybe a game\" means only one sign was found. Saves already in your\ncloud drive or beside your backup folder on another drive are shown at\nthe bottom and left out by --add too; add any of them with 'lr add <path>'.\nSaves kept by a game store (Steam, Ubisoft, GOG Galaxy, Game Pass) are not\nshown.",
         ),
         uses_target: false,
         examples: &["lr scan", "lr scan --add --yes"],
@@ -2822,7 +2822,8 @@ fn found_saves_text(found: &[ops::FoundSaveInfo]) -> String {
     );
     for f in found {
         let size = f.size_bytes.map(|b| format!(", {}", ops::format_bytes(b))).unwrap_or_default();
-        out.push_str(&format!("  {}  [{}{}]\n    {}\n", f.name, f.reason, size, f.protect_path));
+        let note = f.skip_reason.as_deref().map(|s| format!("  {}", s)).unwrap_or_default();
+        out.push_str(&format!("  {}  [{}{}]{}\n    {}\n", f.name, f.reason, size, note, f.protect_path));
     }
     out
 }
@@ -3080,9 +3081,9 @@ fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
         Ok(f) => f,
         Err(msg) => return emit_error(&msg, EXIT_ERR, json),
     };
-    // The window does not select the unsure ones either
-    let sure: Vec<&ops::FoundSaveInfo> = found.iter().filter(|f| f.sure).collect();
-    let not_added_count = found.len() - sure.len();
+    // Same rule as the window: leave out unsure saves and saves already in a cloud drive or on another drive
+    let to_add: Vec<&ops::FoundSaveInfo> = found.iter().filter(|f| f.default_selected()).collect();
+    let not_added_count = found.len() - to_add.len();
 
     // Section 6: show the found list first before asking.
     if !json {
@@ -3092,14 +3093,25 @@ fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
             found_saves_text(&found)
         };
         if not_added_count > 0 {
-            preview.push_str(&format!(
-                "{} marked \"Maybe a game\" will not be added. To add one: lr add \"<path>\"\n",
-                not_added_count
-            ));
+            let only_maybe = found
+                .iter()
+                .filter(|f| !f.default_selected())
+                .all(|f| f.skip_reason.is_none());
+            if only_maybe {
+                preview.push_str(&format!(
+                    "{} marked \"Maybe a game\" will not be added. To add one: lr add \"<path>\"\n",
+                    not_added_count
+                ));
+            } else {
+                preview.push_str(&format!(
+                    "{} not selected by default will not be added. To add one: lr add \"<path>\"\n",
+                    not_added_count
+                ));
+            }
         }
         write_stdout(&preview);
     }
-    if sure.is_empty() {
+    if to_add.is_empty() {
         if json {
             emit_json(&JsonScanAdd {
                 count: found.len(),
@@ -3117,8 +3129,8 @@ fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
     if let Err(code) = require_confirmation(
         &format!(
             "Add and back up {} game save {}?",
-            sure.len(),
-            if sure.len() == 1 { "folder" } else { "folders" }
+            to_add.len(),
+            if to_add.len() == 1 { "folder" } else { "folders" }
         ),
         "add scanned game save folders",
         yes,
@@ -3128,11 +3140,11 @@ fn cmd_scan_add(yes: bool, json: bool, quiet: bool) -> i32 {
     }
 
     let progress = ProgressPrinter::start(quiet, json);
-    let mut results = Vec::with_capacity(sure.len());
+    let mut results = Vec::with_capacity(to_add.len());
     let mut added_count = 0usize;
     let mut fail_count = 0usize;
 
-    for f in sure {
+    for f in to_add {
         match ops::add_folder(&f.protect_path, true, true, true) {
             Ok(r) if r.sync_ok => {
                 added_count += 1;

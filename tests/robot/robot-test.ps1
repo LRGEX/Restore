@@ -589,7 +589,7 @@ Test 'A Windows-drive folder stays on C: even when the old Windows disk is plugg
     $oldFolder = "${letter}:\$rel"
     $before = Get-Protected
 
-    $create = "create vdisk file=`"$disk`" maximum=30`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
+    $create = "create vdisk file=`"$disk`" maximum=80`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
     Set-Content $script $create
     diskpart /s $script | Out-Null
     Need ($LASTEXITCODE -eq 0) 'The old disk VHD could not be created'
@@ -1183,6 +1183,156 @@ Test 'Tools: every line of the menu' {
         Need ((Get-Protected) -eq $before) 'The list is different afterwards'
         'every line did what it says'
     } finally { Close-Window }
+}
+
+Test 'Find Game Saves puts other-drive saves at the bottom, unticked, with no text cut off' {
+    $used = @((Get-PSDrive -PSProvider FileSystem).Name)
+    $letter = @('G','H','I','J','K','L','M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z') |
+        Where-Object { $_ -notin $used } | Select-Object -First 1
+    Need ($null -ne $letter) 'No free drive letter for the other-drive scan VHD'
+    $disk = "$work\scan-other-drive.vhd"
+    $script = "$work\scan-other-drive.txt"
+    $epicDir = "$env:ProgramData\Epic\EpicGamesLauncher\Data\Manifests"
+    $epicItem = "$epicDir\lrgex-robot-other-drive.item"
+    $longGameName = 'A Very Long Robot Game Title For Testing No Text Cutoff'
+    $before = Get-Protected
+
+    $create = "create vdisk file=`"$disk`" maximum=80`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
+    Set-Content $script $create
+    diskpart /s $script | Out-Null
+    Need ($LASTEXITCODE -eq 0) 'The other-drive scan VHD could not be created'
+
+    try {
+        $vhdParent = "${letter}:\CloudBox"
+        $vhdHome = "$vhdParent\LRGEX-Restore"
+        $otherGameRoot = "$vhdParent\$longGameName"
+        $otherGameSave = "$otherGameRoot\Saves"
+        New-Item -ItemType Directory $vhdHome, $otherGameSave, $epicDir -Force | Out-Null
+        New-RandomFile "$otherGameSave\slot1.sav" 1KB
+        Set-Content $epicItem (@{ InstallLocation = $otherGameRoot } | ConvertTo-Json -Compress) -Encoding utf8NoBOM
+
+        Good init $vhdHome --direct --yes | Out-Null
+
+        # 1. CLI scan: normal C: save first (skip_reason = null), other-drive save at bottom (Not on your Windows drive)
+        $found = @((Json scan).found)
+        Need ($found.Count -ge 2) "Expected at least 2 found saves, got $($found.Count)"
+        $normalHit = @($found | Where-Object name -eq 'RobotGame')
+        Need ($normalHit.Count -eq 1 -and $normalHit[0].sure -eq $true -and $null -eq $normalHit[0].skip_reason) "RobotGame should be sure and normal: $($normalHit | ConvertTo-Json -Compress)"
+        $last = $found[-1]
+        Need ($last.name -eq $longGameName -and $last.sure -eq $true -and $last.skip_reason -eq 'Not on your Windows drive') "Other-drive save was not at the bottom with its note: $($last | ConvertTo-Json -Compress)"
+
+        $scanText = (Good scan).Out
+        $otherLine = @($scanText -split "`r?`n" | Where-Object { $_ -like "*$longGameName*" })[0]
+        Need ($otherLine -like '*Not on your Windows drive') "lr scan line did not end with the note: $otherLine"
+
+        # 2. GUI window: RobotGame is above the other-drive save, note is visible and not cut off,
+        #    and clicking Add Selected adds RobotGame but NOT the other-drive save.
+        $script:app = Start-Process "$vhdHome\$exeName" -PassThru
+        Use-OpenWindow
+        Press-Tool 'Find Game Saves...'
+        Wait-For { Find-Text 'Add Selected' } 'The list of games did not come' 60 | Out-Null
+
+        $area = Get-Area
+        $selectAll = Wait-For { Find-Text 'Select All' } 'Select All was not shown (all items were unexpectedly ticked)'
+        $normalText = Wait-For { Find-Text 'RobotGame' } 'RobotGame is not visible in Find Game Saves'
+        $noteText = Wait-For { Find-Text 'Not on your Windows drive' } 'Not on your Windows drive note is not visible'
+        $longText = Wait-For { Find-Text $longGameName } 'Long game name is not visible'
+        Need ($normalText.Y -lt $noteText.Y) "Normal save (Y=$($normalText.Y)) was not above other-drive save (Y=$($noteText.Y))"
+        Need ($noteText.Place.Left -ge $area.X -and $noteText.Place.Right -le ($area.X + $area.Width)) "Note was cut off horizontally: $($noteText.Place)"
+        Need ($longText.Place.Left -ge $area.X -and $longText.Place.Right -le ($area.X + $area.Width)) "Long game name was cut off horizontally: $($longText.Place)"
+
+        # Save a visual screenshot of the other-drive + long-name state in robot-results for inspection
+        # and verify the drawn tick boxes directly in its pixels (fails if empty boxes disappear).
+        $picDir = "$Results\pictures"
+        New-Item -ItemType Directory $picDir -Force | Out-Null
+        $bmp = [Drawing.Bitmap]::new($area.Width, $area.Height)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+        $bmp.Save("$picDir\games-other-drive.png")
+        $g.Dispose()
+
+        $checkTickBox = {
+            param([Drawing.Bitmap]$img, [int]$x0, [int]$y0, [int]$x1, [int]$y1, [bool]$wantChecked, [string]$label)
+            $minX = 99999; $maxX = -1; $minY = 99999; $maxY = -1; $orangeCount = 0
+            for ($py = $y0; $py -le $y1; $py++) {
+                for ($px = $x0; $px -le $x1; $px++) {
+                    $c = $img.GetPixel($px, $py)
+                    if ($c.R -ge 160 -and $c.G -ge 90 -and $c.B -le 90) {
+                        $orangeCount++
+                        if ($px -lt $minX) { $minX = $px }; if ($px -gt $maxX) { $maxX = $px }
+                        if ($py -lt $minY) { $minY = $py }; if ($py -gt $maxY) { $maxY = $py }
+                    }
+                }
+            }
+            $bw = $maxX - $minX + 1; $bh = $maxY - $minY + 1
+            Need ($orangeCount -ge 40 -and $bw -ge 14 -and $bw -le 24 -and $bh -ge 14 -and $bh -le 24) "$label tick box not drawn (orange=$orangeCount, box=${bw}x${bh} in $x0..$x1,$y0..$y1)"
+
+            # All four sides of the box border must have orange pixels
+            $midX = [int](($minX + $maxX) / 2); $midY = [int](($minY + $maxY) / 2)
+            $hasOrange = { param($ax, $ay, $bx, $by)
+                for ($py = $ay; $py -le $by; $py++) {
+                    for ($px = $ax; $px -le $bx; $px++) {
+                        $c = $img.GetPixel($px, $py)
+                        if ($c.R -ge 160 -and $c.G -ge 90 -and $c.B -le 90) { return $true }
+                    }
+                }
+                return $false
+            }
+            Need (& $hasOrange ($midX - 2) $minY ($midX + 2) ($minY + 1)) "$label missing top border"
+            Need (& $hasOrange ($midX - 2) ($maxY - 1) ($midX + 2) $maxY) "$label missing bottom border"
+            Need (& $hasOrange $minX ($midY - 2) ($minX + 1) ($midY + 2)) "$label missing left border"
+            Need (& $hasOrange ($maxX - 1) ($midY - 2) $maxX ($midY + 2)) "$label missing right border"
+
+            # Inspect the interior (inset 4px from outer border)
+            $innerTotal = 0; $innerOrange = 0; $innerDark = 0
+            for ($py = $minY + 4; $py -le $maxY - 4; $py++) {
+                for ($px = $minX + 4; $px -le $maxX - 4; $px++) {
+                    $c = $img.GetPixel($px, $py)
+                    $innerTotal++
+                    if ($c.R -ge 160 -and $c.G -ge 90 -and $c.B -le 90) { $innerOrange++ }
+                    elseif ($c.R -lt 70 -and $c.G -lt 70 -and $c.B -lt 70) { $innerDark++ }
+                }
+            }
+            if ($wantChecked) {
+                Need ($innerOrange -ge ($innerTotal * 0.45) -and $innerDark -ge 10) "$label should be filled orange with dark tick (inner=$innerTotal, orange=$innerOrange, dark=$innerDark)"
+            } else {
+                Need ($innerOrange -eq 0 -and $innerDark -ge ($innerTotal * 0.8)) "$label should be empty inside (inner=$innerTotal, orange=$innerOrange, dark=$innerDark)"
+            }
+        }
+
+        try {
+            $dlgLeft = [int](($area.Width - 520) / 2)
+            $dlgRight = $dlgLeft + 520
+            $saY = $selectAll.Y - $area.Y
+            $row1Y = ($normalText.Y - $area.Y) + 14
+            $row4Y = $noteText.Y - $area.Y
+            & $checkTickBox $bmp ($dlgLeft + 22) ($saY - 14) ($dlgLeft + 54) ($saY + 14) $false 'Select All'
+            & $checkTickBox $bmp ($dlgRight - 52) ($row1Y - 16) ($dlgRight - 22) ($row1Y + 16) $true 'Ticked row (RobotGame)'
+            & $checkTickBox $bmp ($dlgRight - 52) ($row4Y - 16) ($dlgRight - 22) ($row4Y + 16) $false 'Unticked row (other-drive)'
+        } finally {
+            $bmp.Dispose()
+        }
+
+        $expectedAddCount = @($found | Where-Object { $_.sure -and $null -eq $_.skip_reason }).Count
+        Need ($expectedAddCount -ge 1) 'No normal saves found to add'
+
+        Press 'Add Selected'
+        Wait-For { Find-Text "Added $expectedAddCount folder(s)" } "Add Selected did not finish with Added $expectedAddCount folder(s)" 60 | Out-Null
+        $addedNow = Get-Protected
+        Need ($addedNow -like '*RobotGame*') 'Normal save RobotGame was not added by Add Selected'
+        Need (-not ($addedNow -like "*$longGameName*")) 'Other-drive save was unexpectedly added by Add Selected'
+        Close-Window
+
+        'normal save ticked at top, other-drive save at bottom unticked with full note and long name visible'
+    } finally {
+        Close-Window
+        Remove-Item -LiteralPath $epicItem -Force -ErrorAction SilentlyContinue
+        Good init $cloud --direct --yes | Out-Null
+        Set-Content $script "select vdisk file=`"$disk`"`ndetach vdisk"
+        diskpart /s $script | Out-Null
+        Remove-Item -LiteralPath $disk, $script -Force -ErrorAction SilentlyContinue
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
 }
 
 Test 'Unlink from Windows, and the first setup by hand' {

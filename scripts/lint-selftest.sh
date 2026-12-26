@@ -106,6 +106,13 @@ echo "# secret deploy" > "$S4/deploy.ps1"
 git -C "$S4" add deploy.ps1
 expect_fail "probe private_tracked" "$S4" "FAIL \[private_tracked\]"
 
+# Probe 4b: AGENTS.md tracked in git
+S4B="$TMP_DIR/s4b"
+make_scratch "$S4B"
+echo "# local notes" > "$S4B/AGENTS.md"
+git -C "$S4B" add AGENTS.md
+expect_fail "probe private_tracked AGENTS.md" "$S4B" "FAIL \[private_tracked\]"
+
 # Probe 5: missing baseline fails closed (0)
 S5="$TMP_DIR/s5"
 make_scratch "$S5"
