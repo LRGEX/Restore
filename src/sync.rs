@@ -974,8 +974,40 @@ mod tests {
             );
         }
         let files2 = vec![ent(&f, &dir)];
-        let (changed, _, _) = detect_change(&stored, &files2, None);
+        let (changed, _, _) = detect_change(&stored, &files2, None, None);
         assert!(changed, "Same-size content edit MUST be detected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_change_same_second_same_size_racy_clean_and_mtime_shortcut() {
+        let dir = std::env::temp_dir().join(format!("lrgex_manifest_racy_{}", tmp_tag()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("slot.sav");
+
+        std::fs::write(&f, b"AAAAAA").unwrap();
+        let e1 = ent(&f, &dir);
+        let mtime = e1.mtime;
+        let stored = compute_manifest(&[e1], None);
+
+        // Same-size edit within the SAME Unix second as the manifest (racy-clean):
+        // must NOT take the mtime shortcut and MUST catch the content change.
+        std::fs::write(&f, b"BBBBBB").unwrap();
+        let mut e2 = ent(&f, &dir);
+        e2.mtime = mtime; // force identical whole-second mtime
+        let files2 = [e2];
+        let (changed, _, _) = detect_change(&stored, &files2, Some(mtime), None);
+        assert!(changed, "same-second same-size edit MUST be detected (racy-clean)");
+
+        // Normal older file (modified >1s before manifest): mtime shortcut MUST skip hashing.
+        let mut sentinel = stored.clone();
+        sentinel[0].h = 0xDEAD_BEEF_CAFE_BABE;
+        let (changed_old, manifest_old, _) =
+            detect_change(&sentinel, &files2, Some(mtime + 10), None);
+        assert!(!changed_old, "older unchanged file must use mtime shortcut");
+        assert_eq!(manifest_old[0].h, 0xDEAD_BEEF_CAFE_BABE, "mtime shortcut must carry stored hash");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -994,7 +1026,7 @@ mod tests {
 
         // Nothing changed — same files re-hashed
         let files2 = vec![ent(&f, &dir)];
-        let (changed, _, _) = detect_change(&stored, &files2, None);
+        let (changed, _, _) = detect_change(&stored, &files2, None, None);
         assert!(!changed, "Identical content must NOT trigger a backup");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1013,7 +1045,7 @@ mod tests {
         let stored = compute_manifest(&[ent(&f1, &dir)], None);
 
         std::fs::write(&f2, b"two").unwrap();
-        let (changed, _, _) = detect_change(&stored, &[ent(&f1, &dir), ent(&f2, &dir)], None);
+        let (changed, _, _) = detect_change(&stored, &[ent(&f1, &dir), ent(&f2, &dir)], None, None);
         assert!(changed, "Added file must be detected");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1037,7 +1069,7 @@ mod tests {
         // (a) heal: stored h=0, readable now => changed
         let mut stored = compute_manifest(&[ent(&f, &dir)], None);
         stored[0].h = 0;
-        let (changed, _, _) = detect_change(&stored, &[ent(&f, &dir)], None);
+        let (changed, _, _) = detect_change(&stored, &[ent(&f, &dir)], None, None);
         assert!(changed, "stored-unknown + readable-now must HEAL (re-backup)");
 
         // (b) locked now: stored real hash (recorded BEFORE the lock), current
@@ -1051,7 +1083,7 @@ mod tests {
                 .read(true).share_mode(0) // exclusive — nobody else can open it
                 .open(&f).expect("open exclusive");
             let current_files = vec![ent(&f, &dir)];
-            let (changed2, _, _) = detect_change(&stored2, &current_files, None);
+            let (changed2, _, _) = detect_change(&stored2, &current_files, None, None);
             assert!(!changed2, "currently-locked file (same size) must NOT loop re-backups");
         }
 
@@ -2551,7 +2583,7 @@ fn read_stored_stats(sidecar: &Path) -> (u64, usize) {
 //    failures on locked files fall back to size-only comparison so a
 //    permanently locked file doesn't read as "changed" forever.
 
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, Default)]
 struct FileMeta {
     /// Relative path, forward-slash separated (portable across the config).
     p: String,
@@ -2577,12 +2609,13 @@ fn manifest_key(rel: &Path) -> String {
 /// Only new files or files with changed size/mtime get hashed. Result: an
 /// unchanged folder is a metadata-only instant check instead of a full 2 GB read.
 fn compute_manifest(files: &[FileEnt], progress: Option<&crate::synclog::Progress>) -> Vec<FileMeta> {
-    compute_manifest_smart(files, None, progress).0
+    compute_manifest_smart(files, None, None, progress).0
 }
 
 fn compute_manifest_smart(
     files: &[FileEnt],
     stored: Option<&[FileMeta]>,
+    sidecar_mtime: Option<u64>,
     progress: Option<&crate::synclog::Progress>,
 ) -> (Vec<FileMeta>, Vec<SkippedFile>) {
     use std::collections::HashMap;
@@ -2593,12 +2626,18 @@ fn compute_manifest_smart(
         .par_iter()
         .map(|f| {
             let key = manifest_key(&f.rel);
-            if let Some(s) = stored_map.get(key.as_str()) {
-                if s.s == f.size && s.m == f.mtime && s.h != 0 {
-                    // MTIME SHORTCUT: size + mtime unchanged → carry the stored hash.
-                    // No disk read, no hash computation — instant.
-                    if let Some(p) = progress { p.tick(f.size.max(1)); }
-                    return (FileMeta { p: key, s: f.size, h: s.h, m: f.mtime }, None);
+            // Racy-clean guard: mtime is stored at whole-second granularity, so only trust
+            // the mtime shortcut when the file is strictly older than the manifest's 1-second
+            // timestamp window (files edited in the same second are hashed for real).
+            let safe_for_mtime = sidecar_mtime.is_some_and(|sm| f.mtime.saturating_add(1) < sm);
+            if safe_for_mtime {
+                if let Some(s) = stored_map.get(key.as_str()) {
+                    if s.s == f.size && s.m == f.mtime && s.h != 0 {
+                        // MTIME SHORTCUT: size + mtime unchanged → carry the stored hash.
+                        // No disk read, no hash computation — instant.
+                        if let Some(p) = progress { p.tick(f.size.max(1)); }
+                        return (FileMeta { p: key, s: f.size, h: s.h, m: f.mtime }, None);
+                    }
                 }
             }
             // New file, previously skipped (s.h == 0), or size/mtime changed → hash it for real.
@@ -2664,11 +2703,13 @@ fn read_stored_manifest(sidecar: &Path) -> Option<Vec<FileMeta>> {
 fn detect_change(
     stored: &[FileMeta],
     current_files: &[FileEnt],
+    sidecar_mtime: Option<u64>,
     progress: Option<&crate::synclog::Progress>,
 ) -> (bool, Vec<FileMeta>, Vec<SkippedFile>) {
     // SMART: pass the stored manifest — the mtime shortcut skips hashing for
     // files whose size+mtime are unchanged (99.9% of files on a typical sync).
-    let (current, unreadable) = compute_manifest_smart(current_files, Some(stored), progress);
+    let (current, unreadable) =
+        compute_manifest_smart(current_files, Some(stored), sidecar_mtime, progress);
     if stored.len() != current.len() { return (true, current, unreadable); }
     let map: std::collections::HashMap<&str, &FileMeta> =
         stored.iter().map(|m| (m.p.as_str(), m)).collect();
@@ -3433,11 +3474,17 @@ pub fn sync_pair_to_cloud_detailed(
             None => (true, true),
             Some(stored) => {
                 // HASH-PROGRESS: hashing a 2 GB folder takes ~90 s — show it live.
+                let sidecar_mtime = std::fs::metadata(&sidecar)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
                 let hp = crate::synclog::Progress::new(&format!("Checking {}", leaf));
                 hp.set_phase(0);
                 hp.set_totals(current_count.max(1), current_size.max(1));
                 let hw = hp.spawn_writer();
-                let (changed, m, unreadable) = detect_change(&stored, &walked.files, Some(&hp));
+                let (changed, m, unreadable) =
+                    detect_change(&stored, &walked.files, sidecar_mtime, Some(&hp));
                 hp.finish(4); // hashing done — compress_folder takes over the display
                 let _ = hw.join();
                 if changed || force {
@@ -4989,10 +5036,15 @@ fn restore_payload_safe(
         let _ = set_file_attrs(&temp_dir, pre_attrs);
     }
 
-    if dest.exists() && std::fs::rename(dest, &backup_name).is_err() {
-        remove_tree_readonly_safe(&temp_dir);
-        rollback_new_br(&created_br);
-        return fail("cannot swap destination (locked?)".into());
+    if dest.exists() {
+        if let Err(e) = std::fs::rename(dest, &backup_name) {
+            // Query open-handle holders immediately before deleting temp_dir so a
+            // short-lived lock holder does not close while cleanup runs.
+            let msg = crate::open_by::cannot_replace_message(dest, &e);
+            remove_tree_readonly_safe(&temp_dir);
+            rollback_new_br(&created_br);
+            return fail(msg);
+        }
     }
 
     #[cfg(test)]

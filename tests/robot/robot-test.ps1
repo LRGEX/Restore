@@ -857,6 +857,44 @@ Test 'Buttons: Browse' {
     } finally { Close-Window; Remove-Item $extra -Recurse -Force }
 }
 
+Test 'A restore names the program that has the folder open' {
+    $before = Get-Protected
+    $folder = "$data\Open folder"
+    New-RandomFile "$folder\sub\a.txt" 1KB
+    $program = $null
+    try {
+        Good add $folder | Out-Null
+        New-RandomFile "$folder\sub\a.txt" 1KB
+        $changed = Get-Files $folder
+        $program = Start-Process ping -ArgumentList '-n', '600', '127.0.0.1' -WorkingDirectory "$folder\sub" -PassThru -WindowStyle Hidden
+        $message = 'This folder is open in PING. Close it and restore again. Nothing was changed.'
+
+        $r = Lr-Run restore $folder --yes
+        Need ($r.Code -eq 1 -and $r.Text -like "*$message*") "lr did not name the program: $($r.Short)"
+        Need-Same $changed (Get-Files $folder) 'the files after the refused restore'
+
+        Open-Window
+        Scroll-ListDown
+        Press 'Open folder'
+        Press 'Restore Now'
+        Wait-For { Find-Text 'Restore Failed' } 'The window did not say that the restore failed' 60 | Out-Null
+        Wait-For { @(Get-Shown | Where-Object Name -like "*$message*")[-1] } 'The window did not name the program' | Out-Null
+        Need-Same $changed (Get-Files $folder) 'the files after the refused restore in the window'
+        Press 'OK'
+
+        Stop-Process -Id $program.Id -Force; $program.WaitForExit()
+        Press 'Restore Now'
+        Wait-For { Find-Text 'Restore Complete' } 'The restore did not work after the program was closed' 60 | Out-Null
+        "lr and the window both said: $message"
+    } finally {
+        Close-Window
+        if ($program -and -not $program.HasExited) { Stop-Process -Id $program.Id -Force; $program.WaitForExit() }
+        Good remove $folder --delete-backup --yes | Out-Null
+        Remove-Item $folder -Recurse -Force
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+}
+
 Test 'Buttons: the older versions of a folder' {
     New-RandomFile "$normal\version.txt" 1KB; Good sync $normal | Out-Null
     $wanted = Get-Files $normal

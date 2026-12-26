@@ -12011,4 +12011,54 @@ mod tests {
             "Delete this backup from your old Windows for good?"
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_restore_names_the_program_that_has_the_folder_open() {
+        let th = TempHome::new("restore_open_folder");
+        let src = th.sources.join("OpenApp");
+        let inside = src.join("sub");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::write(inside.join("a.txt"), b"backup").unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        assert!(add_folder(&src_str, true, false, true).unwrap().sync_ok);
+        std::fs::write(inside.join("a.txt"), b"changed").unwrap();
+        std::fs::write(src.join("new.txt"), b"new").unwrap();
+
+        // A program that works in the folder keeps it open, like a terminal or a file manager.
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let program = KillOnDrop(
+            std::process::Command::new("ping")
+                .args(["-n", "120", "127.0.0.1"])
+                .current_dir(&inside)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let blocked = sync::restore_pair_from_cloud_detailed(&src_str);
+        drop(program);
+
+        assert!(!blocked.ok);
+        assert_eq!(
+            blocked.message.to_lowercase(),
+            "this folder is open in ping. close it and restore again. nothing was changed."
+        );
+        assert_eq!(std::fs::read(inside.join("a.txt")).unwrap(), b"changed");
+        assert_eq!(std::fs::read(src.join("new.txt")).unwrap(), b"new");
+        let kept = sync::kept_summary(&config::trash_path_for(&src_str));
+        assert_eq!(kept.before_restore_count, 0, "a refused restore must leave nothing in Versions");
+        assert_eq!(std::fs::read_dir(&th.sources).unwrap().count(), 1, "no temporary folder may stay");
+
+        // The program is closed: the same restore works.
+        let done = sync::restore_pair_from_cloud_detailed(&src_str);
+        assert!(done.ok, "{}", done.message);
+        assert_eq!(std::fs::read(inside.join("a.txt")).unwrap(), b"backup");
+        assert_eq!(std::fs::read(src.join("new.txt")).unwrap(), b"new");
+    }
 }

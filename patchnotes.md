@@ -36,6 +36,7 @@
 - A folder that waits for a locked backup is shown honestly, and turns the light red after 1 day
 - Moving saves to a new account number after a restore is all or nothing, and a failure is never shown as done
 - A real error is shown when a save, export, import or delete fails
+- When a program has the folder open and Windows refuses the restore, the message names the program that must be closed
 
 ### Fixed
 - First setup now recognizes an existing backup folder (or its `LRGEX-Restore` subfolder) and connects it directly without asking to create a new subfolder, and never replaces a newer copy of the app with an older one

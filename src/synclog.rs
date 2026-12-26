@@ -2,8 +2,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn log_path() -> PathBuf {
@@ -162,9 +162,12 @@ struct ProgressInner {
     bytes_done: AtomicU64,
     bytes_total: AtomicU64,
     started: Instant,
-    stop: AtomicBool,
     label: Mutex<String>,
     path: PathBuf,
+    // Serializes every write to `path` and wakes the heartbeat thread immediately on `finish`.
+    // Once `true`, the heartbeat thread never writes again.
+    stopped: Mutex<bool>,
+    wake: Condvar,
 }
 
 impl Progress {
@@ -177,9 +180,10 @@ impl Progress {
                 bytes_done: AtomicU64::new(0),
                 bytes_total: AtomicU64::new(0),
                 started: Instant::now(),
-                stop: AtomicBool::new(false),
                 label: Mutex::new(label.to_string()),
                 path: status_path(),
+                stopped: Mutex::new(false),
+                wake: Condvar::new(),
             }),
         }
     }
@@ -226,26 +230,40 @@ impl Progress {
         std::thread::Builder::new()
             .name("lrgex-heartbeat".into())
             .spawn(move || {
-                while !me.inner.stop.load(Ordering::Relaxed) {
-                    me.write_snapshot();
-                    std::thread::sleep(Duration::from_millis(500));
+                let mut stopped = me.inner.stopped.lock().unwrap_or_else(|e| e.into_inner());
+                while !*stopped {
+                    me.write_snapshot_locked(false);
+                    let (guard, _) = me
+                        .inner
+                        .wake
+                        .wait_timeout(stopped, Duration::from_millis(500))
+                        .unwrap_or_else(|e| e.into_inner());
+                    stopped = guard;
                 }
             })
             .expect("spawn heartbeat")
     }
 
-    fn write_snapshot(&self) {
+    fn write_snapshot_locked(&self, is_final: bool) {
         let json = self.snapshot_json(std::process::id());
         let tmp = self.inner.path.with_extension("tmp");
-        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.inner.path);
+        if std::fs::write(&tmp, json.as_bytes()).is_ok()
+            && std::fs::rename(&tmp, &self.inner.path).is_ok()
+        {
+            return;
+        }
+        if is_final {
+            let _ = std::fs::write(&self.inner.path, json.as_bytes());
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
     pub fn finish(&self, phase: usize) {
+        let mut stopped = self.inner.stopped.lock().unwrap_or_else(|e| e.into_inner());
         self.set_phase(phase);
-        self.write_snapshot();
-        self.inner.stop.store(true, Ordering::Relaxed);
+        *stopped = true;
+        self.write_snapshot_locked(true);
+        self.inner.wake.notify_all();
     }
 }
 
@@ -273,4 +291,74 @@ pub fn read_status() -> Option<Status> {
 
 pub fn clear_status() {
     let _ = std::fs::write(status_path(), r#"{"phase":3}"#);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reproduces the race from CI run 51898902514: `Progress::finish(4)` writes the final
+    /// phase while `lrgex-heartbeat` is simultaneously writing an older `phase = 0` snapshot
+    /// through the same `.tmp` file, leaving `phase < 3` on disk after the backup finishes
+    /// (and blocking `join()` for up to 500ms).
+    #[test]
+    fn test_progress_finish_never_overwritten_by_heartbeat() {
+        let dir = std::env::temp_dir().join(format!(
+            "lrgex_synclog_race_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".lrgex")).unwrap();
+        crate::config::set_test_home_override(Some(dir.clone()));
+
+        let mut stale_hits = 0usize;
+        let mut slow_joins = 0usize;
+        let mut first_fail_round = None;
+
+        for round in 0..40usize {
+            clear_status();
+            let p = Progress::new("Checking R&D");
+            p.set_phase(0);
+            p.set_totals(4, 3_358_287);
+            let handle = p.spawn_writer();
+
+            // Vary tiny work duration (0..600us) so `finish` collides with the heartbeat's
+            // first `write_snapshot()` just like fast mtime-skipped `detect_change`.
+            let spin_until = Instant::now() + Duration::from_micros(((round % 12) * 50) as u64);
+            while Instant::now() < spin_until {
+                std::hint::spin_loop();
+            }
+
+            let t0 = Instant::now();
+            p.finish(4);
+            let _ = handle.join();
+            let join_ms = t0.elapsed().as_millis();
+            if join_ms >= 200 {
+                slow_joins += 1;
+            }
+
+            let st = read_status().expect("sync-progress.json must be readable after finish");
+            if st.phase != 4 {
+                stale_hits += 1;
+                if first_fail_round.is_none() {
+                    first_fail_round = Some((round, st.phase, st.label));
+                }
+                break;
+            }
+        }
+
+        crate::config::set_test_home_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            stale_hits, 0,
+            "heartbeat overwrote or raced Progress::finish: first failure = {:?}",
+            first_fail_round
+        );
+        assert_eq!(
+            slow_joins, 0,
+            "Progress::finish + join waited >= 200ms on {} round(s) (must wake immediately)",
+            slow_joins
+        );
+    }
 }
