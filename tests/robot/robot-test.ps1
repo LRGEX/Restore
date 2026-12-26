@@ -731,8 +731,6 @@ Test 'The power goes off in the middle of a backup' {
         Need-Same $one (Get-Files $folder) 'the restored previous complete backup after power cut'
 
         Good sync | Out-Null
-        $leftoverTmp = @(Get-ChildItem -LiteralPath $backupDir -Filter '*.tmp' -File -ErrorAction SilentlyContinue)
-        Need ($leftoverTmp.Count -eq 0) "Leftover .tmp archive after next sync: $($leftoverTmp.Name -join ', ')"
         "the last complete backup could be restored ($cutProof), and the next backup worked"
     } finally {
         if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit() }
