@@ -589,7 +589,7 @@ Test 'A Windows-drive folder stays on C: even when the old Windows disk is plugg
     $oldFolder = "${letter}:\$rel"
     $before = Get-Protected
 
-    $create = "create vdisk file=`"$disk`" maximum=30`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
+    $create = "create vdisk file=`"$disk`" maximum=80`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
     Set-Content $script $create
     diskpart /s $script | Out-Null
     Need ($LASTEXITCODE -eq 0) 'The old disk VHD could not be created'
@@ -1197,7 +1197,7 @@ Test 'Find Game Saves puts other-drive saves at the bottom, unticked, with no te
     $longGameName = 'A Very Long Robot Game Title For Testing No Text Cutoff'
     $before = Get-Protected
 
-    $create = "create vdisk file=`"$disk`" maximum=30`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
+    $create = "create vdisk file=`"$disk`" maximum=80`nselect vdisk file=`"$disk`"`nattach vdisk`ncreate partition primary`nformat fs=ntfs quick`nassign letter=$letter"
     Set-Content $script $create
     diskpart /s $script | Out-Null
     Need ($LASTEXITCODE -eq 0) 'The other-drive scan VHD could not be created'
@@ -1240,6 +1240,15 @@ Test 'Find Game Saves puts other-drive saves at the bottom, unticked, with no te
         Need ($normalText.Y -lt $noteText.Y) "Normal save (Y=$($normalText.Y)) was not above other-drive save (Y=$($noteText.Y))"
         Need ($noteText.Place.Left -ge $area.X -and $noteText.Place.Right -le ($area.X + $area.Width)) "Note was cut off horizontally: $($noteText.Place)"
         Need ($longText.Place.Left -ge $area.X -and $longText.Place.Right -le ($area.X + $area.Width)) "Long game name was cut off horizontally: $($longText.Place)"
+
+        # Save a visual screenshot of the other-drive + long-name state in robot-results for inspection
+        $picDir = "$Results\pictures"
+        New-Item -ItemType Directory $picDir -Force | Out-Null
+        $bmp = [Drawing.Bitmap]::new($area.Width, $area.Height)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+        $bmp.Save("$picDir\games-other-drive.png")
+        $g.Dispose(); $bmp.Dispose()
 
         $expectedAddCount = @($found | Where-Object { $_.sure -and $null -eq $_.skip_reason }).Count
         Need ($expectedAddCount -ge 1) 'No normal saves found to add'
