@@ -198,6 +198,25 @@ pub struct SyncPairResult {
     /// One of: `"ok"`, `"restored"`, `"skipped"`, `"failed"`.
     pub outcome: String,
     pub message: String,
+    /// True when the backup succeeded but left out at least one non-empty file or unreadable subfolder.
+    #[serde(skip)]
+    pub incomplete: bool,
+    /// Number of files written to the archive when a backup ran, or `None` when nothing changed.
+    #[serde(skip)]
+    pub files_backed_up: Option<usize>,
+}
+
+impl SyncPairResult {
+    fn simple(name: String, path: String, outcome: &str, message: impl Into<String>) -> Self {
+        Self {
+            name,
+            path,
+            outcome: outcome.into(),
+            message: message.into(),
+            incomplete: false,
+            files_backed_up: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1617,12 +1636,12 @@ pub fn sync_one_pair(
             "  [SKIP] {}  -  waiting for locked backup move ({} -> {}), skipping sync",
             name, pm.old_key, pm.new_key
         ));
-        return Ok(SyncPairResult {
+        return Ok(SyncPairResult::simple(
             name,
-            path: source,
-            outcome: "skipped".into(),
-            message: "backup move is waiting on a file lock — will retry when unlocked".into(),
-        });
+            source,
+            "skipped",
+            "backup move is waiting on a file lock — will retry when unlocked",
+        ));
     }
 
     synclog::write_progress(&format!("Compressing {}...", name));
@@ -1631,6 +1650,8 @@ pub fn sync_one_pair(
     synclog::write_progress("");
 
     let ok = sync_out.ok;
+    let incomplete = sync_out.has_incomplete_items();
+    let files_backed_up = sync_out.files_backed_up;
     let msg = sync_out.message.clone();
     if ok {
         health::record_folder_sync_outcome(&source, &sync_out);
@@ -1642,30 +1663,17 @@ pub fn sync_one_pair(
             path: source,
             outcome: "ok".into(),
             message: msg,
+            incomplete,
+            files_backed_up,
         })
     } else if msg.contains("another LRGEX operation") {
-        Ok(SyncPairResult {
-            name,
-            path: source,
-            outcome: "skipped".into(),
-            message: msg,
-        })
+        Ok(SyncPairResult::simple(name, source, "skipped", msg))
     } else if msg.contains("backup move is waiting on a file lock") {
         health::record_folder_waiting(&source, j.waiting_since);
-        Ok(SyncPairResult {
-            name,
-            path: source,
-            outcome: "skipped".into(),
-            message: msg,
-        })
+        Ok(SyncPairResult::simple(name, source, "skipped", msg))
     } else {
         health::record_folder_sync_outcome(&source, &sync_out);
-        Ok(SyncPairResult {
-            name,
-            path: source,
-            outcome: "failed".into(),
-            message: msg,
-        })
+        Ok(SyncPairResult::simple(name, source, "failed", msg))
     }
 }
 
@@ -1750,12 +1758,12 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
     if cfg.unread {
         synclog::write("[SYNC-ABORT] folder list cannot be read — sync skipped, nothing changed");
         return SyncReport {
-            results: vec![SyncPairResult {
-                name: "junction-config.json".into(),
-                path: config::config_path().to_string_lossy().to_string(),
-                outcome: "failed".into(),
-                message: config::unread_msg().into(),
-            }],
+            results: vec![SyncPairResult::simple(
+                "junction-config.json".into(),
+                config::config_path().to_string_lossy().to_string(),
+                "failed",
+                config::unread_msg(),
+            )],
             ok_count: 0,
             restored_count: 0,
             skipped_count: 0,
@@ -1791,12 +1799,12 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
             synclog::write("[SYNC-ABORT] folder list became unreadable mid-cycle — stopping sync, nothing changed");
             aborted = true;
             fail += 1;
-            results.push(SyncPairResult {
-                name: leaf,
-                path: j.source_path.clone(),
-                outcome: "failed".into(),
-                message: config::unread_msg().into(),
-            });
+            results.push(SyncPairResult::simple(
+                leaf,
+                j.source_path.clone(),
+                "failed",
+                config::unread_msg(),
+            ));
             break;
         }
         if !live
@@ -1808,12 +1816,12 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 "  [SKIP] {}  -  removed from config mid-cycle",
                 leaf
             ));
-            results.push(SyncPairResult {
-                name: leaf,
-                path: j.source_path.clone(),
-                outcome: "skipped".into(),
-                message: "removed from config mid-cycle".into(),
-            });
+            results.push(SyncPairResult::simple(
+                leaf,
+                j.source_path.clone(),
+                "skipped",
+                "removed from config mid-cycle",
+            ));
             continue;
         }
 
@@ -1825,12 +1833,12 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                 "  [SKIP] {}  -  waiting for locked backup move ({} -> {})",
                 leaf, pm.old_key, pm.new_key
             ));
-            results.push(SyncPairResult {
-                name: leaf,
-                path: j.source_path.clone(),
-                outcome: "skipped".into(),
-                message: "backup move is waiting on a file lock — will retry when unlocked".into(),
-            });
+            results.push(SyncPairResult::simple(
+                leaf,
+                j.source_path.clone(),
+                "skipped",
+                "backup move is waiting on a file lock — will retry when unlocked",
+            ));
             continue;
         }
 
@@ -1843,34 +1851,34 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                     health::record_folder_clean(&j.source_path);
                     restored_ids::remember(&[&j.source_path]);
                     let _ = sync::migrate_save_ids(Path::new(&j.source_path));
-                    results.push(SyncPairResult {
-                        name: leaf,
-                        path: j.source_path.clone(),
-                        outcome: "restored".into(),
-                        message: "was missing, restored from backup".into(),
-                    });
+                    results.push(SyncPairResult::simple(
+                        leaf,
+                        j.source_path.clone(),
+                        "restored",
+                        "was missing, restored from backup",
+                    ));
                 }
                 AutoRestoreOutcome::Skipped(reason) => {
                     lock_skipped += 1;
                     if reason.contains("backup move is waiting on a file lock") {
                         health::record_folder_waiting(&j.source_path, j.waiting_since);
                     }
-                    results.push(SyncPairResult {
-                        name: leaf,
-                        path: j.source_path.clone(),
-                        outcome: "skipped".into(),
-                        message: reason,
-                    });
+                    results.push(SyncPairResult::simple(
+                        leaf,
+                        j.source_path.clone(),
+                        "skipped",
+                        reason,
+                    ));
                 }
                 AutoRestoreOutcome::Failed(reason) => {
                     fail += 1;
                     health::record_folder_fail(&j.source_path, &reason);
-                    results.push(SyncPairResult {
-                        name: leaf,
-                        path: j.source_path.clone(),
-                        outcome: "failed".into(),
-                        message: reason,
-                    });
+                    results.push(SyncPairResult::simple(
+                        leaf,
+                        j.source_path.clone(),
+                        "failed",
+                        reason,
+                    ));
                 }
             }
         } else {
@@ -1884,6 +1892,7 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
             synclog::write_progress("");
             let success = sync_out.ok;
             let incomplete = sync_out.has_incomplete_items();
+            let files_backed_up = sync_out.files_backed_up;
             let reason = sync_out.message.clone();
             if success {
                 ok += 1;
@@ -1901,36 +1910,38 @@ pub(crate) fn sync_all_with_hook(force: bool, mut after_pair: impl FnMut(usize))
                     path: j.source_path.clone(),
                     outcome: "ok".into(),
                     message: reason,
+                    incomplete,
+                    files_backed_up,
                 });
             } else if reason.contains("another LRGEX operation") {
                 lock_skipped += 1;
                 synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
-                results.push(SyncPairResult {
-                    name: leaf,
-                    path: j.source_path.clone(),
-                    outcome: "skipped".into(),
-                    message: reason,
-                });
+                results.push(SyncPairResult::simple(
+                    leaf,
+                    j.source_path.clone(),
+                    "skipped",
+                    reason,
+                ));
             } else if reason.contains("backup move is waiting on a file lock") {
                 lock_skipped += 1;
                 health::record_folder_waiting(&j.source_path, j.waiting_since);
                 synclog::write(&format!("  [SKIP] {}  -  {}", leaf, reason));
-                results.push(SyncPairResult {
-                    name: leaf,
-                    path: j.source_path.clone(),
-                    outcome: "skipped".into(),
-                    message: reason,
-                });
+                results.push(SyncPairResult::simple(
+                    leaf,
+                    j.source_path.clone(),
+                    "skipped",
+                    reason,
+                ));
             } else {
                 fail += 1;
                 health::record_folder_sync_outcome(&j.source_path, &sync_out);
                 synclog::write(&format!("  [FAIL] {}  -  {}", leaf, reason));
-                results.push(SyncPairResult {
-                    name: leaf,
-                    path: j.source_path.clone(),
-                    outcome: "failed".into(),
-                    message: reason,
-                });
+                results.push(SyncPairResult::simple(
+                    leaf,
+                    j.source_path.clone(),
+                    "failed",
+                    reason,
+                ));
             }
         }
         after_pair(pair_idx);

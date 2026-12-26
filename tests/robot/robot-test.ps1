@@ -1058,6 +1058,133 @@ Test 'Buttons: Browse' {
     }
 }
 
+Test 'The top bar shows clearly when a click is done' {
+    With-SchedulePaused {
+    $before = Get-Protected
+    $problemDir = "$data\BarProblem"
+    $failDir = "$data\BarFail"
+    $extraDir = "$data\BarExtra"
+    $lockBusy = $null
+    $deniedFailDir = $false
+
+    $getBarTone = {
+        param($barEl, [string]$savePath = '')
+        $area = Get-Area
+        if ($savePath) {
+            [Win]::SetCursorPos($area.Right + 100, $area.Top + 100) | Out-Null
+            Start-Sleep -Milliseconds 150
+        }
+        $bmp = Get-Picture
+        try {
+            if ($savePath) {
+                New-Item -ItemType Directory (Split-Path $savePath) -Force | Out-Null
+                $bmp.Save($savePath)
+            }
+            # Sample the top strip of the 28px bar (11px above vertical center, above the 11px text)
+            $sampleY = [Math]::Max(2, [Math]::Min($bmp.Height - 2, [int]($barEl.Y - $area.Y) - 11))
+            $counts = @{ GREEN = 0; AMBER = 0; RED = 0 }
+            foreach ($sx in 25, 120, 260) {
+                $px = [Math]::Max(2, [Math]::Min($bmp.Width - 2, $sx))
+                $c = $bmp.GetPixel($px, $sampleY)
+                if ($c.G -ge 140 -and $c.R -le 110 -and $c.B -le 110) { $counts.GREEN++ }
+                elseif ($c.R -ge 160 -and $c.G -ge 100 -and $c.B -le 60) { $counts.AMBER++ }
+                elseif ($c.R -ge 160 -and $c.G -le 70 -and $c.B -le 70) { $counts.RED++ }
+            }
+            ($counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key
+        } finally {
+            $bmp.Dispose()
+        }
+    }
+
+    try {
+        New-Item -ItemType Directory $problemDir, $failDir, $extraDir -Force | Out-Null
+        Set-Content "$problemDir\ok.txt" 'readable-file' -NoNewline
+        Set-Content "$problemDir\busy.db" 'locked-non-empty-file' -NoNewline
+        Set-Content "$failDir\a.txt" 'will-become-unreadable' -NoNewline
+        Set-Content "$extraDir\a.txt" 'extra-folder-file' -NoNewline
+
+        Good add $problemDir | Out-Null
+        Good add $failDir | Out-Null
+        Good add $extraDir | Out-Null
+
+        # Create a real Day-1 AMBER problem on BarProblem (locked non-empty file).
+        $lockBusy = [IO.File]::Open("$problemDir\busy.db", [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        Register-FileLock $lockBusy
+        Good sync $problemDir | Out-Null
+
+        Open-Window
+        $amberBar = Wait-For { @(Get-Shown | Where-Object Name -like '*BarProblem*will try again*')[-1] } 'Bar did not show the real AMBER problem on BarProblem' 20
+        Need ((& $getBarTone $amberBar) -eq 'AMBER') "Expected AMBER bar before click, got $(& $getBarTone $amberBar)"
+
+        # 1. Protect Folder on Saves (already in the list) while BarProblem is AMBER:
+        #    green confirmation comes (capture picture for the owner), then AMBER returns after ~5s.
+        Select-Row 'Saves' $normal
+        Press 'Protect Folder'
+        $greenBar = Wait-For { @(Get-Shown | Where-Object Name -like '✔ Saves is backed up (* file*)')[-1] } 'Bar did not show green confirmation after Protect Folder' 20
+        $greenTone = & $getBarTone $greenBar "$Results\pictures\bar-done-green.png"
+        Need ($greenTone -eq 'GREEN') "Expected GREEN bar for Saves backup, got $greenTone"
+
+        $amberBack = Wait-For { @(Get-Shown | Where-Object Name -like '*BarProblem*will try again*')[-1] } 'Bar did not return to AMBER after 5 seconds' 15
+        Need ((& $getBarTone $amberBack) -eq 'AMBER') "Expected AMBER bar after 5s expiry, got $(& $getBarTone $amberBack)"
+
+        # 2. A backup that really fails: RED, never green, with reason in the bottom orange line.
+        icacls $failDir /deny "${env:USERNAME}:(R)" | Out-Null
+        $deniedFailDir = $true
+        Scroll-ListDown
+        Select-Row 'BarFail' $failDir
+        Press 'Protect Folder'
+        $redBar = Wait-For { @(Get-Shown | Where-Object Name -like 'BarFail was not backed up')[-1] } 'Bar did not show red failure message for BarFail' 20
+        $redTone = & $getBarTone $redBar
+        Need ($redTone -eq 'RED') "Expected RED bar for failed backup, got $redTone"
+        Wait-For { @(Get-Shown | Where-Object Name -like '*source unreadable*')[-1] } 'Bottom status line did not show the failure reason' 10 | Out-Null
+        icacls $failDir /remove:d $env:USERNAME | Out-Null
+        $deniedFailDir = $false
+
+        # 3. Toggle Auto-Restore replaces the bar immediately with green on/off message.
+        Select-Row 'BarExtra' $extraDir
+        Press 'Toggle Auto-Restore'
+        $toggleOff = Wait-For { @(Get-Shown | Where-Object Name -like '✔ Auto-Restore is off for BarExtra')[-1] } 'Bar did not show green Auto-Restore off message' 20
+        Need ((& $getBarTone $toggleOff) -eq 'GREEN') "Expected GREEN bar for Auto-Restore off, got $(& $getBarTone $toggleOff)"
+
+        Press 'Toggle Auto-Restore'
+        $toggleOn = Wait-For { @(Get-Shown | Where-Object Name -like '✔ Auto-Restore is on for BarExtra')[-1] } 'Bar did not show green Auto-Restore on message' 20
+        Need ((& $getBarTone $toggleOn) -eq 'GREEN') "Expected GREEN bar for Auto-Restore on, got $(& $getBarTone $toggleOn)"
+
+        # 4. Stop Protecting shows green no-longer-protected message.
+        Press 'Stop Protecting'
+        Answer 'Confirm Remove' 'Yes' "*'BarExtra'*"
+        Answer 'Delete Backup?' 'Yes'
+        Answer 'Done' 'OK' '*fully removed*'
+        $stoppedBar = Wait-For { @(Get-Shown | Where-Object Name -like '✔ BarExtra is no longer protected')[-1] } 'Bar did not show green Stop Protecting message' 20
+        Need ((& $getBarTone $stoppedBar) -eq 'GREEN') "Expected GREEN bar for Stop Protecting, got $(& $getBarTone $stoppedBar)"
+
+        # 5. Solve the problem on BarProblem (and remove BarFail) -> after 5s, fresh health turns GREEN immediately (not after 30s).
+        $lockBusy.Dispose(); $lockBusy = $null
+        Good remove $failDir --delete-backup --yes | Out-Null
+        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'Window did not refresh after removing BarFail' 15 | Out-Null
+        Scroll-ListDown
+        Select-Row 'BarProblem' $problemDir
+        Press 'Protect Folder'
+        $solvedBar = Wait-For { @(Get-Shown | Where-Object Name -like '✔ BarProblem is backed up (* file*)')[-1] } 'Bar did not show green confirmation for solved BarProblem' 20
+        Need ((& $getBarTone $solvedBar) -eq 'GREEN') "Expected GREEN bar for solved BarProblem, got $(& $getBarTone $solvedBar)"
+        $freshGreen = Wait-For { @(Get-Shown | Where-Object Name -like '✔ * folders protected*')[-1] } 'Bar did not return to fresh GREEN normal status right after 5s' 15
+        Need ((& $getBarTone $freshGreen) -eq 'GREEN') "Expected fresh GREEN normal bar after solving problem, got $(& $getBarTone $freshGreen)"
+
+        'amber -> green done (picture saved) -> amber back, red on failure, green on Toggle and Stop Protecting, fresh green after solving'
+    } finally {
+        Close-Window
+        if ($lockBusy) { try { $lockBusy.Dispose() } catch {}; $lockBusy = $null }
+        if ($deniedFailDir) { icacls $failDir /remove:d $env:USERNAME 2>$null | Out-Null }
+        foreach ($d in @($problemDir, $failDir, $extraDir)) {
+            Lr-Run remove $d --delete-backup --yes | Out-Null
+            Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Good sync | Out-Null
+    }
+    Need ((Get-Protected) -eq $before) 'The list is different afterwards'
+    }
+}
+
 Test 'A restore names the program that has the folder open' {
     $before = Get-Protected
     $folder = "$data\Open folder"

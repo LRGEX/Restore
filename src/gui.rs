@@ -1214,24 +1214,19 @@ pub fn run() -> Option<std::path::PathBuf> {
         std::thread::spawn(ops::mark_known_game_folders);
     }
     let h = health::get_health();
-    let init_health_text: slint::SharedString = if h.reason.is_empty() {
-        format!(" {} ", h.label).into()
-    } else {
-        format!(" {} - {} ", h.label, h.reason).into()
-    };
-    let init_health_color = match h.status.as_str() {
-        "GREEN" => slint::Color::from_rgb_u8(76, 175, 80),
-        "AMBER" => slint::Color::from_rgb_u8(200, 140, 0),
-        _ => slint::Color::from_rgb_u8(200, 30, 30),
-    };
-    app.set_health_text(init_health_text.clone());
-    app.set_health_color(init_health_color);
+    let bar_state: std::sync::Arc<std::sync::Mutex<TopBarState>> =
+        std::sync::Arc::new(std::sync::Mutex::new(TopBarState::new(
+            BarDisplay::from_health(&h),
+            cfg0.unread,
+        )));
+    apply_bar(&app, &bar_state, std::time::Instant::now());
     update_rc_label(&app);
 
     // --- Browse ---
     // Runs on background thread to avoid rfd dialogs appearing behind Slint window
     {
         let w = app.as_weak();
+        let bar = bar_state.clone();
         app.on_browse_clicked(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
             let current = a.get_source_text().to_string();
@@ -1243,6 +1238,7 @@ pub fn run() -> Option<std::path::PathBuf> {
             if let Some(folder) = dialog.pick_folder() {
                 let p = folder.to_string_lossy().to_string();
                 let w = w.clone();
+                let bar = bar.clone();
                 // MessageDialog + config update on background thread (appears on top)
                 std::thread::spawn(move || {
                     let live_cfg = config::load_config();
@@ -1259,18 +1255,41 @@ pub fn run() -> Option<std::path::PathBuf> {
                         };
                         match add_res {
                             Ok(outcome) => {
-                                let msg = match ops::sync_one(&outcome.path, true) {
+                                let status = format!("Compressing {}...", outcome.name);
+                                let busy = bar_backing_up(&outcome.name);
+                                let bar_busy = bar.clone();
+                                let _ = w.upgrade_in_event_loop(move |a| {
+                                    a.set_operation_running(true);
+                                    a.set_status_text(status.into());
+                                    show_in_progress_bar_notice(&a, &bar_busy, busy);
+                                });
+                                let sync_res = ops::sync_one(&outcome.path, true);
+                                let notice = bar_backup_result(
+                                    &outcome.name,
+                                    sync_res.as_ref().map_err(|e| e.as_str()),
+                                );
+                                let msg = match sync_res {
                                     Ok(r) => r.message,
                                     Err(e) => e,
                                 };
                                 let p_ui = outcome.path;
+                                let w_done = w.clone();
+                                let bar_done = bar.clone();
                                 w.upgrade_in_event_loop(move |a| {
                                     a.set_source_text(p_ui.into());
+                                    a.set_operation_running(false);
                                     a.set_status_text(msg.into());
                                     refresh_folders(&a);
+                                    show_timed_bar_notice(&a, &w_done, &bar_done, notice);
                                 }).ok();
                             }
                             Err(err) => {
+                                let notice = bar_backup_result(&leaf, Err(&err));
+                                let w_err = w.clone();
+                                let bar_err = bar.clone();
+                                let _ = w.upgrade_in_event_loop(move |a| {
+                                    show_timed_bar_notice(&a, &w_err, &bar_err, notice);
+                                });
                                 rfd::MessageDialog::new()
                                     .set_title("Error")
                                     .set_description(&err)
@@ -1293,6 +1312,7 @@ pub fn run() -> Option<std::path::PathBuf> {
     // --- Backup Folder ---
     {
         let w = app.as_weak();
+        let bar = bar_state.clone();
         app.on_link_clicked(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
                 let path = a.get_source_text().to_string();
@@ -1306,14 +1326,24 @@ pub fn run() -> Option<std::path::PathBuf> {
                     let leaf_name = ops::leaf_name(&path);
                     a.set_status_text(format!("Compressing {}...", leaf_name).into());
                     a.set_operation_running(true);
+                    show_in_progress_bar_notice(&a, &bar, bar_backing_up(&leaf_name));
                     let w2 = w.clone();
+                    let bar2 = bar.clone();
                     std::thread::spawn(move || {
-                        let msg = match ops::sync_one(&path, true) {
+                        let sync_res = ops::sync_one(&path, true);
+                        let notice = bar_backup_result(
+                            &leaf_name,
+                            sync_res.as_ref().map_err(|e| e.as_str()),
+                        );
+                        let msg = match sync_res {
                             Ok(r) => r.message,
                             Err(e) => e,
                         };
+                        let w_done = w2.clone();
                         w2.upgrade_in_event_loop(move |a| {
-                            a.set_operation_running(false); a.set_status_text(msg.into());
+                            a.set_operation_running(false);
+                            a.set_status_text(msg.into());
+                            show_timed_bar_notice(&a, &w_done, &bar2, notice);
                         }).ok();
                     });
                     return;
@@ -1322,6 +1352,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                 let prompt = format!("Enable auto-restore for '{}'?", leaf);
                 let unread = cfg.unread;
                 let w3 = w.clone();
+                let bar3 = bar.clone();
                 // Run the dialog, config save (which may consult the games list), and
                 // initial sync on a worker thread so the window is never blocked.
                 std::thread::spawn(move || {
@@ -1331,6 +1362,12 @@ pub fn run() -> Option<std::path::PathBuf> {
                     let outcome = match add_res {
                         Ok(o) => o,
                         Err(err) => {
+                            let notice = bar_backup_result(&leaf, Err(&err));
+                            let w_err = w3.clone();
+                            let bar_err = bar3.clone();
+                            let _ = w3.upgrade_in_event_loop(move |a| {
+                                show_timed_bar_notice(&a, &w_err, &bar_err, notice);
+                            });
                             rfd::MessageDialog::new()
                                 .set_title("Error")
                                 .set_description(&err)
@@ -1340,18 +1377,28 @@ pub fn run() -> Option<std::path::PathBuf> {
                         }
                     };
                     let status = format!("Compressing {}...", outcome.name);
+                    let busy = bar_backing_up(&outcome.name);
+                    let bar_busy = bar3.clone();
                     let _ = w3.upgrade_in_event_loop(move |a| {
                         a.set_operation_running(true);
                         a.set_status_text(status.into());
+                        show_in_progress_bar_notice(&a, &bar_busy, busy);
                     });
-                    let msg = match ops::sync_one(&outcome.path, true) {
+                    let sync_res = ops::sync_one(&outcome.path, true);
+                    let notice = bar_backup_result(
+                        &outcome.name,
+                        sync_res.as_ref().map_err(|e| e.as_str()),
+                    );
+                    let msg = match sync_res {
                         Ok(r) => r.message,
                         Err(e) => e,
                     };
+                    let w_done = w3.clone();
                     w3.upgrade_in_event_loop(move |a| {
                         refresh_folders(&a);
                         a.set_operation_running(false);
                         a.set_status_text(msg.into());
+                        show_timed_bar_notice(&a, &w_done, &bar3, notice);
                     }).ok();
                 });
         });
@@ -1462,6 +1509,7 @@ pub fn run() -> Option<std::path::PathBuf> {
     // --- Toggle Auto-Restore ---
     {
         let w = app.as_weak();
+        let bar = bar_state.clone();
         app.on_toggle_clicked(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
                 let cfg = config::load_config();
@@ -1482,10 +1530,11 @@ pub fn run() -> Option<std::path::PathBuf> {
                 if i >= cfg.junctions.len() { return; }
                 let source_path = cfg.junctions[i].source_path.clone();
                 match ops::toggle_auto_restore(&source_path) {
-                    Ok((_, ar)) => {
+                    Ok((name, ar)) => {
                         refresh_folders(&a);
                         a.set_status_text(format!("Auto-restore {}.", if ar { "ON" } else { "OFF" }).into());
                         a.set_selected_index(idx);
+                        show_timed_bar_notice(&a, &w, &bar, bar_auto_restore_toggled(&name, ar));
                     }
                     Err(err) => {
                         rfd::MessageDialog::new()
@@ -1501,6 +1550,7 @@ pub fn run() -> Option<std::path::PathBuf> {
     // --- Remove (button + Tools menu) ---
     {
         let w = app.as_weak();
+        let bar = bar_state.clone();
         app.on_remove_clicked(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
             let cfg = config::load_config();
@@ -1540,6 +1590,8 @@ pub fn run() -> Option<std::path::PathBuf> {
             };
             a.set_selected_index(-1);
             refresh_folders(&a);
+            let removed_notice = bar_stopped_protecting(&name);
+            show_timed_bar_notice(&a, &w, &bar, removed_notice.clone());
 
             if has_backup {
                 let delete_backup = rfd::MessageDialog::new()
@@ -1548,6 +1600,8 @@ pub fn run() -> Option<std::path::PathBuf> {
                     .set_buttons(rfd::MessageButtons::YesNo)
                     .show() == rfd::MessageDialogResult::Yes;
                 if delete_backup {
+                    let w2 = w.clone();
+                    let bar2 = bar.clone();
                     std::thread::spawn(move || {
                         match ops::delete_folder_backup(&resolved_path, 10_000) {
                             Ok(_) => {
@@ -1556,6 +1610,10 @@ pub fn run() -> Option<std::path::PathBuf> {
                                     .set_description(&format!("'{}' and its backup fully removed.", name))
                                     .set_buttons(rfd::MessageButtons::Ok)
                                     .show();
+                                let w_done = w2.clone();
+                                let _ = w2.upgrade_in_event_loop(move |a| {
+                                    show_timed_bar_notice(&a, &w_done, &bar2, removed_notice);
+                                });
                             }
                             Err(err) => {
                                 let title = if err.contains("sync is running") { "Busy" } else { "Error" };
@@ -1573,6 +1631,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                         .set_description(&format!("'{}' removed from sync list.\nBackup files kept.", name))
                         .set_buttons(rfd::MessageButtons::Ok)
                         .show();
+                    show_timed_bar_notice(&a, &w, &bar, removed_notice);
                 }
             } else {
                 rfd::MessageDialog::new()
@@ -1580,6 +1639,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                     .set_description(&format!("'{}' removed from sync list.", name))
                     .set_buttons(rfd::MessageButtons::Ok)
                     .show();
+                show_timed_bar_notice(&a, &w, &bar, removed_notice);
             }
         });
     }
@@ -1917,6 +1977,7 @@ pub fn run() -> Option<std::path::PathBuf> {
     // Find Game Saves: confirm — add only SELECTED saves, backup on worker thread
     {
         let w = app.as_weak();
+        let bar = bar_state.clone();
         app.on_findgames_confirm(move || {
             let a = match w.upgrade() { Some(a) => a, None => return };
             a.set_findgames_visible(false);
@@ -1930,6 +1991,7 @@ pub fn run() -> Option<std::path::PathBuf> {
             if selected.is_empty() { return; }
             // Heavy work on a worker thread — reuses the add+backup loop
             let w2 = w.clone();
+            let bar2 = bar.clone();
             std::thread::spawn(move || {
                 let mut start_new = false;
                 if config::load_config().unread {
@@ -1938,9 +2000,14 @@ pub fn run() -> Option<std::path::PathBuf> {
                     }
                     start_new = true;
                 }
-                let mut added = 0;
-                let mut failed = 0;
-                for (p, _reason) in &selected {
+                let total = selected.len();
+                let mut complete_ok = 0usize;
+                let mut incomplete_ok = 0usize;
+                let mut failed = 0usize;
+                let mut attempted = 0usize;
+                let mut single_outcome: Option<BarDisplay> = None;
+
+                for (idx, (p, _reason)) in selected.iter().enumerate() {
                     let add_res = if start_new {
                         start_new = false;
                         ops::start_new_list_and_add_folder(p, true, true)
@@ -1949,13 +2016,29 @@ pub fn run() -> Option<std::path::PathBuf> {
                     };
                     match add_res {
                         Ok(outcome) if outcome.already_tracked => continue,
-                        Ok(outcome) => match ops::sync_one_pair(&outcome.path, true, false) {
-                            Ok(r) if r.outcome == "ok" => added += 1,
-                            _ => failed += 1,
-                        },
+                        Ok(outcome) => {
+                            attempted += 1;
+                            let busy = bar_backing_up_many(&outcome.name, idx + 1, total);
+                            let bar_busy = bar2.clone();
+                            let _ = w2.upgrade_in_event_loop(move |a| {
+                                show_in_progress_bar_notice(&a, &bar_busy, busy);
+                            });
+                            let sync_res = ops::sync_one_pair(&outcome.path, true, false);
+                            single_outcome = Some(bar_backup_result(
+                                &outcome.name,
+                                sync_res.as_ref().map_err(|e| e.as_str()),
+                            ));
+                            match sync_res {
+                                Ok(r) if r.outcome == "ok" && r.incomplete => incomplete_ok += 1,
+                                Ok(r) if r.outcome == "ok" => complete_ok += 1,
+                                _ => failed += 1,
+                            }
+                        }
                         Err(err) => {
+                            attempted += 1;
                             failed += 1;
                             let leaf = ops::leaf_name(p);
+                            single_outcome = Some(bar_backup_result(&leaf, Err(&err)));
                             let msg = if err.contains("Could not save") {
                                 format!("Could not save config — '{}' NOT added", leaf)
                             } else {
@@ -1967,15 +2050,27 @@ pub fn run() -> Option<std::path::PathBuf> {
                         }
                     }
                 }
+                let added = complete_ok + incomplete_ok;
                 // ALWAYS update health + status — never leave the lamp stuck amber
                 let done_msg = if failed > 0 {
                     format!("Added {} folder(s), {} failed — check sync log", added, failed)
                 } else {
                     format!("Added {} folder(s)", added)
                 };
+                let bar_notice = if attempted == 1 {
+                    single_outcome
+                } else if attempted > 1 {
+                    Some(bar_batch_backup_result(complete_ok, incomplete_ok, failed))
+                } else {
+                    None
+                };
+                let w_done = w2.clone();
                 let _ = w2.upgrade_in_event_loop(move |a| {
                     a.set_status_text(done_msg.into());
                     refresh_folders(&a);
+                    if let Some(notice) = bar_notice {
+                        show_timed_bar_notice(&a, &w_done, &bar2, notice);
+                    }
                 });
             });
         });
@@ -2290,12 +2385,6 @@ pub fn run() -> Option<std::path::PathBuf> {
         });
     }
 
-    // Shared cache for last health result (avoids schtasks on every 3s tick).
-    // Seeded with the initial startup health so the first progress tick never
-    // overwrites the banner back to "Checking..." for 30 seconds.
-    let health_cache: std::sync::Arc<std::sync::Mutex<(slint::SharedString, slint::Color)>> =
-        std::sync::Arc::new(std::sync::Mutex::new((init_health_text, init_health_color)));
-
     // --- Input dialog OK handler (routes by input-mode) ---
     {
         let w = app.as_weak();
@@ -2414,7 +2503,7 @@ pub fn run() -> Option<std::path::PathBuf> {
     let progress_timer = slint::Timer::default();
     {
         let w = app.as_weak();
-        let cache = health_cache.clone();
+        let bar = bar_state.clone();
         let unread_notified_tick = unread_notified.clone();
         // v1.6.1 self-heal state: (heal_tried, heal_running) — one attempt per launch.
         let heal_state = std::sync::Arc::new(std::sync::Mutex::new((false, false)));
@@ -2432,11 +2521,9 @@ pub fn run() -> Option<std::path::PathBuf> {
                 last_cfg_state = Some(state);
                 refresh_folders(&a);
                 if state.0 {
-                    let text: slint::SharedString = format!(" {} ", config::unread_label()).into();
-                    let red = slint::Color::from_rgb_u8(200, 30, 30);
-                    *cache.lock().unwrap() = (text.clone(), red);
-                    a.set_health_text(text);
-                    a.set_health_color(red);
+                    if let Ok(mut b) = bar.lock() {
+                        b.set_unread(true);
+                    }
                     if !unread_notified_tick.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         std::thread::spawn(show_unread_list_dialog);
                     }
@@ -2444,33 +2531,17 @@ pub fn run() -> Option<std::path::PathBuf> {
                     // File became readable again (or user imported / started a new list):
                     // reset notification latch and refresh health immediately without restart.
                     unread_notified_tick.store(false, std::sync::atomic::Ordering::Release);
-                    let w_rec = w.clone();
-                    let cache_rec = cache.clone();
-                    std::thread::spawn(move || {
-                        let h = health::get_health();
-                        let text: slint::SharedString = if h.reason.is_empty() {
-                            format!(" {} ", h.label).into()
-                        } else {
-                            format!(" {} - {} ", h.label, h.reason).into()
-                        };
-                        let color = match h.status.as_str() {
-                            "GREEN" => slint::Color::from_rgb_u8(76, 175, 80),
-                            "AMBER" => slint::Color::from_rgb_u8(200, 140, 0),
-                            _ => slint::Color::from_rgb_u8(200, 30, 30),
-                        };
-                        let _ = w_rec.upgrade_in_event_loop(move |a| {
-                            *cache_rec.lock().unwrap() = (text.clone(), color);
-                            a.set_health_text(text);
-                            a.set_health_color(color);
-                        });
-                    });
+                    if let Ok(mut b) = bar.lock() {
+                        b.set_unread(false);
+                    }
+                    spawn_health_refresh(w.clone(), bar.clone());
                 }
             }
 
             spin = (spin + 1) % 8;
             const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
-            match synclog::read_status() {
+            let sync_display = match synclog::read_status() {
                 Some(s) if s.phase < 3 => {
                     // Liveness: heartbeat stale AND pid gone => the sync process died.
                     // v1.6.1 SELF-HEAL: escalate, don't panic —
@@ -2478,11 +2549,9 @@ pub fn run() -> Option<std::path::PathBuf> {
                     //   heal finished AND still dead: honest red with time+phase.
                     // One heal per app launch — a machine killing every sync
                     // must not loop retries forever.
-                    let now = std::time::SystemTime::now()
+                    let now_u64 = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                    if now.saturating_sub(s.heartbeat) > 15 && !synclog::is_our_pid(s.pid) {
-                        let heal_state = heal_state.clone();
-                        let w_heal = w.clone();
+                    if now_u64.saturating_sub(s.heartbeat) > 15 && !synclog::is_our_pid(s.pid) {
                         use chrono::TimeZone;
                         let interrupted_at = chrono::Local
                             .timestamp_opt(s.heartbeat as i64, 0)
@@ -2491,7 +2560,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                             .unwrap_or_else(|| "?".into());
                         let label = s.label.clone();
                         let (tried, running) = {
-                            let mut st = heal_state.lock().unwrap();
+                            let st = heal_state.lock().unwrap();
                             (st.0, st.1)
                         };
                         if !tried && !running {
@@ -2508,59 +2577,67 @@ pub fn run() -> Option<std::path::PathBuf> {
                                 let mut st = hs.lock().unwrap();
                                 st.1 = false; // heal finished (success or not)
                             });
-                            a.set_health_text(" Resuming interrupted sync… ".into());
-                            a.set_health_color(slint::Color::from_rgb_u8(200, 140, 0));
-                            return;
-                        }
-                        if running {
+                            Some(BarDisplay::new(BarTone::Amber, "Resuming interrupted sync…"))
+                        } else if running {
                             // Heal in flight — calm amber until it finishes.
-                            a.set_health_text(" Resuming interrupted sync… ".into());
-                            a.set_health_color(slint::Color::from_rgb_u8(200, 140, 0));
-                            return;
-                        }
-                        // Heal already ran and the status is STILL dead → real problem.
-                        a.set_health_text(format!(" Sync interrupted at {} ({}) — auto-resume failed. Run a backup or check the log. ", interrupted_at, label).into());
-                        a.set_health_color(slint::Color::from_rgb_u8(200, 30, 30));
-                        return;
-                    }
-                    let pct = if s.bytes_total > 0 { s.bytes_done * 100 / s.bytes_total } else { 0 };
-                    let text = match s.phase {
-                        // v1.7.1: phase 0 shows %/MB/s/ETA when totals are known (the
-                        // hash/checking phase pre-sets totals). The REAL walk phase has
-                        // no totals yet — falls back to plain file count.
-                        0 => {
-                            if s.bytes_total > 0 {
-                                let pct = s.bytes_done * 100 / s.bytes_total;
+                            Some(BarDisplay::new(BarTone::Amber, "Resuming interrupted sync…"))
+                        } else {
+                            // Heal already ran and the status is STILL dead → real problem.
+                            Some(BarDisplay::new(
+                                BarTone::Red,
                                 format!(
-                                    " {} {} — {}%  ({}/{} MB, {:.0} MB/s, {}{}) ",
-                                    FRAMES[spin], s.label, pct,
-                                    s.bytes_done / 1_048_576, s.bytes_total / 1_048_576,
-                                    s.bytes_done as f64 / 1_048_576.0 / s.elapsed,
-                                    fmt_dur(s.elapsed),
-                                    if s.eta > 0 { format!(", ~{} left", fmt_dur(s.eta as f64)) } else { String::new() }
-                                )
-                            } else {
-                                format!(" {} {} — {} files ", FRAMES[spin], s.label, s.files_done)
-                            }
+                                    "Sync interrupted at {} ({}) — auto-resume failed. Run a backup or check the log.",
+                                    interrupted_at, label
+                                ),
+                            ))
                         }
-                        2 => format!(" {} Finalizing {} ", FRAMES[spin], s.label),
-                        _ => format!(
-                            " {} {} — {}%  ({}/{} MB, {:.0} MB/s, {}{}) ",
-                            FRAMES[spin], s.label, pct,
-                            s.bytes_done / 1_048_576, s.bytes_total / 1_048_576,
-                            s.bytes_done as f64 / 1_048_576.0 / s.elapsed,
-                            fmt_dur(s.elapsed),
-                            if s.eta > 0 { format!(", ~{} left", fmt_dur(s.eta as f64)) } else { String::new() }
-                        ),
-                    };
-                    a.set_health_text(text.into());
-                    a.set_health_color(slint::Color::from_rgb_u8(200, 140, 0));
+                    } else {
+                        let pct = if s.bytes_total > 0 { s.bytes_done * 100 / s.bytes_total } else { 0 };
+                        let text = match s.phase {
+                            // v1.7.1: phase 0 shows %/MB/s/ETA when totals are known (the
+                            // hash/checking phase pre-sets totals). The REAL walk phase has
+                            // no totals yet — falls back to plain file count.
+                            0 => {
+                                if s.bytes_total > 0 {
+                                    let pct = s.bytes_done * 100 / s.bytes_total;
+                                    format!(
+                                        "{} {} — {}%  ({}/{} MB, {:.0} MB/s, {}{})",
+                                        FRAMES[spin], s.label, pct,
+                                        s.bytes_done / 1_048_576, s.bytes_total / 1_048_576,
+                                        s.bytes_done as f64 / 1_048_576.0 / s.elapsed,
+                                        fmt_dur(s.elapsed),
+                                        if s.eta > 0 { format!(", ~{} left", fmt_dur(s.eta as f64)) } else { String::new() }
+                                    )
+                                } else {
+                                    format!("{} {} — {} files", FRAMES[spin], s.label, s.files_done)
+                                }
+                            }
+                            2 => format!("{} Finalizing {}", FRAMES[spin], s.label),
+                            _ => format!(
+                                "{} {} — {}%  ({}/{} MB, {:.0} MB/s, {}{})",
+                                FRAMES[spin], s.label, pct,
+                                s.bytes_done / 1_048_576, s.bytes_total / 1_048_576,
+                                s.bytes_done as f64 / 1_048_576.0 / s.elapsed,
+                                fmt_dur(s.elapsed),
+                                if s.eta > 0 { format!(", ~{} left", fmt_dur(s.eta as f64)) } else { String::new() }
+                            ),
+                        };
+                        Some(BarDisplay::new(BarTone::Amber, text))
+                    }
                 }
-                _ => {
-                    let cached = cache.lock().unwrap();
-                    a.set_health_text(cached.0.clone());
-                    a.set_health_color(cached.1);
-                }
+                _ => None,
+            };
+
+            let now = std::time::Instant::now();
+            let expired = if let Ok(mut b) = bar.lock() {
+                b.set_sync_progress(sync_display);
+                b.expire_if_due(now)
+            } else {
+                false
+            };
+            apply_bar(&a, &bar, now);
+            if expired {
+                spawn_health_refresh(w.clone(), bar.clone());
             }
         });
     }
@@ -2569,47 +2646,23 @@ pub fn run() -> Option<std::path::PathBuf> {
     let health_timer = slint::Timer::default();
     {
         let w = app.as_weak();
-        let cache = health_cache.clone();
+        let bar = bar_state.clone();
         health_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(30), move || {
             // L-4: get_health() spawns powershell.exe (0.3-1s) — doing that on the
             // UI thread stalls the event loop every 30s. Do the work on a thread,
             // post the result back via the event loop.
-            let w2 = w.clone();
-            let cache_tick = cache.clone(); // FnMut timer: fresh Arc clone per tick
-            std::thread::spawn(move || {
-                let h = health::get_health();
-                let text: slint::SharedString = if h.reason.is_empty() {
-                    format!(" {} ", h.label).into()
-                } else {
-                    format!(" {} - {} ", h.label, h.reason).into()
-                };
-                let color = match h.status.as_str() {
-                    "GREEN" => slint::Color::from_rgb_u8(76, 175, 80),
-                    "AMBER" => slint::Color::from_rgb_u8(200, 140, 0),
-                    _ => slint::Color::from_rgb_u8(200, 30, 30),
-                };
-                let syncing = synclog::read_status().map_or(false, |s| s.phase < 3);
-                let _ = w2.upgrade_in_event_loop(move |a| {
-                    // Cache write happens on the UI thread.
-                    *cache_tick.lock().unwrap() = (text.clone(), color);
-                    // Don't overwrite health bar with "OK" while a sync runs —
-                    // the progress timer (3s) owns the display then.
-                    if !syncing {
-                        a.set_health_text(text);
-                        a.set_health_color(color);
-                    }
-                });
-            });
+            spawn_health_refresh(w.clone(), bar.clone());
 
             // Migration check: only spawn thread if marker exists (cheap file check).
             // Zero threads in steady state.
             // run migration on a background thread. Mutex prevents races.
             // The user never needs to close/reopen — just restore + play.
             if crate::sync::migration_marker_exists() {
-            let w_mig = w.clone();
-            std::thread::spawn(move || {
-                run_save_migration(&w_mig);
-            });
+                let w_mig = w.clone();
+                let bar_mig = bar.clone();
+                std::thread::spawn(move || {
+                    run_save_migration(&w_mig, &bar_mig);
+                });
             } // end migration_marker_exists gate
         });
     }
@@ -2647,7 +2700,7 @@ pub fn run() -> Option<std::path::PathBuf> {
     }
 
     // Run all post-launch checks (migration, future checks, etc.)
-    run_post_launch_checks(&app.as_weak());
+    run_post_launch_checks(&app.as_weak(), &bar_state);
 
     // Close guard: warn user if compression or restore is running
     let w_close = app.as_weak();
@@ -2690,8 +2743,12 @@ pub fn run() -> Option<std::path::PathBuf> {
 //   4. If a check is slow (network, heavy I/O), spawn its OWN thread inside it
 //      so it doesn't block checks after it.
 //
-fn run_post_launch_checks(weak: &slint::Weak<App>) {
+fn run_post_launch_checks(
+    weak: &slint::Weak<App>,
+    bar: &std::sync::Arc<std::sync::Mutex<TopBarState>>,
+) {
     let w = weak.clone();
+    let bar = bar.clone();
     std::thread::spawn(move || {
         // Let the UI settle before doing any work
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -2701,7 +2758,7 @@ fn run_post_launch_checks(weak: &slint::Weak<App>) {
         use std::panic::{self, AssertUnwindSafe};
 
         // --- Current checks ---
-        let _ = panic::catch_unwind(AssertUnwindSafe(|| { run_save_migration(&w); }));
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| { run_save_migration(&w, &bar); }));
 
         // --- Future checks go here ---
         // let _ = panic::catch_unwind(AssertUnwindSafe(|| { run_update_check(&w); }));
@@ -2713,15 +2770,20 @@ fn run_post_launch_checks(weak: &slint::Weak<App>) {
 /// Only fires if restore happened recently (marker file exists).
 /// Migrates saves from old numeric ID folders to new empty ones.
 /// Non-destructive: never overwrites, never deletes.
-fn run_save_migration(w: &slint::Weak<App>) {
+fn run_save_migration(
+    w: &slint::Weak<App>,
+    bar: &std::sync::Arc<std::sync::Mutex<TopBarState>>,
+) {
     let migrations = crate::sync::run_migration_check();
     if migrations.is_empty() { return; }
 
     // Only show completed moves in the health bar (never REFUSED or Failed).
     if let Some(msg) = migrations.iter().find_map(crate::sync::MigrationOutcome::moved_message) {
-        let msg = msg.to_string();
+        let notice = BarDisplay::new(BarTone::Green, msg.trim());
+        let w_done = w.clone();
+        let bar_done = bar.clone();
         let _ = w.upgrade_in_event_loop(move |a| {
-            a.set_health_text(msg.into());
+            show_timed_bar_notice(&a, &w_done, &bar_done, notice);
         });
     }
 }
@@ -3193,9 +3255,383 @@ fn toggle_rightclick(enable: bool) {
     let _ = ops::set_rightclick_enabled(enable, None);
 }
 
+// ==================== TOP STATUS BAR (SINGLE SOURCE OF TRUTH) ====================
+
+const BAR_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(5);
+const BAR_NAME_MAX_CHARS: usize = 28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarTone {
+    Green,
+    Amber,
+    Red,
+}
+
+impl BarTone {
+    fn color(self) -> slint::Color {
+        match self {
+            BarTone::Green => slint::Color::from_rgb_u8(76, 175, 80),
+            BarTone::Amber => slint::Color::from_rgb_u8(200, 140, 0),
+            BarTone::Red => slint::Color::from_rgb_u8(200, 30, 30),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BarDisplay {
+    text: String,
+    tone: BarTone,
+}
+
+impl BarDisplay {
+    fn new(tone: BarTone, text: impl Into<String>) -> Self {
+        Self { text: text.into(), tone }
+    }
+
+    fn from_health(h: &health::HealthResult) -> Self {
+        let text = if h.reason.is_empty() {
+            h.label.clone()
+        } else {
+            format!("{} - {}", h.label, h.reason)
+        };
+        let tone = match h.status.as_str() {
+            "GREEN" => BarTone::Green,
+            "AMBER" => BarTone::Amber,
+            _ => BarTone::Red,
+        };
+        Self { text, tone }
+    }
+
+    fn padded_text(&self) -> slint::SharedString {
+        format!(" {} ", self.text).into()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BarNotice {
+    InProgress(BarDisplay),
+    Timed {
+        display: BarDisplay,
+        expires_at: std::time::Instant,
+    },
+}
+
+struct TopBarState {
+    normal: BarDisplay,
+    unread: bool,
+    sync_progress: Option<BarDisplay>,
+    notice: Option<BarNotice>,
+    last_applied: Option<BarDisplay>,
+}
+
+impl TopBarState {
+    fn new(normal: BarDisplay, unread: bool) -> Self {
+        Self {
+            normal,
+            unread,
+            sync_progress: None,
+            notice: None,
+            last_applied: None,
+        }
+    }
+
+    fn set_normal(&mut self, display: BarDisplay) {
+        self.normal = display;
+    }
+
+    fn set_unread(&mut self, unread: bool) {
+        self.unread = unread;
+    }
+
+    fn set_sync_progress(&mut self, progress: Option<BarDisplay>) {
+        self.sync_progress = progress;
+    }
+
+    fn set_in_progress(&mut self, display: BarDisplay) {
+        self.notice = Some(BarNotice::InProgress(display));
+    }
+
+    fn set_timed(&mut self, display: BarDisplay, now: std::time::Instant) {
+        self.notice = Some(BarNotice::Timed {
+            display,
+            expires_at: now + BAR_NOTICE_DURATION,
+        });
+    }
+
+    /// Expires any timed notice whose 5-second window has elapsed.
+    /// Returns `true` when a notice just expired so the caller reads fresh health immediately.
+    fn expire_if_due(&mut self, now: std::time::Instant) -> bool {
+        let expired = matches!(
+            self.notice,
+            Some(BarNotice::Timed { expires_at, .. }) if now >= expires_at
+        );
+        if expired {
+            self.notice = None;
+        }
+        expired
+    }
+
+    /// ONE single resolver for what the top bar displays at `now`.
+    /// Priority:
+    /// 1. Unreadable folder list (red) — never hidden by any action notice.
+    /// 2. Live running sync / self-heal progress — never hidden by any action notice.
+    /// 3. Active user action notice (in-progress or within its 5-second window).
+    /// 4. Normal health status.
+    fn resolve(&self, now: std::time::Instant) -> BarDisplay {
+        if self.unread {
+            return BarDisplay::new(BarTone::Red, config::unread_label());
+        }
+        if let Some(ref prog) = self.sync_progress {
+            return prog.clone();
+        }
+        if let Some(ref notice) = self.notice {
+            match notice {
+                BarNotice::InProgress(d) => return d.clone(),
+                BarNotice::Timed { display, expires_at } if now < *expires_at => {
+                    return display.clone();
+                }
+                BarNotice::Timed { .. } => {}
+            }
+        }
+        self.normal.clone()
+    }
+}
+
+fn truncate_bar_name(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "Folder".to_string();
+    }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = trimmed.chars().take(keep).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn bar_backing_up(name: &str) -> BarDisplay {
+    BarDisplay::new(
+        BarTone::Amber,
+        format!("Backing up {}...", truncate_bar_name(name, BAR_NAME_MAX_CHARS)),
+    )
+}
+
+fn bar_backing_up_many(name: &str, index: usize, total: usize) -> BarDisplay {
+    if total <= 1 {
+        bar_backing_up(name)
+    } else {
+        BarDisplay::new(
+            BarTone::Amber,
+            format!(
+                "Backing up {} ({} of {})...",
+                truncate_bar_name(name, BAR_NAME_MAX_CHARS),
+                index,
+                total
+            ),
+        )
+    }
+}
+
+fn bar_backup_result(name: &str, result: Result<&ops::SyncPairResult, &str>) -> BarDisplay {
+    let short = truncate_bar_name(name, BAR_NAME_MAX_CHARS);
+    match result {
+        Ok(r) if r.outcome == "ok" && r.incomplete => BarDisplay::new(
+            BarTone::Amber,
+            format!("{} is backed up, but not completely", short),
+        ),
+        Ok(r) if r.outcome == "ok" => match r.files_backed_up {
+            Some(1) => BarDisplay::new(
+                BarTone::Green,
+                format!("✔ {} is backed up (1 file)", short),
+            ),
+            Some(n) => BarDisplay::new(
+                BarTone::Green,
+                format!("✔ {} is backed up ({} files)", short, n),
+            ),
+            None => BarDisplay::new(
+                BarTone::Green,
+                format!("✔ {} is backed up", short),
+            ),
+        },
+        _ => BarDisplay::new(BarTone::Red, format!("{} was not backed up", short)),
+    }
+}
+
+fn bar_batch_backup_result(
+    complete_ok: usize,
+    incomplete_ok: usize,
+    failed: usize,
+) -> BarDisplay {
+    let ok_total = complete_ok + incomplete_ok;
+    let folder_word = |n: usize| if n == 1 { "folder" } else { "folders" };
+    if failed > 0 && ok_total == 0 {
+        let verb = if failed == 1 { "was" } else { "were" };
+        BarDisplay::new(
+            BarTone::Red,
+            format!("{} {} {} not backed up", failed, folder_word(failed), verb),
+        )
+    } else if failed > 0 {
+        let verb = if failed == 1 { "was" } else { "were" };
+        BarDisplay::new(
+            BarTone::Red,
+            format!(
+                "{} {} backed up, {} {} not backed up",
+                ok_total,
+                folder_word(ok_total),
+                failed,
+                verb
+            ),
+        )
+    } else if incomplete_ok > 0 {
+        BarDisplay::new(
+            BarTone::Amber,
+            format!(
+                "{} {} backed up, {} not completely",
+                ok_total,
+                folder_word(ok_total),
+                incomplete_ok
+            ),
+        )
+    } else if complete_ok == 1 {
+        BarDisplay::new(BarTone::Green, "✔ 1 folder is backed up")
+    } else {
+        BarDisplay::new(
+            BarTone::Green,
+            format!("✔ {} folders are backed up", complete_ok),
+        )
+    }
+}
+
+fn bar_auto_restore_toggled(name: &str, enabled: bool) -> BarDisplay {
+    let short = truncate_bar_name(name, BAR_NAME_MAX_CHARS);
+    let state = if enabled { "on" } else { "off" };
+    BarDisplay::new(
+        BarTone::Green,
+        format!("✔ Auto-Restore is {} for {}", state, short),
+    )
+}
+
+fn bar_stopped_protecting(name: &str) -> BarDisplay {
+    let short = truncate_bar_name(name, BAR_NAME_MAX_CHARS);
+    BarDisplay::new(
+        BarTone::Green,
+        format!("✔ {} is no longer protected", short),
+    )
+}
+
+/// The ONLY place in the app that writes `health_text` and `health_color`.
+fn apply_bar(
+    app: &App,
+    bar: &std::sync::Arc<std::sync::Mutex<TopBarState>>,
+    now: std::time::Instant,
+) {
+    let Ok(mut b) = bar.lock() else { return };
+    let next = b.resolve(now);
+    if b.last_applied.as_ref() != Some(&next) {
+        app.set_health_text(next.padded_text());
+        app.set_health_color(next.tone.color());
+        b.last_applied = Some(next);
+    }
+}
+
+fn show_in_progress_bar_notice(
+    app: &App,
+    bar: &std::sync::Arc<std::sync::Mutex<TopBarState>>,
+    display: BarDisplay,
+) {
+    let now = std::time::Instant::now();
+    if let Ok(mut b) = bar.lock() {
+        b.set_in_progress(display);
+    }
+    apply_bar(app, bar, now);
+}
+
+fn show_timed_bar_notice(
+    app: &App,
+    w: &slint::Weak<App>,
+    bar: &std::sync::Arc<std::sync::Mutex<TopBarState>>,
+    display: BarDisplay,
+) {
+    let now = std::time::Instant::now();
+    let sync_active = synclog::read_status().map_or(false, |s| s.phase < 3);
+    if let Ok(mut b) = bar.lock() {
+        if !sync_active {
+            b.set_sync_progress(None);
+        }
+        b.set_timed(display, now);
+    }
+    apply_bar(app, bar, now);
+    spawn_health_refresh(w.clone(), bar.clone());
+}
+
+type HealthRefreshReq = (slint::Weak<App>, std::sync::Arc<std::sync::Mutex<TopBarState>>);
+
+fn health_refresh_queue() -> &'static std::sync::Mutex<PendingRefreshQueue<HealthRefreshReq>> {
+    static QUEUE: std::sync::OnceLock<std::sync::Mutex<PendingRefreshQueue<HealthRefreshReq>>> =
+        std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| std::sync::Mutex::new(PendingRefreshQueue::new()))
+}
+
+/// Reads fresh health on a worker thread (coalesced so rapid clicks never pile up
+/// `powershell.exe` calls) and updates the normal bar state through `apply_bar`.
+fn spawn_health_refresh(
+    w: slint::Weak<App>,
+    bar: std::sync::Arc<std::sync::Mutex<TopBarState>>,
+) {
+    let first = {
+        let Ok(mut q) = health_refresh_queue().lock() else {
+            return;
+        };
+        q.request((w, bar))
+    };
+    let Some((mut cur_w, mut cur_bar)) = first else {
+        return;
+    };
+    std::thread::spawn(move || loop {
+        let h = health::get_health();
+        let normal = BarDisplay::from_health(&h);
+        let bar_ui = cur_bar.clone();
+        let _ = cur_w.upgrade_in_event_loop(move |a| {
+            let now = std::time::Instant::now();
+            if let Ok(mut b) = bar_ui.lock() {
+                b.set_normal(normal);
+            }
+            apply_bar(&a, &bar_ui, now);
+        });
+        match health_refresh_queue().lock() {
+            Ok(mut q) => match q.take_next_or_finish() {
+                Some((next_w, next_bar)) => {
+                    cur_w = next_w;
+                    cur_bar = next_bar;
+                }
+                None => break,
+            },
+            Err(_) => break,
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PendingRefreshQueue;
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn make_sync_result(
+        name: &str,
+        outcome: &str,
+        incomplete: bool,
+        files_backed_up: Option<usize>,
+    ) -> ops::SyncPairResult {
+        ops::SyncPairResult {
+            name: name.into(),
+            path: format!("C:\\Data\\{}", name),
+            outcome: outcome.into(),
+            message: String::new(),
+            incomplete,
+            files_backed_up,
+        }
+    }
 
     #[test]
     fn test_pending_refresh_queue_never_drops_in_flight_request() {
@@ -3210,5 +3646,185 @@ mod tests {
         assert_eq!(q.take_next_or_finish(), None);
         assert_eq!(q.request(vec!["d"]), Some(vec!["d"]));
         assert_eq!(q.take_next_or_finish(), None);
+    }
+
+    #[test]
+    fn test_bar_messages_cover_every_table_row() {
+        // In progress (amber)
+        assert_eq!(
+            bar_backing_up("Saves"),
+            BarDisplay::new(BarTone::Amber, "Backing up Saves...")
+        );
+
+        // Worked with many files / 1 file (green)
+        let ok_many = make_sync_result("Saves", "ok", false, Some(195));
+        assert_eq!(
+            bar_backup_result("Saves", Ok(&ok_many)),
+            BarDisplay::new(BarTone::Green, "✔ Saves is backed up (195 files)")
+        );
+        let ok_one = make_sync_result("Saves", "ok", false, Some(1));
+        assert_eq!(
+            bar_backup_result("Saves", Ok(&ok_one)),
+            BarDisplay::new(BarTone::Green, "✔ Saves is backed up (1 file)")
+        );
+
+        // Nothing changed since last backup (green, no count)
+        let unchanged = make_sync_result("Saves", "ok", false, None);
+        assert_eq!(
+            bar_backup_result("Saves", Ok(&unchanged)),
+            BarDisplay::new(BarTone::Green, "✔ Saves is backed up")
+        );
+
+        // Backed up, but some files could not be read (amber, never green)
+        let partial = make_sync_result("Saves", "ok", true, Some(10));
+        assert_eq!(
+            bar_backup_result("Saves", Ok(&partial)),
+            BarDisplay::new(BarTone::Amber, "Saves is backed up, but not completely")
+        );
+
+        // Failed / skipped / error (red, never green)
+        let failed = make_sync_result("Saves", "failed", false, None);
+        assert_eq!(
+            bar_backup_result("Saves", Ok(&failed)),
+            BarDisplay::new(BarTone::Red, "Saves was not backed up")
+        );
+        let skipped = make_sync_result("Saves", "skipped", false, None);
+        assert_eq!(
+            bar_backup_result("Saves", Ok(&skipped)),
+            BarDisplay::new(BarTone::Red, "Saves was not backed up")
+        );
+        assert_eq!(
+            bar_backup_result("Saves", Err("disk full")),
+            BarDisplay::new(BarTone::Red, "Saves was not backed up")
+        );
+
+        // Toggle Auto-Restore (green)
+        assert_eq!(
+            bar_auto_restore_toggled("Saves", true),
+            BarDisplay::new(BarTone::Green, "✔ Auto-Restore is on for Saves")
+        );
+        assert_eq!(
+            bar_auto_restore_toggled("Saves", false),
+            BarDisplay::new(BarTone::Green, "✔ Auto-Restore is off for Saves")
+        );
+
+        // Stop Protecting (green)
+        assert_eq!(
+            bar_stopped_protecting("Saves"),
+            BarDisplay::new(BarTone::Green, "✔ Saves is no longer protected")
+        );
+
+        // Find Game Saves batch results
+        assert_eq!(
+            bar_batch_backup_result(5, 0, 0),
+            BarDisplay::new(BarTone::Green, "✔ 5 folders are backed up")
+        );
+        assert_eq!(
+            bar_batch_backup_result(3, 1, 0),
+            BarDisplay::new(BarTone::Amber, "4 folders backed up, 1 not completely")
+        );
+        assert_eq!(
+            bar_batch_backup_result(3, 0, 2),
+            BarDisplay::new(BarTone::Red, "3 folders backed up, 2 were not backed up")
+        );
+        assert_eq!(
+            bar_batch_backup_result(0, 0, 2),
+            BarDisplay::new(BarTone::Red, "2 folders were not backed up")
+        );
+    }
+
+    #[test]
+    fn test_bar_long_and_arabic_names_keep_trailing_words_visible() {
+        let long_name = "A Very Long Folder Name That Would Otherwise Push The Suffix Off Screen";
+        let ok = make_sync_result(long_name, "ok", false, Some(42));
+        let msg = bar_backup_result(long_name, Ok(&ok));
+        assert_eq!(msg.tone, BarTone::Green);
+        assert!(msg.text.contains('…'), "long name should be truncated: {}", msg.text);
+        assert!(
+            msg.text.ends_with("is backed up (42 files)"),
+            "words after name must stay visible: {}",
+            msg.text
+        );
+
+        let partial = make_sync_result(long_name, "ok", true, Some(42));
+        let pmsg = bar_backup_result(long_name, Ok(&partial));
+        assert_eq!(pmsg.tone, BarTone::Amber);
+        assert!(pmsg.text.ends_with("is backed up, but not completely"));
+
+        // Short Arabic name kept intact
+        let arabic = "حفظ الألعاب";
+        let ar_ok = make_sync_result(arabic, "ok", false, Some(7));
+        assert_eq!(
+            bar_backup_result(arabic, Ok(&ar_ok)),
+            BarDisplay::new(BarTone::Green, "✔ حفظ الألعاب is backed up (7 files)")
+        );
+
+        // Long Arabic name truncated cleanly on char boundary (no UTF-8 panic)
+        let long_arabic = "مجلد حفظ الألعاب والملفات المهمة جداً جداً على جهاز الكمبيوتر";
+        let ar_stop = bar_stopped_protecting(long_arabic);
+        assert_eq!(ar_stop.tone, BarTone::Green);
+        assert!(ar_stop.text.contains('…'));
+        assert!(ar_stop.text.ends_with("is no longer protected"));
+        assert!(truncate_bar_name(long_arabic, BAR_NAME_MAX_CHARS).chars().count() <= BAR_NAME_MAX_CHARS);
+    }
+
+    #[test]
+    fn test_bar_five_second_expiry_new_action_and_priority_rules() {
+        let t0 = Instant::now();
+        let amber_normal = BarDisplay::new(BarTone::Amber, "⏳ Other: failed — will try again");
+        let mut bar = TopBarState::new(amber_normal.clone(), false);
+
+        // Starts on normal amber health
+        assert_eq!(bar.resolve(t0), amber_normal);
+
+        // Action starts -> amber in-progress notice
+        bar.set_in_progress(bar_backing_up("Saves"));
+        assert_eq!(
+            bar.resolve(t0),
+            BarDisplay::new(BarTone::Amber, "Backing up Saves...")
+        );
+
+        // Action succeeds -> green for 5 seconds
+        let ok = make_sync_result("Saves", "ok", false, Some(12));
+        let done_saves = bar_backup_result("Saves", Ok(&ok));
+        bar.set_timed(done_saves.clone(), t0);
+        assert_eq!(bar.resolve(t0 + Duration::from_secs(4)), done_saves);
+        assert!(!bar.expire_if_due(t0 + Duration::from_secs(4)));
+
+        // A new action during the 5 seconds replaces the old message and extends the 5s window
+        let t_mid = t0 + Duration::from_secs(3);
+        let toggled = bar_auto_restore_toggled("Saves", false);
+        bar.set_timed(toggled.clone(), t_mid);
+        assert_eq!(bar.resolve(t0 + Duration::from_secs(6)), toggled);
+        assert!(!bar.expire_if_due(t0 + Duration::from_secs(6)));
+
+        // Running daily backup is NEVER hidden by an active 5s notice
+        let daily = BarDisplay::new(BarTone::Amber, "⠋ Syncing Game — 40%");
+        bar.set_sync_progress(Some(daily.clone()));
+        assert_eq!(bar.resolve(t0 + Duration::from_secs(6)), daily);
+        bar.set_sync_progress(None);
+        assert_eq!(bar.resolve(t0 + Duration::from_secs(6)), toggled);
+
+        // Red unreadable folder list is NEVER hidden by an active 5s notice or sync progress
+        bar.set_unread(true);
+        let unread_disp = bar.resolve(t0 + Duration::from_secs(6));
+        assert_eq!(unread_disp.tone, BarTone::Red);
+        assert_eq!(unread_disp.text, config::unread_label());
+        bar.set_unread(false);
+
+        // After the 5 seconds end, notice expires and returns to normal amber status
+        let t_after = t_mid + BAR_NOTICE_DURATION;
+        assert!(bar.expire_if_due(t_after));
+        assert_eq!(bar.resolve(t_after), amber_normal);
+
+        // If normal health was refreshed to green (problem solved), expiry shows green immediately
+        let green_normal = BarDisplay::new(BarTone::Green, "✔ 5 folders protected • 12:00 PM");
+        bar.set_timed(done_saves.clone(), t_after);
+        bar.set_normal(green_normal.clone());
+        // Still shows the 5s notice before expiry (health timer does not clobber it)
+        assert_eq!(bar.resolve(t_after + Duration::from_secs(2)), done_saves);
+        // Once expired, immediately shows fresh green normal health
+        assert!(bar.expire_if_due(t_after + BAR_NOTICE_DURATION));
+        assert_eq!(bar.resolve(t_after + BAR_NOTICE_DURATION), green_normal);
     }
 }
