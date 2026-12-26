@@ -45,10 +45,144 @@ New-Item -ItemType Directory $work, $data, $cloud, $Results -Force | Out-Null
 # ==================== TOOLS ====================
 
 $script:tests = [Collections.Generic.List[object]]::new()
+$script:baselineReady = $false
+$script:tempLocks = [Collections.Generic.List[object]]::new()
+$script:tempProcs = [Collections.Generic.List[object]]::new()
+$script:tempVhds = [Collections.Generic.List[string]]::new()
+$script:cleanListBytes = $null
+$script:cleanBakBytes = $null
+
+function Register-TempLock($stream) { if ($stream) { $script:tempLocks.Add($stream) } }
+function Register-TempProcess($proc) { if ($proc) { $script:tempProcs.Add($proc) } }
+function Register-TempVhd([string]$diskPath) { if ($diskPath) { $script:tempVhds.Add($diskPath) } }
+
+function Dismount-Vhd([string]$diskPath) {
+    if (-not $diskPath -or -not (Test-Path -LiteralPath $diskPath)) { return }
+    $dp = "$work\detach-vhd.txt"
+    try {
+        Set-Content $dp "select vdisk file=`"$diskPath`"`ndetach vdisk"
+        diskpart /s $dp | Out-Null
+    } catch {}
+    Remove-Item -LiteralPath $diskPath, $dp -Force -ErrorAction SilentlyContinue
+}
+
+# Releases every temporary lock, child process, open window and mounted VHD from the test.
+function Clear-TestResources {
+    try { Close-Window } catch {}
+    foreach ($l in @($script:tempLocks)) { try { $l.Dispose() } catch {} }
+    $script:tempLocks.Clear()
+    foreach ($p in @($script:tempProcs)) {
+        try {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit(5000) | Out-Null }
+        } catch {}
+    }
+    $script:tempProcs.Clear()
+    foreach ($v in @($script:tempVhds)) { Dismount-Vhd $v }
+    $script:tempVhds.Clear()
+    if ($script:looks) { $script:looks.Clear() }
+}
+
+# One shared recovery after ANY failed test so one failure never cascades into later tests.
+function Reset-AfterFailure {
+    try {
+        # Kill any stray LRGEXRestore processes (window or background sync) before resetting state.
+        Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+        # Detach any leftover robot VHD files and clean temporary Epic manifests.
+        foreach ($vhd in @(Get-ChildItem -LiteralPath $work -Filter '*.vhd' -File -ErrorAction SilentlyContinue)) {
+            Dismount-Vhd $vhd.FullName
+        }
+        Remove-Item "$env:ProgramData\Epic\EpicGamesLauncher\Data\Manifests\lrgex-robot-*.item" -Force -ErrorAction SilentlyContinue
+        # Restore junction-config.json / .bak if a test failed while they were damaged or modified to format 99.
+        $listOk = $false
+        if (Test-Path -LiteralPath $list) {
+            try {
+                $doc = Get-Content -LiteralPath $list -Raw | ConvertFrom-Json
+                if ($null -ne $doc.Junctions -and ($null -eq $doc.Format -or [int]$doc.Format -le 1)) { $listOk = $true }
+            } catch {}
+        }
+        if (-not $listOk -and $null -ne $script:cleanListBytes) {
+            [IO.File]::WriteAllBytes($list, $script:cleanListBytes)
+            if ($null -ne $script:cleanBakBytes) { [IO.File]::WriteAllBytes("$list.bak", $script:cleanBakBytes) }
+        }
+        # Reconnect the real $cloud home and make sure the schedule is enabled.
+        $curHome = (Get-ItemProperty $homeKey -ErrorAction SilentlyContinue).HomePath
+        $curTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($curHome -ne $cloud -or -not $curTask -or -not (Test-Path $menuKey)) {
+            Lr-Run init $cloud --direct --yes | Out-Null
+        }
+        Enable-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | Out-Null
+        # Reset settings to baseline defaults.
+        Lr-Run config set interval 1440 | Out-Null
+        Lr-Run config set max-versions 2 | Out-Null
+        Lr-Run config set exclusions ' ' | Out-Null
+        # Restore exact protected list: remove any extra folders, re-add any missing baseline folder.
+        $rList = Lr-Run list --json
+        if ($rList.Code -eq 0) {
+            $curFolders = @((($rList.Out | ConvertFrom-Json).folders))
+            foreach ($f in $curFolders) {
+                if ($f.path -notin $protected) {
+                    Lr-Run remove $f.path --delete-backup --yes | Out-Null
+                }
+            }
+            $curPaths = @($curFolders.path)
+            foreach ($p in $protected) {
+                if ($p -notin $curPaths) {
+                    if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory $p -Force | Out-Null }
+                    Lr-Run add $p --no-sync | Out-Null
+                }
+                $wantAr = if ($p -in $withoutAutoRestore) { 'off' } else { 'on' }
+                Lr-Run config set auto-restore $p $wantAr | Out-Null
+            }
+        }
+        # Remove extra folders under $data and known temporary scratch folders.
+        foreach ($item in @(Get-ChildItem -LiteralPath $data -Force -ErrorAction SilentlyContinue)) {
+            if ($item.FullName -notin $protected) {
+                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        foreach ($tmpDir in "$work\EmptyDestination", "$work\Too big", "$work\SecondDiskSaves", "$work\wal_snap", "$work\wpn-check", "$work\Small", "$env:APPDATA\LRGEXOldDiskStory") {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        # Restore any baseline folder that was left missing or empty on disk.
+        foreach ($p in $protected) {
+            $hasFiles = (Test-Path -LiteralPath $p) -and (@(Get-ChildItem -LiteralPath $p -Recurse -File -Force -ErrorAction SilentlyContinue).Count -gt 0)
+            if (-not $hasFiles) {
+                Lr-Run restore $p --yes | Out-Null
+            }
+        }
+        # Clear stray per-PC problem/old-backup state files left by a failed test and sync clean.
+        Remove-Item "$env:LOCALAPPDATA\LRGEX\Restore\problem-state-*.json" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-*.json" -Force -ErrorAction SilentlyContinue
+        Lr-Run sync | Out-Null
+    } catch {
+        Write-Host "      [reset-warn] $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
 
 function Test([string]$name, [scriptblock]$body) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    try { $proof = "$(& $body)"; $ok = $true } catch { $proof = "$($_.Exception.Message)"; $ok = $false }
+    if ($script:baselineReady -and (Test-Path -LiteralPath $list)) {
+        try {
+            $doc = Get-Content -LiteralPath $list -Raw | ConvertFrom-Json
+            if ($null -ne $doc.Junctions -and ($null -eq $doc.Format -or [int]$doc.Format -le 1)) {
+                $script:cleanListBytes = [IO.File]::ReadAllBytes($list)
+                if (Test-Path -LiteralPath "$list.bak") { $script:cleanBakBytes = [IO.File]::ReadAllBytes("$list.bak") }
+            }
+        } catch {}
+    }
+    try {
+        $proof = "$(& $body)"
+        $ok = $true
+    } catch {
+        $proof = "$($_.Exception.Message)"
+        $ok = $false
+    } finally {
+        Clear-TestResources
+        if (-not $ok -and $script:baselineReady) {
+            Reset-AfterFailure
+        }
+    }
     $script:tests.Add([pscustomobject]@{ Test = $name; Passed = $ok; Seconds = [int]$clock.Elapsed.TotalSeconds; Proof = $proof.Trim() })
     Write-Host ('{0}  {1}' -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name) -ForegroundColor $(if ($ok) { 'Green' } else { 'Red' })
     Write-Host "      $($proof.Trim())"
@@ -209,6 +343,7 @@ Test 'Connect the existing backup folder, twice' {
     Need-Same $oldBackups (Get-Backups) 'the backups'
     Need-OneOfEverything
 }
+$script:baselineReady = $true
 
 Test 'Update from the public version makes no From before this Windows entry' {
     $oldLists = @(Get-ChildItem "$env:LOCALAPPDATA\LRGEX\Restore\old-backups-*.json" -ErrorAction SilentlyContinue)
@@ -368,24 +503,28 @@ Test 'Difficult files: 2,000 files, long paths, strange names, hidden, read-only
     }
 
     $now = Get-Files $folder
-    Good add $folder | Out-Null
-    Remove-Item -LiteralPath $folder -Recurse -Force
-    Good restore $folder --yes | Out-Null
-    Need-Same $now (Get-Files $folder) $folder
-    foreach ($m in $metaBefore) {
-        if ($m.IsDir) {
-            Need ([IO.Directory]::Exists($m.Path)) "Empty folder missing after restore: $($m.Path)"
-            $gotC = [IO.Directory]::GetCreationTimeUtc($m.Path)
-        } else {
-            $gotC = [IO.File]::GetCreationTimeUtc($m.Path)
+    try {
+        Good add $folder | Out-Null
+        Remove-Item -LiteralPath $folder -Recurse -Force
+        Good restore $folder --yes | Out-Null
+        Need-Same $now (Get-Files $folder) $folder
+        foreach ($m in $metaBefore) {
+            if ($m.IsDir) {
+                Need ([IO.Directory]::Exists($m.Path)) "Empty folder missing after restore: $($m.Path)"
+                $gotC = [IO.Directory]::GetCreationTimeUtc($m.Path)
+            } else {
+                $gotC = [IO.File]::GetCreationTimeUtc($m.Path)
+            }
+            $gotA = ([int][IO.File]::GetAttributes($m.Path)) -band $markMask
+            Need ($gotA -eq $m.Marks) "Marks changed on $($m.Path): got $gotA want $($m.Marks)"
+            $diff = [Math]::Abs(($gotC - $m.Ctime).TotalSeconds)
+            Need ($diff -le 2) "Creation date changed on $($m.Path): got $gotC want $($m.Ctime)"
         }
-        $gotA = ([int][IO.File]::GetAttributes($m.Path)) -band $markMask
-        Need ($gotA -eq $m.Marks) "Marks changed on $($m.Path): got $gotA want $($m.Marks)"
-        $diff = [Math]::Abs(($gotC - $m.Ctime).TotalSeconds)
-        Need ($diff -le 2) "Creation date changed on $($m.Path): got $gotC want $($m.Ctime)"
+        "$($now.Count) files + empty folders, marks & creation dates are the same, longest path has $($long.Length + 9) letters"
+    } finally {
+        Lr-Run remove $folder --delete-backup --yes | Out-Null
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Good remove $folder --delete-backup --yes | Out-Null
-    "$($now.Count) files + empty folders, marks & creation dates are the same, longest path has $($long.Length + 9) letters"
 }
 
 Test 'Every command, in text and in JSON' {
@@ -441,21 +580,24 @@ Test 'Find Game Saves finds games and no programs' {
 
 Test 'After a restore the save moves to the new player ID' {
     $sekiro = "$env:APPDATA\Sekiro"
-    foreach ($folder in $sekiro) { Good add $folder | Out-Null; Remove-Item $folder -Recurse -Force }
-    Remove-Item -LiteralPath $game -Recurse -Force
-    Good restore --all --yes | Out-Null
-    $oldGame = Get-Files "$game\111"; $oldSekiro = Get-Files "$sekiro\76561190000000001"
-    # The customer starts one game today and the other one later
-    New-Item -ItemType Directory "$game\222" | Out-Null
-    Good sync | Out-Null
-    Need-Same $oldGame (Get-Files "$game\222") 'the first game'
-    New-Item -ItemType Directory "$sekiro\76561190000000002" | Out-Null
-    Good sync | Out-Null
-    Need-Same $oldSekiro (Get-Files "$sekiro\76561190000000002") 'the second game'
-    Need-Same $oldGame (Get-Files "$game\111") 'the old ID of the first game'
-    Remove-Item "$game\222" -Recurse -Force
-    Good remove $sekiro --delete-backup --yes | Out-Null
-    'both games found their save, the old IDs are unchanged'
+    try {
+        foreach ($folder in $sekiro) { Good add $folder | Out-Null; Remove-Item $folder -Recurse -Force }
+        Remove-Item -LiteralPath $game -Recurse -Force
+        Good restore --all --yes | Out-Null
+        $oldGame = Get-Files "$game\111"; $oldSekiro = Get-Files "$sekiro\76561190000000001"
+        # The customer starts one game today and the other one later
+        New-Item -ItemType Directory "$game\222" | Out-Null
+        Good sync | Out-Null
+        Need-Same $oldGame (Get-Files "$game\222") 'the first game'
+        New-Item -ItemType Directory "$sekiro\76561190000000002" | Out-Null
+        Good sync | Out-Null
+        Need-Same $oldSekiro (Get-Files "$sekiro\76561190000000002") 'the second game'
+        Need-Same $oldGame (Get-Files "$game\111") 'the old ID of the first game'
+        'both games found their save, the old IDs are unchanged'
+    } finally {
+        Remove-Item "$game\222" -Recurse -Force -ErrorAction SilentlyContinue
+        Lr-Run remove $sekiro --delete-backup --yes | Out-Null
+    }
 }
 
 Test 'Adding a known game by hand lights up its game circle' {
@@ -529,24 +671,72 @@ Test 'The folder list is damaged' {
 
 Test 'The power goes off in the middle of a backup' {
     $folder = "$data\Large"
-    foreach ($i in 1..4) { New-RandomFile "$folder\$i.dat" 100MB }
-    $one = Get-Files $folder
-    Good add $folder | Out-Null
-    foreach ($i in 1..4) { New-RandomFile "$folder\$i.dat" 100MB }
-    $two = Get-Files $folder
-    $p = Start-Process "$userApp\$exeName" -ArgumentList 'sync', "`"$folder`"" -PassThru -WindowStyle Hidden
-    Start-Sleep -Milliseconds 700
-    $isRunning = -not $p.HasExited
-    if ($isRunning) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
-    Need $isRunning 'The backup was finished before the power went off, so nothing was tested'
-    Clear-Folder $folder
-    Good restore $folder --yes | Out-Null
-    $now = Get-Files $folder
-    if (Compare-Object $one $now) { Need-Same $two $now 'the restored files (neither the old nor the new backup)' }
-    Good sync | Out-Null
-    Good remove $folder --delete-backup --yes | Out-Null
-    Remove-Item $folder -Recurse -Force
-    'the last complete backup could be restored, and the next backup worked'
+    $p = $null
+    try {
+        foreach ($i in 1..4) { New-RandomFile "$folder\$i.dat" 100MB }
+        $one = Get-Files $folder
+        Good add $folder | Out-Null
+
+        $backupDir = @(Get-ChildItem "$cloud\backup" -Directory | Where-Object Name -like 'Large_*')[0].FullName
+        Need $backupDir 'Backup directory for Large was not found'
+
+        # Cut power only once the new temporary archive exists on disk and has data written while
+        # the backup process is still running. If the runner finishes before we catch it, add more
+        # incompressible data and retry (up to 3 attempts), never passing without testing the cut.
+        $cut = $false
+        $cutProof = ''
+        $fileCount = 4
+        for ($attempt = 1; $attempt -le 3 -and -not $cut; $attempt++) {
+            if ($attempt -gt 1) {
+                for ($j = 1; $j -le 4; $j++) {
+                    $fileCount++
+                    New-RandomFile "$folder\$fileCount.dat" 100MB
+                }
+                $one = Get-Files $folder
+                Good sync $folder | Out-Null
+            }
+            for ($k = 1; $k -le $fileCount; $k++) { New-RandomFile "$folder\$k.dat" 100MB }
+
+            $p = Start-Process "$userApp\$exeName" -ArgumentList 'sync', "`"$folder`"" -PassThru -WindowStyle Hidden
+            Register-TempProcess $p
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $p.HasExited -and $clock.Elapsed.TotalSeconds -lt 120) {
+                $tmp = Get-ChildItem -LiteralPath $backupDir -Filter 'lrgex_*.tar.zst.tmp' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($tmp -and $tmp.Length -gt 0) {
+                    $seenSize = $tmp.Length
+                    $seenTmp = $tmp.FullName
+                    if (-not $p.HasExited) {
+                        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch {}
+                        $p.WaitForExit()
+                        # A normal finished sync always renames or removes its .tmp archive before exiting.
+                        # The .tmp file remaining after the kill proves a real mid-write cut before swap.
+                        if (Test-Path -LiteralPath $seenTmp) {
+                            $cut = $true
+                            $cutProof = "cut attempt $attempt at $([Math]::Round($seenSize / 1MB, 1)) MB written of $($fileCount * 100) MB"
+                        }
+                        break
+                    }
+                }
+                Start-Sleep -Milliseconds 10
+            }
+            if (-not $p.HasExited) {
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                $p.WaitForExit()
+            }
+        }
+        Need $cut 'The backup could not be caught mid-write in 3 attempts (up to 1200 MB), so nothing was tested'
+
+        Clear-Folder $folder
+        Good restore $folder --yes | Out-Null
+        Need-Same $one (Get-Files $folder) 'the restored previous complete backup after power cut'
+
+        Good sync | Out-Null
+        "the last complete backup could be restored ($cutProof), and the next backup worked"
+    } finally {
+        if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $p.WaitForExit() }
+        Lr-Run remove $folder --delete-backup --yes | Out-Null
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Test 'The disk of the backup folder is full, and back to the first backup folder' {
@@ -556,6 +746,7 @@ Test 'The disk of the backup folder is full, and back to the first backup folder
     Set-Content "$work\disk.txt" $create
     diskpart /s "$work\disk.txt" | Out-Null
     Need ($LASTEXITCODE -eq 0) 'The small disk could not be created'
+    Register-TempVhd $disk
     $before = Get-Protected
     try {
         Good init "$mount\Full" --direct --yes | Out-Null
@@ -568,8 +759,8 @@ Test 'The disk of the backup folder is full, and back to the first backup folder
         Need ($r.Text -notmatch 'All (folders )?(are )?protected') "Status says it is protected: $($r.Short)"
     } finally {
         Good init $cloud --direct --yes | Out-Null
-        Set-Content "$work\disk.txt" "select vdisk file=`"$disk`"`ndetach vdisk"
-        diskpart /s "$work\disk.txt" | Out-Null
+        Dismount-Vhd $disk
+        Remove-Item -LiteralPath "$work\Too big", $mount, "$work\disk.txt" -Recurse -Force -ErrorAction SilentlyContinue
     }
     Need ((Get-Protected) -eq $before) 'The first list is different afterwards'
     Need-OneOfEverything | Out-Null
@@ -593,13 +784,10 @@ Test 'A Windows-drive folder stays on C: even when the old Windows disk is plugg
     Set-Content $script $create
     diskpart /s $script | Out-Null
     Need ($LASTEXITCODE -eq 0) 'The old disk VHD could not be created'
+    Register-TempVhd $disk
 
     try {
-        $volId = $null
-        for ($i = 0; $i -lt 5 -and -not $volId; $i++) {
-            $volId = (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue).UniqueId
-            if (-not $volId) { Start-Sleep 1 }
-        }
+        $volId = Wait-For { (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue).UniqueId } "Could not read volume GUID of ${letter}:" 20
         Need ($volId -match '(\{[^}]+\})') "Could not read volume GUID of ${letter}: ($volId)"
         $vhdGuid = $Matches[1]
 
@@ -661,6 +849,7 @@ Test 'Backup folder on a second disk keeps every version separate and intact' {
     Set-Content $script $create
     diskpart /s $script | Out-Null
     Need ($LASTEXITCODE -eq 0) 'The second backup disk VHD could not be created'
+    Register-TempVhd $disk
 
     try {
         Good init $secondHome --direct --yes | Out-Null
@@ -739,8 +928,9 @@ Test 'The window opens, stays open, and closes with the X' {
         New-RandomFile "$extra\a.txt" 1KB
         Good add $extra | Out-Null
         Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder did not appear by itself' | Out-Null
-        Start-Process "$cloud\$exeName" -Wait:$false
-        Start-Sleep 5
+        $second = Start-Process "$cloud\$exeName" -PassThru
+        Register-TempProcess $second
+        Need ($second.WaitForExit(30000)) 'The second window did not close by itself within 30 seconds'
         $open = @(Get-Process ([IO.Path]::GetFileNameWithoutExtension($exeName)) -ErrorAction SilentlyContinue)
         Need ($open.Count -eq 1) "$($open.Count) windows after a second start"
         Good remove $extra --delete-backup --yes | Out-Null
@@ -778,10 +968,13 @@ Test 'Every part of the window looks as approved' {
             Press 'About'; Look 'about'; Press 'OK'
             Press-Tool 'Set Sync Interval...'; Look 'question'; Press 'Cancel'
             Press 'Versions' -row 'Saves'; Look 'versions' '^v\d+\.\d+\.\d+$|^\d{4}-\d\d-\d\d '; Press 'Close'
-            Press 'Saves'; Look 'selected'; Press 'Saves'
+            Select-Row 'Saves' $normal; Look 'selected'; Select-Row 'Saves' ''
             # Minimized and back, five times: nothing may stay unpainted
             foreach ($i in 1..5) {
-                foreach ($how in 6, 9) { [Win]::ShowWindow($script:window, $how) | Out-Null; Start-Sleep -Milliseconds 500 }
+                [Win]::ShowWindow($script:window, 6) | Out-Null
+                Wait-For { [Win]::IsIconic($script:window) } 'Window did not minimize' 10 | Out-Null
+                [Win]::ShowWindow($script:window, 9) | Out-Null
+                Wait-For { (-not [Win]::IsIconic($script:window)) -and (Get-Area).Width -gt 200 } 'Window did not restore' 10 | Out-Null
             }
             Show-InFront
             Look 'main'
@@ -801,10 +994,10 @@ Test 'Buttons: protect, switch, restore, stop protecting' {
 
         Write-Box $extra
         Press 'Protect Folder'; Answer 'Auto-Restore' 'Yes' '*Added by hand*'
-        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder is not in the window' 60 | Out-Null
+        Wait-For { (Find-Text "✓ $($protected.Count + 1) folders protected") -and (@(Get-Shown | Where-Object Name -like 'Backed up *').Count -gt 0) } 'The new folder backup did not finish in the window' 60 | Out-Null
         Need ((Get-Protected) -like "*$extra|True*") 'The new folder is not in the list'
 
-        Press 'Saves'
+        Select-Row 'Saves' $normal
         Press 'Toggle Auto-Restore'
         Wait-For { Find-Text 'OFF' 'Saves' } 'Auto-restore did not switch off' | Out-Null
         Need ((Get-Protected) -like "*$normal|False*") 'Auto-restore is still on in the list'
@@ -819,7 +1012,7 @@ Test 'Buttons: protect, switch, restore, stop protecting' {
         Press 'OK'
         Need-Same $files (Get-Files $data) 'the files after restoring one folder'
 
-        Press 'Saves'    # no folder is selected any more
+        Select-Row 'Saves' ''    # no folder is selected any more
         Clear-Folder $normal; Clear-Folder $plain
         $empty = @(Get-ChildItem $data -Recurse -File -Force).Count
         Press 'Restore Now'; Answer 'Restore All' 'No' "*ALL $($protected.Count + 1) folders*"
@@ -830,7 +1023,7 @@ Test 'Buttons: protect, switch, restore, stop protecting' {
         Need-Same $files (Get-Files $data) 'the files after restoring all folders'
 
         Scroll-ListDown
-        Press 'Added by hand'
+        Select-Row 'Added by hand' $extra
         Press 'Stop Protecting'
         Answer 'Confirm Remove' 'Yes' "*'Added by hand'*"
         Answer 'Delete Backup?' 'Yes'
@@ -838,7 +1031,11 @@ Test 'Buttons: protect, switch, restore, stop protecting' {
         Need ((Get-Protected) -eq $before) "The list is different afterwards: $(Get-Protected)"
         Need-Same $files (Get-Files $data) 'the files after stop protecting'
         'every button did what it says'
-    } finally { Close-Window; if (Test-Path $extra) { Remove-Item $extra -Recurse -Force } }
+    } finally {
+        Close-Window
+        Lr-Run remove $extra --delete-backup --yes | Out-Null
+        if (Test-Path $extra) { Remove-Item $extra -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 Test 'Buttons: Browse' {
@@ -849,12 +1046,16 @@ Test 'Buttons: Browse' {
         Open-Window
         Press 'Browse'; Choose-Path 'Select Folder' $extra
         Answer 'Add Folder' 'No' "*'Added with Browse'*"
-        Wait-For { Find-Text "✓ $($protected.Count + 1) folders protected" } 'The new folder is not in the window' 60 | Out-Null
+        Wait-For { (Find-Text "✓ $($protected.Count + 1) folders protected") -and (@(Get-Shown | Where-Object Name -like 'Backed up *').Count -gt 0) } 'The new folder backup did not finish in the window' 60 | Out-Null
         Need ((Get-Protected) -like "*$extra|False*") 'The new folder is not in the list'
         Good remove $extra --delete-backup --yes | Out-Null
         Need ((Get-Protected) -eq $before) 'The list is different afterwards'
         'the folder was added, without auto-restore'
-    } finally { Close-Window; Remove-Item $extra -Recurse -Force }
+    } finally {
+        Close-Window
+        Lr-Run remove $extra --delete-backup --yes | Out-Null
+        Remove-Item $extra -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Test 'A restore names the program that has the folder open' {
@@ -875,7 +1076,7 @@ Test 'A restore names the program that has the folder open' {
 
         Open-Window
         Scroll-ListDown
-        Press 'Open folder'
+        Select-Row 'Open folder' $folder
         Press 'Restore Now'
         Wait-For { Find-Text 'Restore Failed' } 'The window did not say that the restore failed' 60 | Out-Null
         Wait-For { @(Get-Shown | Where-Object Name -like "*$message*")[-1] } 'The window did not name the program' | Out-Null
@@ -907,9 +1108,11 @@ Test 'Buttons: the older versions of a folder' {
         Press 'Preview'; Answer 'Preview' 'OK' '*Select a version*'
         $others = @(Get-Process).Id
         Press $newest; Press 'Preview'
-        Wait-For { @(Get-Shown).Name -match '^(Opened in archiver|Preview opened in Explorer)\.$' } 'The preview did not open' | Out-Null
-        Start-Sleep 2
-        Get-Process 7zFM -ErrorAction SilentlyContinue | Where-Object Id -notin $others | Stop-Process -Force
+        $previewMsg = Wait-For { @(Get-Shown).Name | Where-Object { $_ -match '^(Opened in archiver|Preview opened in Explorer)\.$' } | Select-Object -First 1 } 'The preview did not open'
+        if ($previewMsg -eq 'Opened in archiver.') {
+            $zfm = Wait-For { @(Get-Process 7zFM -ErrorAction SilentlyContinue | Where-Object Id -notin $others) } '7zFM did not appear after preview' 10
+            $zfm | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
         Press 'Restore'; Answer 'Confirm Restore' 'Yes'; Answer 'Restored' 'OK' '*successfully*'
         Need-Same $wanted (Get-Files $normal) 'the older version'
         "version $newest came back"
@@ -976,7 +1179,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
 
         Open-Window
         Scroll-ListDown
-        Press 'ProgramNotes'
+        Select-Row 'ProgramNotes' $appDir
         Press 'Restore Now'
         Wait-For { Find-Text 'Restore Complete' } 'Restore did not complete' 60 | Out-Null
         Need ((@(Get-Shown).Name -join ' ') -like '*1 file that was here before the restore is saved in Versions.*') 'Restore Complete did not mention the saved file in Versions'
@@ -990,8 +1193,7 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
 
         # Capture picture of the main window showing the orange dot on Versions (unchanged).
         Scroll-ListDown
-        Press 'ProgramNotes'  # deselect row for clean main picture
-        Start-Sleep -Milliseconds 500
+        Select-Row 'ProgramNotes' ''  # deselect row for clean main picture
         Look 'kept-dot'
 
         # Open Versions, verify Saved for you box + Older versions section, capture versions-delete picture.
@@ -1008,9 +1210,11 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         $others = @(Get-Process).Id
         Press $brDisplay
         Press 'Preview'
-        Wait-For { @(Get-Shown).Name -match '^(Opened in archiver|Preview opened in Explorer)\.$' } 'Preview of Before restore did not open' | Out-Null
-        Start-Sleep 2
-        Get-Process 7zFM -ErrorAction SilentlyContinue | Where-Object Id -notin $others | Stop-Process -Force
+        $previewMsg = Wait-For { @(Get-Shown).Name | Where-Object { $_ -match '^(Opened in archiver|Preview opened in Explorer)\.$' } | Select-Object -First 1 } 'Preview of Before restore did not open'
+        if ($previewMsg -eq 'Opened in archiver.') {
+            $zfm = Wait-For { @(Get-Process 7zFM -ErrorAction SilentlyContinue | Where-Object Id -notin $others) } '7zFM did not appear after preview' 10
+            $zfm | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
 
         # Restore saved entry: brings back ONLY its file without touching the rest.
         Press 'Restore'
@@ -1023,12 +1227,14 @@ Test 'Restore keeps new files, shows Before restore with Delete, works for games
         # Delete every saved entry via the Versions Delete button and verify the box disappears without a restart.
         Scroll-ListDown
         Press 'Versions' -row 'ProgramNotes'
-        while (@((Json versions $appDir).versions | Where-Object { $_.is_before_restore }).Count -gt 0) {
-            $brItem = @((Json versions $appDir).versions | Where-Object { $_.is_before_restore })[0].display
-            Press $brItem
+        while ($true) {
+            $brEntries = @((Json versions $appDir).versions | Where-Object { $_.is_before_restore })
+            if ($brEntries.Count -eq 0) { break }
+            $beforeDelCount = $brEntries.Count
+            Press $brEntries[0].display
             Press 'Delete'
             Answer 'Delete Saved Entry' 'Yes' '*Delete this file from before the restore for good?*'
-            Start-Sleep -Milliseconds 500
+            Wait-For { @((Json versions $appDir).versions | Where-Object { $_.is_before_restore }).Count -lt $beforeDelCount } 'Saved entry was not deleted' 20 | Out-Null
         }
         Wait-For { -not (Find-Text 'Saved for you') } 'Saved for you box stayed visible after deleting last saved entry' | Out-Null
         Need (-not (Find-Text 'Delete')) 'Delete button stayed visible after deleting last saved entry'
@@ -1239,6 +1445,7 @@ Test 'Find Game Saves puts other-drive saves at the bottom, unticked, with no te
     Set-Content $script $create
     diskpart /s $script | Out-Null
     Need ($LASTEXITCODE -eq 0) 'The other-drive scan VHD could not be created'
+    Register-TempVhd $disk
 
     try {
         $vhdParent = "${letter}:\CloudBox"
@@ -1535,10 +1742,9 @@ Test 'Locked file across two days turns red and Windows receives one notificatio
         # Prove Windows itself received the notification by reading Windows' own wpndatabase.db.
         $wpnSrc = "$env:LOCALAPPDATA\Microsoft\Windows\Notifications\wpndatabase.db"
         Need (Test-Path $wpnSrc) "Windows notification database not found at $wpnSrc"
-        # Give WpnUserService a short moment to flush the delivered toast to wpndatabase.
-        $wpnProof = $null
-        for ($try = 0; $try -lt 10 -and -not $wpnProof; $try++) {
-            Start-Sleep -Milliseconds 500
+        # Wait up to 20s for WpnUserService to flush the delivered toast to wpndatabase.
+        $py = 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); rows = c.execute("SELECT h.PrimaryId, n.Payload FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE h.PrimaryId = ?", ("LRGEX.Restore",)).fetchall(); c.close(); print("\n".join((r[1].decode("utf-8", "ignore") if isinstance(r[1], (bytes, bytearray)) else str(r[1])) for r in rows))'
+        $wpnProof = Wait-For {
             Remove-Item $wpnCopy -Recurse -Force -ErrorAction SilentlyContinue
             New-Item -ItemType Directory $wpnCopy -Force | Out-Null
             foreach ($suffix in '', '-wal', '-shm') {
@@ -1551,12 +1757,11 @@ Test 'Locked file across two days turns red and Windows receives one notificatio
                     } finally { $inStream.Dispose() }
                 }
             }
-            $py = 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); rows = c.execute("SELECT h.PrimaryId, n.Payload FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE h.PrimaryId = ?", ("LRGEX.Restore",)).fetchall(); c.close(); print("\n".join((r[1].decode("utf-8", "ignore") if isinstance(r[1], (bytes, bytearray)) else str(r[1])) for r in rows))'
             $payloads = (& python -c $py "$wpnCopy\wpndatabase.db") -join "`n"
             if ($payloads -like '*LockedBackupTest*' -and $payloads -like '*busy.db*' -and $payloads -like '*lrgex-restore:open*') {
-                $wpnProof = $payloads
+                $payloads
             }
-        }
+        } "Windows wpndatabase.db did not record LRGEX.Restore toast for LockedBackupTest/busy.db" 20
         Need ([bool]$wpnProof) "Windows wpndatabase.db did not record LRGEX.Restore toast for LockedBackupTest/busy.db"
 
         # Clicking the notification (protocol activation) after -sync exited opens the window.
@@ -1762,6 +1967,7 @@ Test 'After a real format, new small files and 5 backups never overwrite the old
 
 # ==================== REMOVE AND INSTALL AGAIN ====================
 
+$script:baselineReady = $false
 Write-Host "`n== Remove and install again" -ForegroundColor Cyan
 
 Test 'Uninstall keeps every file and backup' {
@@ -1785,8 +1991,10 @@ Test 'Without the installer: the window adds lr by itself' {
     $path = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ })
     try {
         Open-Window
-        Wait-For { Get-Command "$cloud\lr.cmd" -ErrorAction SilentlyContinue } 'There is no lr after 20 seconds' | Out-Null
-        Start-Sleep 2
+        Wait-For {
+            (Test-Path "$cloud\lr.cmd") -and
+            (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains $cloud)
+        } 'The window did not add lr to PATH within 20 seconds' 20 | Out-Null
         $proof = Need-OneOfEverything
         Need-Same (@($path) + $cloud) @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_ }) 'PATH'
         Good status | Out-Null
