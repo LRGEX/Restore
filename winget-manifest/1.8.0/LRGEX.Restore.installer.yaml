@@ -1,0 +1,15 @@
+PackageIdentifier: LRGEX.Restore
+PackageVersion: 1.8.0
+InstallerLocale: en-US
+InstallerType: inno
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/LRGEX/Restore/releases/download/v1.8.0/LRGEXRestore-Setup.exe
+    InstallerSha256: 100FD334E9E17A067677FDD4119A66361D63E54AD9704DE144A877A4DF2F9329
+    InstallerSwitches:
+      Silent: /VERYSILENT /NORESTART /CURRENTUSER
+      SilentWithProgress: /VERYSILENT /NORESTART /CURRENTUSER
+    Scope: user
+    ProductCode: LRGEX Restore_is1
+ManifestType: installer
+ManifestVersion: 1.6.0
