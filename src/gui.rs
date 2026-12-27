@@ -2311,13 +2311,14 @@ pub fn run() -> Option<std::path::PathBuf> {
                     .show();
                 return;
             }
-            let (versions, _) = vs.borrow().clone();
+            let (versions, source) = vs.borrow().clone();
             let i = idx as usize;
             if i >= versions.len() { return; }
+            let snap_dir = versions[i].path.clone();
 
             // Find .tar.zst inside the snapshot directory
             let mut archive_path = None;
-            if let Ok(entries) = std::fs::read_dir(&versions[i].path) {
+            if let Ok(entries) = std::fs::read_dir(&snap_dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.extension().map(|e| e == "zst").unwrap_or(false) {
@@ -2329,7 +2330,7 @@ pub fn run() -> Option<std::path::PathBuf> {
 
             match archive_path {
                 Some(path) => {
-                    a.set_status_text("Opening preview...".into());
+                    a.set_status_text("Checking archive...".into());
                     // Check for WinRAR or 7-Zip to browse in-place
                     let archiver = [
                         r"C:\Program Files\WinRAR\WinRAR.exe",
@@ -2337,33 +2338,59 @@ pub fn run() -> Option<std::path::PathBuf> {
                         r"C:\Program Files\7-Zip\7zFM.exe",
                         r"C:\Program Files (x86)\7-Zip\7zFM.exe",
                     ].iter().map(std::path::PathBuf::from).find(|p| p.exists());
-                    if let Some(app) = &archiver {
-                        let _ = std::process::Command::new(app)
-                            .arg(&path)
-                            .spawn();
-                        a.set_status_text("Opened in archiver.".into());
-                    } else {
-                        // Fallback: extract to temp + open Explorer
-                        a.set_status_text("Extracting preview...".into());
-                        let w2 = w.clone();
-                        std::thread::spawn(move || {
-                            let preview_dir = std::env::temp_dir().join("lrgex-preview");
-                            sync::remove_tree_readonly_safe(&preview_dir);
-                            let _ = std::fs::create_dir_all(&preview_dir);
-                            if sync::decompress_archive(&path, &preview_dir).0 {
-                                let _ = std::process::Command::new("explorer.exe")
-                                    .arg(&preview_dir)
-                                    .spawn();
-                                w2.upgrade_in_event_loop(|a| {
-                                    a.set_status_text("Preview opened in Explorer.".into());
-                                }).ok();
-                            } else {
-                                w2.upgrade_in_event_loop(|a| {
-                                    a.set_status_text("Preview failed.".into());
-                                }).ok();
+                    let w2 = w.clone();
+                    std::thread::spawn(move || {
+                        if let Some(app_path) = archiver {
+                            match sync::verify_archive_for_preview(&path, &source, &snap_dir) {
+                                Ok(()) => {
+                                    let _ = std::process::Command::new(&app_path)
+                                        .arg(&path)
+                                        .spawn();
+                                    w2.upgrade_in_event_loop(|a| {
+                                        a.set_status_text("Opened in archiver.".into());
+                                    }).ok();
+                                }
+                                Err(msg) => {
+                                    let msg_ui = msg.clone();
+                                    w2.upgrade_in_event_loop(move |a| {
+                                        a.set_status_text(msg_ui.into());
+                                    }).ok();
+                                    rfd::MessageDialog::new()
+                                        .set_title("Preview")
+                                        .set_description(&msg)
+                                        .set_buttons(rfd::MessageButtons::Ok)
+                                        .show();
+                                }
                             }
-                        });
-                    }
+                        } else {
+                            // Fallback: extract to temp (verifying checksum to EOF) + open Explorer
+                            let _ = w2.upgrade_in_event_loop(|a| {
+                                a.set_status_text("Extracting preview...".into());
+                            });
+                            let preview_dir = std::env::temp_dir().join("lrgex-preview");
+                            match sync::extract_archive_for_preview(&path, &preview_dir, &source, &snap_dir) {
+                                Ok(()) => {
+                                    let _ = std::process::Command::new("explorer.exe")
+                                        .arg(&preview_dir)
+                                        .spawn();
+                                    w2.upgrade_in_event_loop(|a| {
+                                        a.set_status_text("Preview opened in Explorer.".into());
+                                    }).ok();
+                                }
+                                Err(msg) => {
+                                    let msg_ui = msg.clone();
+                                    w2.upgrade_in_event_loop(move |a| {
+                                        a.set_status_text(msg_ui.into());
+                                    }).ok();
+                                    rfd::MessageDialog::new()
+                                        .set_title("Preview")
+                                        .set_description(&msg)
+                                        .set_buttons(rfd::MessageButtons::Ok)
+                                        .show();
+                                }
+                            }
+                        }
+                    });
                 }
                 None => {
                     rfd::MessageDialog::new()

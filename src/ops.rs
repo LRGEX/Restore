@@ -7039,6 +7039,7 @@ mod tests {
             let link_root = th.sources.join("LinkRoot");
             std::fs::create_dir_all(&link_root).unwrap();
             let junction = link_root.join("LinkedVault");
+            use std::os::windows::process::CommandExt;
             let status = std::process::Command::new("cmd.exe")
                 .args([
                     "/C",
@@ -7047,6 +7048,7 @@ mod tests {
                     &junction.to_string_lossy(),
                     &ext_home.to_string_lossy(),
                 ])
+                .creation_flags(0x08000000u32)
                 .status()
                 .expect("mklink /J");
             assert!(status.success(), "mklink /J must succeed");
@@ -8028,6 +8030,7 @@ mod tests {
             assert!(add_folder(&lf_str, true, false, true).unwrap().sync_ok);
 
             let junc_path = link_folder.join("LinkedSub");
+            use std::os::windows::process::CommandExt;
             let st = std::process::Command::new("cmd.exe")
                 .args([
                     "/C",
@@ -8036,6 +8039,7 @@ mod tests {
                     &junc_path.to_string_lossy(),
                     &ext_target.to_string_lossy(),
                 ])
+                .creation_flags(0x08000000u32)
                 .status()
                 .unwrap();
             assert!(st.success());
@@ -12044,11 +12048,15 @@ mod tests {
                 let _ = self.0.wait();
             }
         }
+        use std::os::windows::process::CommandExt;
         let program = KillOnDrop(
             std::process::Command::new("ping")
                 .args(["-n", "120", "127.0.0.1"])
                 .current_dir(&inside)
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x08000000u32)
                 .spawn()
                 .unwrap(),
         );
@@ -12071,5 +12079,776 @@ mod tests {
         assert!(done.ok, "{}", done.message);
         assert_eq!(std::fs::read(inside.join("a.txt")).unwrap(), b"backup");
         assert_eq!(std::fs::read(src.join("new.txt")).unwrap(), b"new");
+    }
+
+    fn make_pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            out.push((s >> 33) as u8);
+        }
+        out
+    }
+
+    fn snapshot_tree_bytes(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let mut map = std::collections::BTreeMap::new();
+        if !root.exists() {
+            return map;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    map.insert(rel, std::fs::read(&p).unwrap());
+                }
+            }
+        }
+        map
+    }
+
+    fn flip_bytes_in_file(path: &Path, offset: usize, count: usize) {
+        let mut data = std::fs::read(path).unwrap();
+        assert!(
+            offset + count <= data.len(),
+            "flip range {}..{} out of bounds for {} bytes",
+            offset,
+            offset + count,
+            data.len()
+        );
+        for b in &mut data[offset..offset + count] {
+            *b ^= 0xFF;
+        }
+        std::fs::write(path, data).unwrap();
+    }
+
+    fn count_temp_restore_dirs(parent: &Path) -> usize {
+        std::fs::read_dir(parent)
+            .ok()
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_string_lossy()
+                            .starts_with(".lrgex_restore_")
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn test_damaged_backup_rejected_for_all_damage_positions_and_restore_kinds() {
+        let th = TempHome::new("damaged_backup_all_kinds");
+
+        // --- A. 300,000 random bytes, 40 bytes flipped in the middle (exact CLI repro) ---
+        // Also tests: no older version -> omits "Try an older version.",
+        // with older version -> includes "Try an older version.",
+        // first file / last file / last 4 bytes (checksum), restore --all, no FAT32 retry,
+        // and Preview (verify_archive_readable + extract_archive_for_preview).
+        let src_a = th.sources.join("FolderA");
+        std::fs::create_dir_all(&src_a).unwrap();
+        let rand_first = make_pseudo_random_bytes(11, 120_000);
+        let rand_mid = make_pseudo_random_bytes(22, 300_000);
+        let rand_last = make_pseudo_random_bytes(33, 120_000);
+        std::fs::write(src_a.join("01_first.bin"), &rand_first).unwrap();
+        std::fs::write(src_a.join("02_middle.bin"), &rand_mid).unwrap();
+        std::fs::write(src_a.join("03_last.bin"), &rand_last).unwrap();
+        let src_a_str = src_a.to_string_lossy().to_string();
+        assert!(add_folder(&src_a_str, true, false, true).unwrap().sync_ok);
+
+        let arch_a = config::backup_file_for(&src_a_str);
+        let orig_arch_a = std::fs::read(&arch_a).unwrap();
+        let versions_a = config::trash_path_for(&src_a_str);
+
+        // Local customer edit that must survive byte-for-byte on every refused restore.
+        std::fs::write(src_a.join("01_first.bin"), b"pc-untouched-first").unwrap();
+        std::fs::write(src_a.join("pc_only.txt"), b"pc-only-file").unwrap();
+        let folder_before = snapshot_tree_bytes(&src_a);
+        let versions_before = snapshot_tree_bytes(&versions_a);
+
+        // Check all 4 damage positions without any older version:
+        let arch_len = orig_arch_a.len();
+        let positions: [(&str, usize, usize); 4] = [
+            ("first_file", 1024, 40),
+            ("middle_random", arch_len / 2, 40),
+            ("last_file", arch_len.saturating_sub(20_000), 40),
+            ("last_4_bytes_checksum", arch_len - 4, 4),
+        ];
+
+        for (label, off, cnt) in positions {
+            std::fs::write(&arch_a, &orig_arch_a).unwrap();
+            flip_bytes_in_file(&arch_a, off, cnt);
+            let _ = std::fs::write(synclog::log_path(), "");
+
+            let rep = restore(Some(&src_a_str), false).expect("restore call");
+            assert_eq!(rep.ok_count, 0, "[{}] damaged archive must not succeed", label);
+            assert_eq!(rep.fail_count, 1, "[{}] damaged archive must count as failure", label);
+            assert_eq!(
+                rep.results[0].message,
+                "This backup is damaged. Nothing was changed.",
+                "[{}] message without older version",
+                label
+            );
+            assert_eq!(
+                snapshot_tree_bytes(&src_a),
+                folder_before,
+                "[{}] customer folder must be byte-for-byte untouched",
+                label
+            );
+            assert_eq!(
+                snapshot_tree_bytes(&versions_a),
+                versions_before,
+                "[{}] nothing may be added to Versions",
+                label
+            );
+            assert_eq!(
+                count_temp_restore_dirs(&th.sources),
+                0,
+                "[{}] no temp restore folder may remain",
+                label
+            );
+            let log = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+            assert!(
+                log.contains("DAMAGED ARCHIVE"),
+                "[{}] technical reason must be logged: {}",
+                label,
+                log
+            );
+            assert!(
+                !log.contains("retry without metadata"),
+                "[{}] FAT32 retry must NOT run on a damaged archive: {}",
+                label,
+                log
+            );
+        }
+
+        // --- B. With an older version: message includes "Try an older version." + restore --all ---
+        std::fs::write(&arch_a, &orig_arch_a).unwrap();
+        let snap_v1 = versions_a.join("20260101_120000");
+        std::fs::create_dir_all(&snap_v1).unwrap();
+        let snap_v1_arch = snap_v1.join(arch_a.file_name().unwrap());
+        std::fs::write(&snap_v1_arch, &orig_arch_a).unwrap();
+
+        // Add a healthy second folder for restore --all
+        let src_b = th.sources.join("FolderB");
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::write(src_b.join("ok.txt"), b"healthy-backup").unwrap();
+        let src_b_str = src_b.to_string_lossy().to_string();
+        assert!(add_folder(&src_b_str, true, false, true).unwrap().sync_ok);
+        std::fs::write(src_b.join("ok.txt"), b"dirty-b").unwrap();
+
+        flip_bytes_in_file(&arch_a, arch_len / 2, 40);
+        let versions_with_v1 = snapshot_tree_bytes(&versions_a);
+
+        let all_rep = restore(None, true).expect("restore --all");
+        assert_eq!(all_rep.ok_count, 1, "healthy FolderB must still restore in --all");
+        assert_eq!(all_rep.fail_count, 1, "damaged FolderA must fail in --all");
+        let a_res = all_rep.results.iter().find(|r| r.name == "FolderA").unwrap();
+        assert!(!a_res.ok);
+        assert_eq!(
+            a_res.message,
+            "This backup is damaged. Nothing was changed. Try an older version."
+        );
+        assert_eq!(std::fs::read(src_b.join("ok.txt")).unwrap(), b"healthy-backup");
+        assert_eq!(snapshot_tree_bytes(&src_a), folder_before);
+        assert_eq!(snapshot_tree_bytes(&versions_a), versions_with_v1);
+        assert_eq!(count_temp_restore_dirs(&th.sources), 0);
+
+        // --- C. Damaged older version, Preview (both archiver verify & Explorer extract) ---
+        flip_bytes_in_file(&snap_v1_arch, arch_len / 2, 40);
+        let verr = restore_version(&src_a_str, "20260101_120000")
+            .expect_err("damaged older version must be refused");
+        // No OTHER version besides 20260101_120000 -> omits "Try an older version."
+        assert_eq!(verr, "This backup is damaged. Nothing was changed.");
+        assert_eq!(snapshot_tree_bytes(&src_a), folder_before);
+
+        assert!(
+            sync::verify_archive_readable(&snap_v1_arch).is_err(),
+            "Preview archiver check must reject damaged version"
+        );
+        let preview_dir = th.sources.join("preview_tmp");
+        let perr = sync::extract_archive_for_preview(&snap_v1_arch, &preview_dir, &src_a_str, &snap_v1)
+            .expect_err("Preview Explorer extract must reject damaged version");
+        assert_eq!(perr, "This backup is damaged. Nothing was changed.");
+        assert!(!preview_dir.exists(), "Preview must not leave a temp folder behind");
+
+        // --- D. Damaged "Before restore" saved entry (proves save_before_restore writes checksum!) ---
+        std::fs::write(&arch_a, &orig_arch_a).unwrap();
+        // Put 300 KB random file in src_a so restoring FolderA saves it to "Before restore"
+        let br_rand = make_pseudo_random_bytes(99, 300_000);
+        std::fs::write(src_a.join("02_middle.bin"), &br_rand).unwrap();
+        let ok_rep = restore(Some(&src_a_str), false).expect("restore creates Before restore");
+        assert_eq!(ok_rep.ok_count, 1);
+        let br_id = ok_rep.results[0]
+            .before_restore_id
+            .clone()
+            .expect("Before restore entry must be created");
+        let br_dir = versions_a.join(&br_id);
+        let br_arch = std::fs::read_dir(&br_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|x| x.to_str()) == Some("zst"))
+            .expect("Before restore .tar.zst");
+        let br_len = std::fs::metadata(&br_arch).unwrap().len() as usize;
+        flip_bytes_in_file(&br_arch, br_len / 2, 40);
+
+        let before_br_restore = snapshot_tree_bytes(&src_a);
+        let br_err = restore_version(&src_a_str, &br_id)
+            .expect_err("damaged Before restore archive must be caught by its zstd checksum");
+        // Another version (20260101_120000) exists -> includes "Try an older version."
+        assert_eq!(
+            br_err,
+            "This backup is damaged. Nothing was changed. Try an older version."
+        );
+        assert_eq!(snapshot_tree_bytes(&src_a), before_br_restore);
+
+        // --- E. Damaged "From before this Windows" backup ---
+        let btw_dir = versions_a.join("before_this_windows_20260102_120000");
+        std::fs::create_dir_all(&btw_dir).unwrap();
+        let btw_arch = btw_dir.join(arch_a.file_name().unwrap());
+        std::fs::write(&btw_arch, &orig_arch_a).unwrap();
+        flip_bytes_in_file(&btw_arch, arch_len / 2, 40);
+        let btw_err = restore_version(&src_a_str, "before_this_windows_20260102_120000")
+            .expect_err("damaged From before this Windows archive must be refused");
+        assert_eq!(
+            btw_err,
+            "This backup is damaged. Nothing was changed. Try an older version."
+        );
+        assert_eq!(snapshot_tree_bytes(&src_a), before_br_restore);
+
+        // --- F. Auto-restore with damaged backup: never creates folder & next sync keeps good version ---
+        let src_c = th.sources.join("FolderAuto");
+        std::fs::create_dir_all(&src_c).unwrap();
+        std::fs::write(src_c.join("data.bin"), make_pseudo_random_bytes(77, 300_000)).unwrap();
+        let src_c_str = src_c.to_string_lossy().to_string();
+        assert!(add_folder(&src_c_str, true, false, true).unwrap().sync_ok);
+        let arch_c = config::backup_file_for(&src_c_str);
+        let good_c = std::fs::read(&arch_c).unwrap();
+        // Save a real good older version in _versions for FolderAuto
+        let good_vdir = config::trash_path_for(&src_c_str).join("20260103_120000");
+        std::fs::create_dir_all(&good_vdir).unwrap();
+        std::fs::write(good_vdir.join(arch_c.file_name().unwrap()), &good_c).unwrap();
+        let good_versions_c = snapshot_tree_bytes(&config::trash_path_for(&src_c_str));
+
+        // Corrupt live backup and delete source folder (simulating format / missing folder)
+        flip_bytes_in_file(&arch_c, good_c.len() / 2, 40);
+        std::fs::remove_dir_all(&src_c).unwrap();
+
+        assert_eq!(try_run_auto_restore().unwrap(), 0, "auto-restore must refuse damaged backup");
+        assert!(!src_c.exists(), "auto-restore must NOT create an empty or half folder");
+        assert_eq!(count_temp_restore_dirs(&th.sources), 0);
+
+        // Next sync cycle must also refuse and MUST NOT overwrite the good older version!
+        let srep = sync_all(false);
+        let c_res = srep.results.iter().find(|r| r.name == "FolderAuto").unwrap();
+        assert_eq!(c_res.outcome, "failed");
+        assert!(!src_c.exists(), "sync auto-restore must NOT create an empty or half folder");
+        assert_eq!(
+            snapshot_tree_bytes(&config::trash_path_for(&src_c_str)),
+            good_versions_c,
+            "next backup must never overwrite good older versions"
+        );
+
+        // --- G. Old archive written WITHOUT a zstd checksum still restores cleanly ---
+        let src_legacy = th.sources.join("LegacyNoChecksum");
+        std::fs::create_dir_all(&src_legacy).unwrap();
+        std::fs::write(src_legacy.join("old.txt"), b"pre-checksum-content").unwrap();
+        let src_legacy_str = src_legacy.to_string_lossy().to_string();
+        assert!(add_folder(&src_legacy_str, true, false, false).unwrap().sync_ok);
+        let legacy_arch = config::backup_file_for(&src_legacy_str);
+        std::fs::create_dir_all(legacy_arch.parent().unwrap()).unwrap();
+        {
+            let f = std::fs::File::create(&legacy_arch).unwrap();
+            let mut enc = zstd::Encoder::new(f, 1).unwrap();
+            enc.include_checksum(false).unwrap();
+            let mut b = tar::Builder::new(enc);
+            let data = b"pre-checksum-content";
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_mtime(1_700_000_000);
+            h.set_cksum();
+            b.append_data(&mut h, "old.txt", &data[..]).unwrap();
+            b.finish().unwrap();
+            let enc = b.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        std::fs::remove_dir_all(&src_legacy).unwrap();
+        let leg_rep = restore(Some(&src_legacy_str), false).expect("legacy restore");
+        assert_eq!(leg_rep.ok_count, 1, "archive without checksum must still restore");
+        assert_eq!(
+            std::fs::read(src_legacy.join("old.txt")).unwrap(),
+            b"pre-checksum-content"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_sqlite_shm_skip_is_not_a_problem_while_orphan_shm_and_wal_stay_problems() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let th = TempHome::new("sqlite_shm_false_alarm");
+
+        // 1. Locked `kanban.db-shm` beside `kanban.db`: NOT incomplete, bar stays GREEN,
+        //    log still says skipped, and when unlocked it IS backed up.
+        let src_ok = th.sources.join("Hermes");
+        let sub = src_ok.join("hermes");
+        std::fs::create_dir_all(&sub).unwrap();
+        let db_path = sub.join("kanban.db");
+        let shm_path = sub.join("kanban.db-shm");
+        std::fs::write(&db_path, b"sqlite-main-db-data").unwrap();
+        std::fs::write(&shm_path, vec![0xABu8; 32 * 1024]).unwrap();
+        let src_ok_str = src_ok.to_string_lossy().to_string();
+        assert!(add_folder(&src_ok_str, true, false, false).unwrap().sync_ok);
+
+        // Lock kanban.db-shm exclusively (non-empty) and back up
+        let lock_shm = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&shm_path)
+            .unwrap();
+        let _ = std::fs::write(synclog::log_path(), "");
+        let res = sync_one(&src_ok_str, true).expect("sync_one with locked -shm");
+        assert_eq!(res.outcome, "ok");
+        assert!(!res.incomplete, "locked -shm beside its db must NOT mark backup incomplete");
+        assert!(
+            !res.message.contains("not completely"),
+            "unexpected incomplete message: {}",
+            res.message
+        );
+        let log = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(
+            log.contains("[SKIP]") && log.contains("kanban.db-shm"),
+            "sync.log must still record that kanban.db-shm was skipped: {}",
+            log
+        );
+        let ev = health::get_health_detailed();
+        assert!(
+            ev.pending_problems.is_empty() && ev.overdue_problems.is_empty(),
+            "locked -shm beside db must NOT trigger a health problem: {:?}",
+            ev.pending_problems
+        );
+
+        // Unchanged second pass while still locked must also stay clean (no false alarm)
+        let rep2 = sync_all(false);
+        assert_eq!(rep2.fail_count, 0);
+        assert!(!rep2.results[0].incomplete);
+        let ev2 = health::get_health_detailed();
+        assert!(ev2.pending_problems.is_empty() && ev2.overdue_problems.is_empty());
+
+        // Unlock kanban.db-shm -> next sync backs it up cleanly
+        drop(lock_shm);
+        let rep3 = sync_all(false);
+        assert_eq!(rep3.ok_count, 1);
+        let arch_ok = config::backup_file_for(&src_ok_str);
+        let f = std::fs::File::open(&arch_ok).unwrap();
+        let dec = zstd::Decoder::new(f).unwrap();
+        let mut tar = tar::Archive::new(dec);
+        let names: Vec<String> = tar
+            .entries()
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.path().ok().map(|p| p.to_string_lossy().replace('\\', "/")))
+            .collect();
+        assert!(
+            names.iter().any(|n| n.ends_with("kanban.db-shm")),
+            "unlocked kanban.db-shm must be backed up, got {:?}",
+            names
+        );
+
+        // 2. Orphan `orphan.db-shm` WITHOUT `orphan.db` beside it -> STILL a problem!
+        let src_orphan = th.sources.join("OrphanShm");
+        std::fs::create_dir_all(&src_orphan).unwrap();
+        let orphan_shm = src_orphan.join("orphan.db-shm");
+        std::fs::write(&orphan_shm, vec![0xCDu8; 4096]).unwrap();
+        let src_orphan_str = src_orphan.to_string_lossy().to_string();
+        assert!(add_folder(&src_orphan_str, true, false, false).unwrap().sync_ok);
+        let lock_orphan = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&orphan_shm)
+            .unwrap();
+        let or_res = sync_one(&src_orphan_str, true).expect("sync_one orphan -shm");
+        drop(lock_orphan);
+        assert!(or_res.incomplete, "orphan -shm without companion file MUST still be a problem");
+        assert!(or_res.message.contains("not completely"));
+
+        // 3. Locked non-empty `kanban.db-wal` beside `kanban.db` -> STILL a problem!
+        let src_wal = th.sources.join("LockedWal");
+        std::fs::create_dir_all(&src_wal).unwrap();
+        std::fs::write(src_wal.join("kanban.db"), b"sqlite-main-db").unwrap();
+        let wal_path = src_wal.join("kanban.db-wal");
+        std::fs::write(&wal_path, vec![0xEFu8; 8192]).unwrap();
+        let src_wal_str = src_wal.to_string_lossy().to_string();
+        assert!(add_folder(&src_wal_str, true, false, false).unwrap().sync_ok);
+        let lock_wal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&wal_path)
+            .unwrap();
+        let wal_res = sync_one(&src_wal_str, true).expect("sync_one locked -wal");
+        drop(lock_wal);
+        assert!(wal_res.incomplete, "locked non-empty -wal MUST still be a problem");
+        assert!(wal_res.message.contains("not completely"));
+
+        // 4. Real SQLite database in WAL mode held open by a live process:
+        //    verify `is_sqlite_shm_with_db` + real backup sees no false alarm from `-shm`.
+        let src_real = th.sources.join("RealSqlite");
+        std::fs::create_dir_all(&src_real).unwrap();
+        let real_db = src_real.join("live.db");
+        let real_shm = src_real.join("live.db-shm");
+        let ready_file = src_real.join("ready.flag");
+        let py_script = format!(
+            "import sqlite3, time; \
+             c = sqlite3.connect(r'{}'); \
+             c.execute('PRAGMA journal_mode=WAL'); \
+             c.execute('CREATE TABLE IF NOT EXISTS items(x TEXT)'); \
+             c.execute(\"INSERT INTO items VALUES ('hello')\"); \
+             c.commit(); \
+             cur = c.execute('SELECT * FROM items'); \
+             cur.fetchone(); \
+             open(r'{}', 'w').write('ok'); \
+             time.sleep(30)",
+            real_db.display(),
+            ready_file.display()
+        );
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        use std::os::windows::process::CommandExt;
+        let child = KillOnDrop(
+            std::process::Command::new("python")
+                .args(["-c", &py_script])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x08000000u32)
+                .spawn()
+                .expect("python with sqlite3 must be available"),
+        );
+        let start = std::time::Instant::now();
+        while !ready_file.exists() && start.elapsed().as_secs() < 15 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ready_file.exists(), "python sqlite3 helper did not create WAL database");
+        assert!(real_db.exists() && real_shm.exists(), "real SQLite WAL must create live.db and live.db-shm");
+        assert!(
+            sync::is_sqlite_shm_with_db(&real_shm),
+            "real SQLite live.db-shm must be recognized beside live.db"
+        );
+        let src_real_str = src_real.to_string_lossy().to_string();
+        assert!(add_folder(&src_real_str, true, false, false).unwrap().sync_ok);
+        let real_res = sync_one(&src_real_str, true).expect("sync_one real live SQLite");
+        drop(child);
+        assert_eq!(real_res.outcome, "ok");
+        assert!(
+            !real_res.incomplete,
+            "real live SQLite database with -shm must not report incomplete: {}",
+            real_res.message
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_unreadable_locked_archive_says_could_not_be_read_never_damaged() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let expected = "This backup could not be read. Nothing was changed. Check your internet or the drive and try again.";
+        let th = TempHome::new("unreadable_locked_archive");
+
+        let src_a = th.sources.join("LockedArch");
+        std::fs::create_dir_all(&src_a).unwrap();
+        std::fs::write(src_a.join("payload.bin"), make_pseudo_random_bytes(501, 300_000)).unwrap();
+        let src_a_str = src_a.to_string_lossy().to_string();
+        assert!(add_folder(&src_a_str, true, false, true).unwrap().sync_ok);
+
+        // Healthy second folder for restore --all
+        let src_b = th.sources.join("HealthyArch");
+        std::fs::create_dir_all(&src_b).unwrap();
+        std::fs::write(src_b.join("ok.txt"), b"healthy-v1").unwrap();
+        let src_b_str = src_b.to_string_lossy().to_string();
+        assert!(add_folder(&src_b_str, true, false, true).unwrap().sync_ok);
+
+        let arch_a = config::backup_file_for(&src_a_str);
+        let versions_a = config::trash_path_for(&src_a_str);
+        let snap_v1 = versions_a.join("20260110_120000");
+        std::fs::create_dir_all(&snap_v1).unwrap();
+        let snap_v1_arch = snap_v1.join(arch_a.file_name().unwrap());
+        std::fs::copy(&arch_a, &snap_v1_arch).unwrap();
+
+        std::fs::write(src_a.join("payload.bin"), b"customer-local-edit").unwrap();
+        let folder_before = snapshot_tree_bytes(&src_a);
+        let versions_before = snapshot_tree_bytes(&versions_a);
+
+        // Lock live archive exclusively with share_mode(0)
+        let lock_live = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&arch_a)
+            .unwrap();
+
+        // 1. Direct restore (window / lr restore)
+        let _ = std::fs::write(synclog::log_path(), "");
+        let rep = restore(Some(&src_a_str), false).expect("restore call");
+        assert!(rep.aborted || rep.fail_count == 1);
+        let msg = if rep.aborted {
+            &rep.precheck_skipped[0].reason
+        } else {
+            &rep.results[0].message
+        };
+        assert_eq!(msg, expected, "locked live restore must say could not be read");
+        assert_eq!(snapshot_tree_bytes(&src_a), folder_before);
+        assert_eq!(snapshot_tree_bytes(&versions_a), versions_before);
+        assert_eq!(count_temp_restore_dirs(&th.sources), 0);
+        let log = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log.contains("[DECOMPRESS] CANNOT READ"), "log must have CANNOT READ: {log}");
+        assert!(!log.contains("DAMAGED ARCHIVE"), "log must NOT say DAMAGED ARCHIVE: {log}");
+        assert!(!log.contains("retry without metadata"), "must not retry without metadata: {log}");
+
+        // 2. restore --all
+        std::fs::write(src_b.join("ok.txt"), b"dirty").unwrap();
+        let _ = std::fs::write(synclog::log_path(), "");
+        let all_rep = restore(None, true).expect("restore --all");
+        assert_eq!(all_rep.ok_count, 1, "healthy folder still restores");
+        let a_msg = all_rep
+            .precheck_skipped
+            .iter()
+            .find(|s| s.name == "LockedArch")
+            .map(|s| s.reason.as_str())
+            .or_else(|| {
+                all_rep
+                    .results
+                    .iter()
+                    .find(|r| r.name == "LockedArch")
+                    .map(|r| r.message.as_str())
+            })
+            .unwrap();
+        assert_eq!(a_msg, expected, "restore --all must say could not be read");
+        assert_eq!(snapshot_tree_bytes(&src_a), folder_before);
+        assert_eq!(snapshot_tree_bytes(&versions_a), versions_before);
+        assert_eq!(count_temp_restore_dirs(&th.sources), 0);
+
+        // 3. Auto-restore (source missing while live archive locked)
+        let src_c = th.sources.join("LockedAuto");
+        std::fs::create_dir_all(&src_c).unwrap();
+        std::fs::write(src_c.join("a.bin"), make_pseudo_random_bytes(502, 100_000)).unwrap();
+        let src_c_str = src_c.to_string_lossy().to_string();
+        assert!(add_folder(&src_c_str, true, false, true).unwrap().sync_ok);
+        let arch_c = config::backup_file_for(&src_c_str);
+        std::fs::remove_dir_all(&src_c).unwrap();
+        let lock_c = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&arch_c)
+            .unwrap();
+        let _ = std::fs::write(synclog::log_path(), "");
+        assert_eq!(try_run_auto_restore().unwrap(), 0);
+        assert!(!src_c.exists(), "auto-restore must not create folder");
+        let log_auto = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log_auto.contains("[DECOMPRESS] CANNOT READ"), "auto log: {log_auto}");
+        assert!(log_auto.contains(expected), "auto log must carry readable message: {log_auto}");
+        assert!(!log_auto.contains("DAMAGED ARCHIVE"), "auto log must not say DAMAGED: {log_auto}");
+        drop(lock_c);
+        drop(lock_live);
+
+        // 4. Older version restore + Preview (Explorer fallback) when version archive is locked
+        let lock_ver = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&snap_v1_arch)
+            .unwrap();
+        let _ = std::fs::write(synclog::log_path(), "");
+        let verr = restore_version(&src_a_str, "20260110_120000").expect_err("locked version must fail");
+        assert_eq!(verr, expected, "older version restore must say could not be read");
+        assert_eq!(snapshot_tree_bytes(&src_a), folder_before);
+        assert_eq!(count_temp_restore_dirs(&th.sources), 0);
+        let log_v = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log_v.contains("[DECOMPRESS] CANNOT READ"), "ver log: {log_v}");
+        assert!(!log_v.contains("DAMAGED ARCHIVE"), "ver log: {log_v}");
+
+        let preview_dir = th.sources.join("preview_locked_tmp");
+        let _ = std::fs::write(synclog::log_path(), "");
+        let perr = sync::extract_archive_for_preview(&snap_v1_arch, &preview_dir, &src_a_str, &snap_v1)
+            .expect_err("locked preview extract must fail");
+        assert_eq!(perr, expected, "preview extract must say could not be read");
+        assert!(!preview_dir.exists(), "preview must leave no temp folder");
+        let log_p = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log_p.contains("[DECOMPRESS] CANNOT READ"), "preview log: {log_p}");
+        assert!(!log_p.contains("DAMAGED ARCHIVE"), "preview log: {log_p}");
+
+        let _ = std::fs::write(synclog::log_path(), "");
+        let verr_arch = sync::verify_archive_for_preview(&snap_v1_arch, &src_a_str, &snap_v1)
+            .expect_err("locked archiver preview verify must fail");
+        assert_eq!(verr_arch, expected, "archiver preview must say could not be read");
+        let log_pa = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log_pa.contains("[DECOMPRESS] CANNOT READ"), "archiver preview log: {log_pa}");
+        assert!(!log_pa.contains("DAMAGED ARCHIVE"), "archiver preview log: {log_pa}");
+        drop(lock_ver);
+        assert_eq!(snapshot_tree_bytes(&versions_a), versions_before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_mid_archive_read_error_says_could_not_be_read_never_damaged() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{LockFile, UnlockFile};
+
+        let expected = "This backup could not be read. Nothing was changed. Check your internet or the drive and try again.";
+        let th = TempHome::new("mid_archive_read_error");
+
+        let src = th.sources.join("MidLock");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("big.bin"), make_pseudo_random_bytes(601, 300_000)).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        assert!(add_folder(&src_str, true, false, true).unwrap().sync_ok);
+
+        let arch = config::backup_file_for(&src_str);
+        let versions = config::trash_path_for(&src_str);
+        let snap_v1 = versions.join("20260111_120000");
+        std::fs::create_dir_all(&snap_v1).unwrap();
+        let snap_v1_arch = snap_v1.join(arch.file_name().unwrap());
+        std::fs::copy(&arch, &snap_v1_arch).unwrap();
+
+        std::fs::write(src.join("big.bin"), b"local-untouched-mid").unwrap();
+        let folder_before = snapshot_tree_bytes(&src);
+        let versions_before = snapshot_tree_bytes(&versions);
+
+        // Lock a byte range right in the MIDDLE of the good live archive (header bytes 0..4 stay readable!)
+        let arch_len = std::fs::metadata(&arch).unwrap().len();
+        let lock_off = (arch_len / 2) as u32;
+        let lock_len = 4096u32;
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(&arch)
+            .unwrap();
+        let handle = holder.as_raw_handle();
+        let locked = unsafe { LockFile(handle, lock_off, 0, lock_len, 0) };
+        assert_ne!(locked, 0, "LockFile on middle byte range must succeed");
+
+        // pre_check_restore reads bytes 0..4 cleanly, then unpack_fresh hits OS error 33 mid-stream!
+        let _ = std::fs::write(synclog::log_path(), "");
+        let rep = restore(Some(&src_str), false).expect("restore mid-lock");
+        assert_eq!(rep.ok_count, 0);
+        assert_eq!(rep.fail_count, 1);
+        assert_eq!(rep.results[0].message, expected, "mid-archive OS read error must NOT say damaged");
+        assert_eq!(snapshot_tree_bytes(&src), folder_before);
+        assert_eq!(snapshot_tree_bytes(&versions), versions_before);
+        assert_eq!(count_temp_restore_dirs(&th.sources), 0);
+        let log = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log.contains("[DECOMPRESS] CANNOT READ"), "mid-lock log must have CANNOT READ: {log}");
+        assert!(!log.contains("DAMAGED ARCHIVE"), "mid-lock log must NOT say DAMAGED: {log}");
+        assert!(!log.contains("retry without metadata"), "mid-lock must NOT retry without metadata: {log}");
+
+        // Preview Explorer fallback on the same mid-locked archive
+        let preview_dir = th.sources.join("preview_midlock_tmp");
+        let _ = std::fs::write(synclog::log_path(), "");
+        let perr = sync::extract_archive_for_preview(&arch, &preview_dir, &src_str, &snap_v1)
+            .expect_err("mid-locked preview must fail");
+        assert_eq!(perr, expected);
+        assert!(!preview_dir.exists());
+        let log_p = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log_p.contains("[DECOMPRESS] CANNOT READ"), "preview mid-lock log: {log_p}");
+        assert!(!log_p.contains("DAMAGED ARCHIVE"), "preview mid-lock log: {log_p}");
+
+        let _ = std::fs::write(synclog::log_path(), "");
+        let perr_arch = sync::verify_archive_for_preview(&arch, &src_str, &snap_v1)
+            .expect_err("mid-locked archiver preview must fail");
+        assert_eq!(perr_arch, expected);
+        let log_pa = std::fs::read_to_string(synclog::log_path()).unwrap_or_default();
+        assert!(log_pa.contains("[DECOMPRESS] CANNOT READ"), "archiver preview mid-lock log: {log_pa}");
+        assert!(!log_pa.contains("DAMAGED ARCHIVE"), "archiver preview mid-lock log: {log_pa}");
+
+        unsafe { UnlockFile(handle, lock_off, 0, lock_len, 0) };
+        drop(holder);
+    }
+
+    #[test]
+    fn test_cutoff_empty_and_flipped_archives_still_say_damaged() {
+        let th = TempHome::new("cutoff_empty_flipped");
+        let src = th.sources.join("DamagedCases");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("data.bin"), make_pseudo_random_bytes(701, 200_000)).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        assert!(add_folder(&src_str, true, false, true).unwrap().sync_ok);
+
+        let arch = config::backup_file_for(&src_str);
+        let good = std::fs::read(&arch).unwrap();
+        let versions = config::trash_path_for(&src_str);
+        let snap_v1 = versions.join("20260112_120000");
+        std::fs::create_dir_all(&snap_v1).unwrap();
+        let snap_v1_arch = snap_v1.join(arch.file_name().unwrap());
+
+        std::fs::write(src.join("data.bin"), b"untouched-local").unwrap();
+        let folder_before = snapshot_tree_bytes(&src);
+
+        // 1. Empty (0-byte) archive: live backup AND older version AND preview MUST say damaged!
+        std::fs::write(&arch, b"").unwrap();
+        let rep_empty = restore(Some(&src_str), false).expect("empty live restore");
+        assert!(rep_empty.aborted);
+        assert_eq!(
+            rep_empty.precheck_skipped[0].reason,
+            "This backup is damaged. Nothing was changed. Try an older version."
+        );
+        std::fs::write(&snap_v1_arch, b"").unwrap();
+        let verr_empty = restore_version(&src_str, "20260112_120000")
+            .expect_err("0-byte older version MUST be rejected as damaged, not unpacked as empty!");
+        assert_eq!(verr_empty, "This backup is damaged. Nothing was changed.");
+        let perr_empty = sync::verify_archive_for_preview(&snap_v1_arch, &src_str, &snap_v1)
+            .expect_err("0-byte archiver preview MUST be rejected as damaged");
+        assert_eq!(perr_empty, "This backup is damaged. Nothing was changed.");
+        assert_eq!(snapshot_tree_bytes(&src), folder_before);
+
+        // 2. Cut-off archive (2 bytes and half-truncated) -> damaged
+        std::fs::write(&arch, &good[..2]).unwrap();
+        let rep_2b = restore(Some(&src_str), false).expect("2-byte restore");
+        assert!(rep_2b.aborted);
+        assert_eq!(
+            rep_2b.precheck_skipped[0].reason,
+            "This backup is damaged. Nothing was changed. Try an older version."
+        );
+
+        std::fs::write(&arch, &good[..good.len() / 2]).unwrap();
+        let rep_half = restore(Some(&src_str), false).expect("half-truncated restore");
+        assert_eq!(rep_half.fail_count, 1);
+        assert_eq!(
+            rep_half.results[0].message,
+            "This backup is damaged. Nothing was changed. Try an older version."
+        );
+
+        // 3. Flipped bytes in the middle -> damaged
+        std::fs::write(&arch, &good).unwrap();
+        flip_bytes_in_file(&arch, good.len() / 2, 40);
+        let rep_flip = restore(Some(&src_str), false).expect("flipped restore");
+        assert_eq!(rep_flip.fail_count, 1);
+        assert_eq!(
+            rep_flip.results[0].message,
+            "This backup is damaged. Nothing was changed. Try an older version."
+        );
+        assert_eq!(snapshot_tree_bytes(&src), folder_before);
     }
 }

@@ -1607,16 +1607,21 @@ mod tests {
         std::fs::create_dir_all(&link_parent).unwrap();
         let junction = link_parent.join("LinkedDocs");
 
-        let status = std::process::Command::new("cmd")
-            .args([
-                "/c",
-                "mklink",
-                "/J",
-                &junction.to_string_lossy(),
-                &t.path("real_target").to_string_lossy(),
-            ])
-            .status()
-            .expect("spawn cmd mklink /J");
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &t.path("real_target").to_string_lossy(),
+                ])
+                .creation_flags(0x08000000u32)
+                .status()
+                .expect("spawn cmd mklink /J")
+        };
         assert!(status.success(), "mklink /J failed");
 
         assert!(!path_has_link(&normal_dir), "normal folder must not be a link");

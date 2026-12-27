@@ -183,10 +183,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lrgex_openby_nonlock_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        use std::os::windows::process::CommandExt;
         let mut child = std::process::Command::new("ping")
             .args(["-n", "60", "127.0.0.1"])
             .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x08000000u32)
             .spawn()
             .unwrap();
         let disk_full = std::io::Error::from_raw_os_error(112); // ERROR_DISK_FULL
