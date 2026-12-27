@@ -99,7 +99,8 @@ impl Env {
             .current_dir(&self.work)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .creation_flags(0x08000000u32);
         c
     }
 
@@ -158,6 +159,7 @@ fn powershells() -> Vec<&'static str> {
     let mut all = vec!["powershell.exe"];
     if Command::new("pwsh.exe")
         .args(["-NoProfile", "-Command", "exit 0"])
+        .creation_flags(0x08000000u32)
         .output()
         .is_ok_and(|o| o.status.success())
     {

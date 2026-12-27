@@ -1757,6 +1757,50 @@ fn compress_folder_with_summary(
     (final_ok, final_skipped, final_written)
 }
 
+/// Classification of failures when reading/verifying an archive file.
+#[derive(Debug)]
+pub enum ArchiveReadError {
+    /// Bytes were really read from the file and are wrong (bad magic, bad zstd stream/checksum,
+    /// corrupt/truncated tar, unsafe path, or empty/cut-off file).
+    Damaged(String),
+    /// Windows returned an OS error opening or reading the archive file (cloud offline,
+    /// drive disconnected, exclusive/byte-range lock, I/O error).
+    CannotRead(String),
+}
+
+pub fn log_cannot_read(archive: &Path, err: &str) {
+    let leaf_name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    crate::synclog::write(&format!("  [DECOMPRESS] CANNOT READ {} - {}", leaf_name, err));
+}
+
+fn log_damaged_archive(archive: &Path, err: &str) {
+    let leaf_name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    crate::synclog::write(&format!("  [DECOMPRESS] DAMAGED ARCHIVE {} — {}", leaf_name, err));
+}
+
+fn take_source_read_error(read_err: &Arc<std::sync::Mutex<Option<String>>>) -> Option<String> {
+    read_err.lock().ok().and_then(|g| g.clone())
+}
+
+/// Decide once whether a decoder/tar failure came from a real OS read error on the
+/// archive `File` (`CannotRead`) or from corrupt/truncated bytes (`Damaged`).
+fn classify_archive_error(
+    read_err: &Arc<std::sync::Mutex<Option<String>>>,
+    detail: String,
+) -> ArchiveReadError {
+    if let Some(os_err) = take_source_read_error(read_err) {
+        ArchiveReadError::CannotRead(os_err)
+    } else {
+        ArchiveReadError::Damaged(detail)
+    }
+}
+
 /// Drain a `zstd::Decoder` all the way to underlying EOF so zstd reads the frame
 /// footer, verifies the 32-bit XXH64 content checksum (when present in the frame),
 /// and catches any trailing corruption or truncation past the tar zero-blocks.
@@ -1768,46 +1812,81 @@ fn drain_zstd_to_eof<R: std::io::Read>(dec: &mut R) -> Result<(), String> {
 }
 
 /// Verify that a `.tar.zst` archive is readable end-to-end (every tar entry + zstd
-/// frame checksum to EOF) without writing any files. Used by Preview when opening
-/// directly in 7-Zip/WinRAR so a damaged archive is refused before the customer sees it.
-pub fn verify_archive_readable(archive_path: &Path) -> Result<(), String> {
+/// frame checksum to EOF) without writing any files. Uses the same `CountingReader`
+/// as `unpack_fresh` so OS read errors are classified as `CannotRead`, never `Damaged`.
+pub fn verify_archive_readable(archive_path: &Path) -> Result<(), ArchiveReadError> {
     let f = std::fs::File::open(archive_path)
-        .map_err(|e| format!("open archive: {}", e))?;
-    let buf_file = std::io::BufReader::with_capacity(1024 * 1024, f);
+        .map_err(|e| ArchiveReadError::CannotRead(e.to_string()))?;
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let (counting, read_err) = CountingReader::new(f, bytes_read.clone());
+    let buf_file = std::io::BufReader::with_capacity(1024 * 1024, counting);
     let dec = zstd::Decoder::new(buf_file)
-        .map_err(|e| format!("zstd decoder init: {}", e))?;
+        .map_err(|e| classify_archive_error(&read_err, format!("zstd decoder init: {}", e)))?;
     let mut tar = tar::Archive::new(dec);
     let mut buf = vec![0u8; RETIRE_STREAM_BUF_BYTES];
 
     {
         let entries = tar
             .entries()
-            .map_err(|e| format!("read tar entries: {}", e))?;
+            .map_err(|e| classify_archive_error(&read_err, format!("read tar entries: {}", e)))?;
         for (idx, entry_res) in entries.enumerate() {
-            let mut entry =
-                entry_res.map_err(|e| format!("corrupt tar entry #{}: {}", idx, e))?;
+            let mut entry = entry_res.map_err(|e| {
+                classify_archive_error(&read_err, format!("corrupt tar entry #{}: {}", idx, e))
+            })?;
             let header_size = entry.size();
             let mut actual_bytes = 0u64;
             loop {
-                let n = entry
-                    .read(&mut buf)
-                    .map_err(|e| format!("read error in entry #{}: {}", idx, e))?;
+                let n = entry.read(&mut buf).map_err(|e| {
+                    classify_archive_error(&read_err, format!("read error in entry #{}: {}", idx, e))
+                })?;
                 if n == 0 {
                     break;
                 }
                 actual_bytes += n as u64;
             }
             if actual_bytes != header_size {
-                return Err(format!(
-                    "truncated entry #{}: expected {} bytes, got {}",
-                    idx, header_size, actual_bytes
+                return Err(classify_archive_error(
+                    &read_err,
+                    format!(
+                        "truncated entry #{}: expected {} bytes, got {}",
+                        idx, header_size, actual_bytes
+                    ),
                 ));
             }
         }
     }
 
     let mut dec = tar.into_inner();
-    drain_zstd_to_eof(&mut dec)
+    drain_zstd_to_eof(&mut dec).map_err(|e| classify_archive_error(&read_err, e))?;
+    if let Some(os_err) = take_source_read_error(&read_err) {
+        return Err(ArchiveReadError::CannotRead(os_err));
+    }
+    if bytes_read.load(Ordering::Relaxed) == 0 {
+        return Err(ArchiveReadError::Damaged(
+            "archive file is empty (0 bytes)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify a snapshot archive before Preview launches 7-Zip/WinRAR: logs the exact
+/// technical reason and returns the customer-facing message on error.
+pub fn verify_archive_for_preview(
+    archive: &Path,
+    source: &str,
+    snapshot_dir: &Path,
+) -> Result<(), String> {
+    match verify_archive_readable(archive) {
+        Ok(()) => Ok(()),
+        Err(ArchiveReadError::CannotRead(tech)) => {
+            log_cannot_read(archive, &tech);
+            Err(unreadable_backup_message())
+        }
+        Err(ArchiveReadError::Damaged(tech)) => {
+            log_damaged_archive(archive, &tech);
+            Err(damaged_backup_message(source, Some(snapshot_dir)))
+        }
+    }
 }
 
 /// Read the entire archive back (zstd frame checksum + every tar entry to EOF)
@@ -1888,17 +1967,46 @@ fn verify_archive_complete(archive_path: &Path, expected: &[(bool, u64)]) -> Res
 /// On ANY failure: discard temp, destination completely untouched.
 /// This guarantees no partial restores — ever.
 
-/// Wrapper that counts bytes read for progress tracking
+/// Wrapper around the raw archive `File` that counts bytes read for progress tracking
+/// AND remembers the first real OS read error before `zstd`/`tar` can wrap or lose it.
 struct CountingReader {
     inner: std::fs::File,
     counter: Arc<AtomicU64>,
+    read_err: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl CountingReader {
+    fn new(inner: std::fs::File, counter: Arc<AtomicU64>) -> (Self, Arc<std::sync::Mutex<Option<String>>>) {
+        let read_err = Arc::new(std::sync::Mutex::new(None));
+        (
+            Self {
+                inner,
+                counter,
+                read_err: read_err.clone(),
+            },
+            read_err,
+        )
+    }
 }
 
 impl std::io::Read for CountingReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.counter.fetch_add(n as u64, Ordering::Relaxed);
-        Ok(n)
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.counter.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    if let Ok(mut slot) = self.read_err.lock() {
+                        if slot.is_none() {
+                            *slot = Some(e.to_string());
+                        }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -2405,23 +2513,36 @@ fn recreate_link(link_path: &Path, target: &Path, _is_junction: bool, _is_dir_li
 
 #[derive(Debug)]
 enum UnpackError {
-    /// Archive itself is damaged (bad zstd frame/checksum, corrupt/truncated tar, unsafe path).
+    /// Archive itself is damaged (bad zstd frame/checksum, corrupt/truncated tar, unsafe path, empty).
     /// Never retry without metadata — retrying will fail identically.
     DamagedArchive(String),
-    /// Could not open the archive file itself (e.g. missing/locked). Never retry without metadata.
-    OpenFailed(String),
+    /// Windows returned an OS error opening or reading the archive file (locked, offline, drive gone).
+    /// Never retry without metadata and never report as damaged.
+    CannotRead(String),
     /// Destination filesystem error (e.g. FAT32 pre-1980 dates, disk full, permission).
     Destination(String),
 }
 
 impl UnpackError {
+    fn from_archive_err(e: ArchiveReadError) -> Self {
+        match e {
+            ArchiveReadError::Damaged(s) => UnpackError::DamagedArchive(s),
+            ArchiveReadError::CannotRead(s) => UnpackError::CannotRead(s),
+        }
+    }
+
     fn detail(&self) -> &str {
         match self {
             UnpackError::DamagedArchive(s)
-            | UnpackError::OpenFailed(s)
+            | UnpackError::CannotRead(s)
             | UnpackError::Destination(s) => s,
         }
     }
+}
+
+/// ONE customer-facing message when Windows cannot open or read the backup file.
+pub fn unreadable_backup_message() -> String {
+    "This backup could not be read. Nothing was changed. Check your internet or the drive and try again.".into()
 }
 
 /// True if `_versions/<key>/` contains at least one version directory other than `exclude_dir`.
@@ -2477,10 +2598,10 @@ fn unpack_fresh(
     use std::path::Component;
 
     bytes_read.store(0, Ordering::Relaxed);
-    let f = std::fs::File::open(archive).map_err(|e| UnpackError::OpenFailed(e.to_string()))?;
-    let counting_file = CountingReader { inner: f, counter: bytes_read };
+    let f = std::fs::File::open(archive).map_err(|e| UnpackError::CannotRead(e.to_string()))?;
+    let (counting_file, read_err) = CountingReader::new(f, bytes_read.clone());
     let decoder = zstd::Decoder::new(counting_file)
-        .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?;
+        .map_err(|e| UnpackError::from_archive_err(classify_archive_error(&read_err, e.to_string())))?;
     let mut tar = tar::Archive::new(decoder);
 
     let mut dir_cache: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
@@ -2490,16 +2611,19 @@ fn unpack_fresh(
     let mut meta_warn_count = 0usize;
 
     {
-        let entries = tar
-            .entries()
-            .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?;
+        let entries = tar.entries().map_err(|e| {
+            UnpackError::from_archive_err(classify_archive_error(&read_err, e.to_string()))
+        })?;
 
         for entry_res in entries {
-            let mut entry =
-                entry_res.map_err(|e| UnpackError::DamagedArchive(e.to_string()))?;
+            let mut entry = entry_res.map_err(|e| {
+                UnpackError::from_archive_err(classify_archive_error(&read_err, e.to_string()))
+            })?;
             let rel = entry
                 .path()
-                .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?
+                .map_err(|e| {
+                    UnpackError::from_archive_err(classify_archive_error(&read_err, e.to_string()))
+                })?
                 .into_owned();
             if rel.is_absolute()
                 || rel
@@ -2524,7 +2648,12 @@ fn unpack_fresh(
             if etype.is_symlink() {
                 let target = entry
                     .link_name()
-                    .map_err(|e| UnpackError::DamagedArchive(e.to_string()))?
+                    .map_err(|e| {
+                        UnpackError::from_archive_err(classify_archive_error(
+                            &read_err,
+                            e.to_string(),
+                        ))
+                    })?
                     .ok_or_else(|| {
                         UnpackError::DamagedArchive(format!(
                             "missing link target for '{}'",
@@ -2581,7 +2710,10 @@ fn unpack_fresh(
                 let mut written = 0u64;
                 loop {
                     let n = entry.read(&mut copy_buf).map_err(|e| {
-                        UnpackError::DamagedArchive(format!("read '{}': {}", rel.display(), e))
+                        UnpackError::from_archive_err(classify_archive_error(
+                            &read_err,
+                            format!("read '{}': {}", rel.display(), e),
+                        ))
                     })?;
                     if n == 0 {
                         break;
@@ -2592,11 +2724,14 @@ fn unpack_fresh(
                     written += n as u64;
                 }
                 if written != expected_size {
-                    return Err(UnpackError::DamagedArchive(format!(
-                        "truncated entry '{}': expected {} bytes, got {}",
-                        rel.display(),
-                        expected_size,
-                        written
+                    return Err(UnpackError::from_archive_err(classify_archive_error(
+                        &read_err,
+                        format!(
+                            "truncated entry '{}': expected {} bytes, got {}",
+                            rel.display(),
+                            expected_size,
+                            written
+                        ),
                     )));
                 }
 
@@ -2622,7 +2757,16 @@ fn unpack_fresh(
     // Read the zstd decoder all the way to underlying EOF so zstd verifies the frame
     // checksum (when present) and rejects any trailing corruption before any swap.
     let mut decoder = tar.into_inner();
-    drain_zstd_to_eof(&mut decoder).map_err(UnpackError::DamagedArchive)?;
+    drain_zstd_to_eof(&mut decoder)
+        .map_err(|e| UnpackError::from_archive_err(classify_archive_error(&read_err, e)))?;
+    if let Some(os_err) = take_source_read_error(&read_err) {
+        return Err(UnpackError::CannotRead(os_err));
+    }
+    if bytes_read.load(Ordering::Relaxed) == 0 {
+        return Err(UnpackError::DamagedArchive(
+            "archive file is empty (0 bytes)".into(),
+        ));
+    }
 
     if meta_warn_count > 10 {
         crate::synclog::write(&format!(
@@ -2704,11 +2848,12 @@ fn unpack_into_staging(archive: &Path, temp_dir: &Path) -> Result<Vec<DeferredDi
 
     let dir_meta = match unpack_result {
         Ok(dm) => dm,
+        Err(UnpackError::CannotRead(tech)) => {
+            log_cannot_read(archive, &tech);
+            return Err(UnpackError::CannotRead(tech));
+        }
         Err(UnpackError::DamagedArchive(tech)) => {
-            crate::synclog::write(&format!(
-                "  [DECOMPRESS] DAMAGED ARCHIVE {} — {}",
-                leaf_name, tech
-            ));
+            log_damaged_archive(archive, &tech);
             return Err(UnpackError::DamagedArchive(tech));
         }
         Err(e) => return Err(e),
@@ -2755,6 +2900,10 @@ pub fn extract_archive_for_preview(
         Ok(dir_meta) => {
             apply_deferred_dir_meta(dest, &dir_meta);
             Ok(())
+        }
+        Err(UnpackError::CannotRead(_)) => {
+            remove_tree_readonly_safe(dest);
+            Err(unreadable_backup_message())
         }
         Err(UnpackError::DamagedArchive(_)) => {
             remove_tree_readonly_safe(dest);
@@ -3934,17 +4083,30 @@ pub fn pre_check_restore(paths: &[String]) -> Vec<(String, String)> {
         //    is restored by robocopy, not by zstd decode, so magic check N/A.
         if backup.exists() {
             let mut header = [0u8; 4];
-            let valid_zstd = std::fs::File::open(&backup)
-                .and_then(|mut f| f.read_exact(&mut header).map(|_| f))
-                .map(|_| header == [0x28, 0xb5, 0x2f, 0xfd])
-                .unwrap_or(false);
-            if !valid_zstd {
-                crate::synclog::write(&format!(
-                    "  [DECOMPRESS] DAMAGED ARCHIVE {} — invalid zstd magic header",
-                    backup.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
-                ));
-                failures.push((path.clone(), damaged_backup_message(path, None)));
-                continue;
+            match std::fs::File::open(&backup) {
+                Err(e) => {
+                    log_cannot_read(&backup, &e.to_string());
+                    failures.push((path.clone(), unreadable_backup_message()));
+                    continue;
+                }
+                Ok(mut f) => match f.read_exact(&mut header) {
+                    Ok(()) if header == [0x28, 0xb5, 0x2f, 0xfd] => {}
+                    Ok(()) => {
+                        log_damaged_archive(&backup, "invalid zstd magic header");
+                        failures.push((path.clone(), damaged_backup_message(path, None)));
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        log_damaged_archive(&backup, "archive file is empty or truncated (< 4 bytes)");
+                        failures.push((path.clone(), damaged_backup_message(path, None)));
+                        continue;
+                    }
+                    Err(e) => {
+                        log_cannot_read(&backup, &e.to_string());
+                        failures.push((path.clone(), unreadable_backup_message()));
+                        continue;
+                    }
+                },
             }
         }
         // 3. Destination is writable? (NEVER create `dest` itself here — if an
@@ -5013,10 +5175,9 @@ fn restore_payload_safe(
     let temp_dir = new_staging_dir(dest);
     let mut dir_meta = match match payload {
         RestorePayload::Archive(arch) => unpack_into_staging(arch, &temp_dir).map_err(|e| match e {
+            UnpackError::CannotRead(_) => unreadable_backup_message(),
             UnpackError::DamagedArchive(_) => damaged_backup_message(source, exclude_version_dir),
-            UnpackError::OpenFailed(s) | UnpackError::Destination(s) => {
-                format!("extract failed: {}", s)
-            }
+            UnpackError::Destination(s) => format!("extract failed: {}", s),
         }),
         RestorePayload::RawDir(raw) => stage_raw_dir(raw, &temp_dir),
     } {

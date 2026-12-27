@@ -2341,7 +2341,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                     let w2 = w.clone();
                     std::thread::spawn(move || {
                         if let Some(app_path) = archiver {
-                            match sync::verify_archive_readable(&path) {
+                            match sync::verify_archive_for_preview(&path, &source, &snap_dir) {
                                 Ok(()) => {
                                     let _ = std::process::Command::new(&app_path)
                                         .arg(&path)
@@ -2350,13 +2350,7 @@ pub fn run() -> Option<std::path::PathBuf> {
                                         a.set_status_text("Opened in archiver.".into());
                                     }).ok();
                                 }
-                                Err(tech) => {
-                                    synclog::write(&format!(
-                                        "  [PREVIEW] DAMAGED ARCHIVE {} — {}",
-                                        path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                                        tech
-                                    ));
-                                    let msg = sync::damaged_backup_message(&source, Some(&snap_dir));
+                                Err(msg) => {
                                     let msg_ui = msg.clone();
                                     w2.upgrade_in_event_loop(move |a| {
                                         a.set_status_text(msg_ui.into());
