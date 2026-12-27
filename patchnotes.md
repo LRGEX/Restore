@@ -1,5 +1,53 @@
 # Patch Notes — LRGEX Restore
 
+## v1.8.0 — The `lr` command line
+
+### New: `lr`
+- Do everything from a terminal or a script: `lr status`, `lr add`, `lr sync`, `lr restore` and more. Type `lr` to see every command with an explanation
+- Works on the same backup folder, folder list and schedule as the window
+- `--json` for scripts and AI tools, clear exit codes, and a question before anything is replaced or deleted
+- Comes with the installer, the update inside the app and the portable file. Open a new terminal after updating
+- A path with special characters like `R&D` never leads to another folder: `lr` works on the exact folder, or it stops
+
+### Find Game Saves finds many more games
+- It knows the save places of more than 11,000 games (Ludusavi Manifest, data from PCGamingWiki) and shows the real name of the game. The app downloads this public list from GitHub, at most once a day, and sends nothing about you or your files
+- It also searches AppData, all of Documents, ProgramData, and the folders of Epic, GOG and Ubisoft games, and finds every save folder of a game
+- Shows the size of each folder. No limit of 20 results
+- When only one sign says that it is a game, it is shown as "Maybe a game" and is not selected
+- Saves already inside a cloud drive or beside your backup folder on another drive are shown at the bottom and left unticked by default, so you do not back them up twice
+- Game Pass, Microsoft Store and GOG Galaxy saves are not offered, the store keeps them itself. Folders you already protect stay protected
+- The green game circle in the main window also knows the games list, so game folders you added by hand are recognized too
+
+### Your saves follow you to a new player ID, for many more games
+- After a restore on a new PC, some games create a new ID folder. The save is copied into it, now also for games that keep their files directly in that folder (known from the list of games)
+- Restored several games? Each one is handled when you start it, within 7 days. Before, the first game that was done switched this off for the others
+- When more than one player ID was restored, nothing is moved: the app does not guess whose save it is
+- As always: copied only, nothing is overwritten or deleted
+
+### Safer backups
+- Restoring a folder never deletes your new files: files that only exist on this PC stay, and any changed files are saved in **Versions** under **Saved for you** (with an orange dot on the Versions button and a **Delete** button when you no longer need them; automatic version cleanup never touches them). Game saves are still replaced cleanly after saving this PC's save in **Versions**, and SQLite database `-wal`/`-shm`/`-journal` files stay grouped with their database
+- Restoring a folder also brings back empty folders, creation dates, and file/folder marks (hidden, read-only, system and archive) — including for files saved from before a restore
+- Saving a new backup never writes over the old backup file in place, so older versions stay separate and intact even when a cloud drive locks the file or the backup folder is on another disk; false duplicate versions left by older releases are cleaned up automatically at the next backup
+- A large file that changes or has a locked section during a backup can no longer break the rest of the archive: growing files are saved at their header size, shrinking or unreadable files are skipped cleanly while all other files stay safe, and every new archive is verified completely before replacing the previous one
+- When the folder list file gets damaged, the newest folder is not lost any more. The spare copy was always one change behind, now it is up to date
+- The folder list is never saved over when it could not be read (for example while the cloud drive is offline)
+- If a future version of LRGEX Restore uses a newer backup list format, this version never changes that backup folder — it stops and asks you to update first
+- Moving to a new PC with your old Windows disk plugged in keeps Windows-drive folders on the new Windows drive instead of following the old disk
+- A folder that waits for a locked backup is shown honestly, and turns the light red after 1 day
+- Moving saves to a new account number after a restore is all or nothing, and a failure is never shown as done
+- A real error is shown when a save, export, import or delete fails
+- When a program has the folder open and Windows refuses the restore, the message names the program that must be closed
+- Every restore and preview now verifies the backup's checksum to the end before touching your folder, so a damaged backup is never restored as OK
+- A locked SQLite `-shm` helper file next to its database no longer triggers a false warning in the status bar
+
+### Fixed
+- First setup now recognizes an existing backup folder (or its `LRGEX-Restore` subfolder) and connects it directly without asking to create a new subfolder, and never replaces a newer copy of the app with an older one
+- The app window now opens right after first setup finishes
+- The green status bar now counts the folders currently in your list
+- Pressing **Protect Folder**, **Browse**, **Find Game Saves**, **Toggle Auto-Restore**, or **Stop Protecting** now shows the result right away in the top bar before returning to the live health status
+- The Tools menu box now fits all of its items
+- Find Game Saves no longer offers the whole `C:\Users` folder when the Windows user name is a number
+
 ## v1.7.5 — Windows Installer (Desktop + Start Menu) + Atomic Config Recovery
 
 ### Unified Windows Installer (`LRGEXRestore-Setup.exe`)

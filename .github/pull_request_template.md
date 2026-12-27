@@ -1,5 +1,8 @@
-## Summary
-<!-- What changed and why? -->
+## Before
+<!-- Plain words: what happens right now (the problem, bug, or missing capability)? -->
+
+## After
+<!-- Plain words: what changes after this PR is merged? -->
 
 ## Verification
 - [ ] `cargo test` passes locally (or via CI)
@@ -7,4 +10,6 @@
 - [ ] Tested on Windows / VM if touching installer, shortcuts, or GUI layout
 
 ## Notes
-<!-- Any edge cases, breaking changes, or follow-ups -->
+<!-- Optional: edge cases, follow-ups, or screenshots -->
+<!-- If you intentionally removed or renamed a test, add one line per test: Removed test: <name> - <reason> -->
+<!-- If you changed code in src/ without adding or updating a test, add: No test: <reason> -->

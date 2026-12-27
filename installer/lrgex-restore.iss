@@ -3,10 +3,10 @@
 ; Creates Desktop + Start Menu shortcuts and adds install dir to PATH immediately at install time.
 ; Never touches the user's cloud backup folder (LRGEX-saves) on uninstall.
 ;
-; TO COMPILE: ISCC.exe /DMyAppVersion=1.7.5 installer\lrgex-restore.iss
+; TO COMPILE: ISCC.exe /DMyAppVersion=1.8.0 installer\lrgex-restore.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.7.5"
+  #define MyAppVersion "1.8.0"
 #endif
 #define MyAppName      "LRGEX Restore"
 #define MyAppPublisher "LRGEX"
@@ -41,6 +41,8 @@ SetupIconFile=..\assets\app-icon.ico
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; The lr command: a small text file that starts the app next to it
+Source: "..\assets\lr.cmd"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 ; Created unconditionally (including /VERYSILENT for WinGet and Chocolatey)
@@ -140,9 +142,20 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then begin
     RemoveAppFromPath();
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\AppUserModelId\LRGEX.Restore');
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\lrgex-restore');
     BroadcastEnvironmentChange();
   end;
 end;
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
+; The list of games that the app downloaded, notification icon, and per-PC health/sync state
+Type: files; Name: "{localappdata}\LRGEX\Restore\games-list.zst"
+Type: files; Name: "{localappdata}\LRGEX\Restore\app-icon.png"
+Type: files; Name: "{localappdata}\LRGEX\Restore\problem-state-*.json"
+Type: files; Name: "{localappdata}\LRGEX\Restore\last-sync-*"
+Type: files; Name: "{localappdata}\LRGEX\Restore\old-backups-*.json"
+Type: files; Name: "{localappdata}\LRGEX\Restore\connected-home-id"
+Type: dirifempty; Name: "{localappdata}\LRGEX\Restore"
+Type: dirifempty; Name: "{localappdata}\LRGEX"

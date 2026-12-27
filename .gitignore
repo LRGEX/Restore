@@ -8,6 +8,7 @@
 
 # Private files (NOT for public repo)
 AGENT.md
+AGENTS.md
 deploy.bat
 deploy.ps1
 winget-choco.bat
@@ -20,6 +21,7 @@ sync-status.json
 
 # Local planning/docs (not for public repo)
 doc/
+/tests/vm-test/
 
 # OS junk
 Thumbs.db

@@ -3,7 +3,8 @@
 # Enforces project-specific invariants on every PR and push.
 set -uo pipefail
 
-ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 MODE="--check"
 
 while [ $# -gt 0 ]; do
@@ -122,18 +123,55 @@ count_private_tracked() {
   local f
   while IFS= read -r f; do
     [ -z "$f" ] && continue
-    if printf '%s\n' "$f" | grep -qE '(^|/)(deploy\.(bat|ps1)|winget-choco\.(bat|ps1)|AGENT\.md|FRESH-AGENT-HANDOFF\.md|latest\.json|signing\.key|\.pat)$|\.nupkg$'; then
+    if printf '%s\n' "$f" | grep -qE '(^|/)(deploy\.(bat|ps1)|winget-choco\.(bat|ps1)|AGENTS?\.md|FRESH-AGENT-HANDOFF\.md|latest\.json|signing\.key|\.pat)$|\.nupkg$'; then
       n=$((n + 1))
     fi
   done <<< "$tracked"
   echo "$n"
 }
 
+# 5. The workflow that builds, tests and runs the robot test must never get a secret.
+#    The word itself is forbidden, so there is no way to write it that this misses
+count_ci_secret() {
+  local file="$ROOT_DIR/.github/workflows/ci.yml"
+  [ -f "$file" ] || { echo 0; return; }
+  grep -ciw 'secrets' "$file" || true
+}
+
+# 6. Retired wording ("Before restore", "From before this Windows", "kept entries")
+#    must not appear in customer-visible strings in src/ (comments and tests allowed).
+count_old_words() {
+  local py=""
+  local cand
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)" >/dev/null 2>&1; then
+      py="$cand"
+      break
+    fi
+  done
+  if [ -z "$py" ]; then
+    echo "FAIL: Python 3.8+ not found for old_words check" >&2
+    return 1
+  fi
+  local script_path="$SCRIPT_DIR/pr-locks.py"
+  local root_path="$ROOT_DIR"
+  if command -v cygpath >/dev/null 2>&1; then
+    script_path="$(cygpath -w "$script_path")"
+    root_path="$(cygpath -w "$root_path")"
+  fi
+  "$py" "$script_path" --check-old-words "$root_path"
+}
+
 c_taskkill="$(count_taskkill_im)"
 c_unpinned="$(count_unpinned_action)"
 c_ignore="$(count_raw_ignore)"
+c_secret="$(count_ci_secret)"
 if ! c_private="$(count_private_tracked)"; then
   echo "FAIL: private_tracked check crashed (fail closed)"
+  exit 1
+fi
+if ! c_old_words="$(count_old_words)"; then
+  echo "FAIL: old_words check crashed (fail closed)"
   exit 1
 fi
 
@@ -143,8 +181,10 @@ taskkill_im=$c_taskkill
 unpinned_action=$c_unpinned
 raw_ignore=$c_ignore
 private_tracked=$c_private
+ci_secret=$c_secret
+old_words=$c_old_words
 EOF
-  echo "Baseline updated: taskkill_im=$c_taskkill unpinned_action=$c_unpinned raw_ignore=$c_ignore private_tracked=$c_private"
+  echo "Baseline updated: taskkill_im=$c_taskkill unpinned_action=$c_unpinned raw_ignore=$c_ignore private_tracked=$c_private ci_secret=$c_secret old_words=$c_old_words"
   exit 0
 fi
 
@@ -156,6 +196,11 @@ check_metric() {
   local msg="$3"
   local base
   base="$(read_baseline "$name")"
+  if ! [[ "$current" =~ ^[0-9]+$ ]]; then
+    echo "FAIL [$name]: the check itself crashed (fail closed)"
+    FAILED=1
+    return
+  fi
   if [ "$current" -gt "$base" ]; then
     echo "FAIL [$name]: $current violations (baseline: $base) — $msg"
     FAILED=1
@@ -168,6 +213,8 @@ check_metric "taskkill_im" "$c_taskkill" "do not use taskkill /IM (kills running
 check_metric "unpinned_action" "$c_unpinned" "pin every GitHub Action uses: to a 40-char commit SHA"
 check_metric "raw_ignore" "$c_ignore" "do not silently skip tests with #[ignore]"
 check_metric "private_tracked" "$c_private" "private scripts, keys, or .nupkg must not be tracked in git"
+check_metric "ci_secret" "$c_secret" "ci.yml runs the robot test and must not use any secret"
+check_metric "old_words" "$c_old_words" "do not use retired wording ('Before restore', 'From before this Windows', 'kept entries') in customer-visible src/ strings"
 
 if [ "$FAILED" -ne 0 ]; then
   exit 1
