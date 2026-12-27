@@ -7,8 +7,8 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 $packageArgs = @{
     packageName    = 'lrgex-restore'
     fileType       = 'exe'
-    url64bit       = 'https://github.com/LRGEX/Restore/releases/download/v1.7.5/LRGEXRestore-Setup.exe'
-    checksum64     = 'c91501d2984780b1304de9ef460060b118ecf45f61207563b55816441d2a92fe'
+    url64bit       = 'https://github.com/LRGEX/Restore/releases/download/v1.8.0/LRGEXRestore-Setup.exe'
+    checksum64     = '100fd334e9e17a067677fdd4119a66361d63e54ad9704de144a877a4df2f9329'
     checksumType64 = 'sha256'
     softwareName   = 'LRGEX Restore*'
     silentArgs     = '/VERYSILENT /NORESTART /NOCANCEL /SP- /ALLUSERS'
